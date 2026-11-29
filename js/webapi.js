@@ -10766,6 +10766,12 @@
       var lh = lengthPx(v, { em: ctx.em, rem: ctx.rem, vw: ctx.vw, vh: ctx.vh, pct: ctx.em });
       return lh === null ? v : fmtPx(lh);
     }
+    // (an integer property's calc() is its integer: Tailwind v4's `-z-10`
+    // is `z-index: calc(10 * -1)`, CSS Values 4 10.9 rounds it)
+    if ((name === 'z-index' || name === 'order') && /^(calc|min|max|clamp)\(/i.test(v)) {
+      var zi = unitlessCalc(v);
+      if (zi !== null) return String(Math.round(zi));
+    }
     if (kind & 1) {
       if (v === 'thin') return '1px';
       if (v === 'medium') return '3px';
@@ -10776,6 +10782,26 @@
     if (name === 'background-size' || name === 'background-position') {
       if (/calc\(|min\(|max\(|clamp\(/i.test(v)) v = calcLengths(v, ctx);
       return v.replace(/(^|[\s,])([+-]?(?:\d+\.?\d*|\.\d+))(rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|q)(?=$|[\s,])/gi, function (m, pre, n, u) {
+        var q = lengthPx(n + u, ctx);
+        return q === null ? m : pre + fmtPx(q);
+      });
+    }
+    // (a track list's calc() and rem/em lengths in px, as Chromium's
+    // computed value has them: shadcn's docs grid is
+    // `calc(var(--spacing) * 72) minmax(0,1fr)`, which the layout took for
+    // no tracks and put the article under the sidebar. minmax( and fit-
+    // content( stay as written, a calc() with a percentage too)
+    if (/^grid-(template|auto)-(columns|rows)$/.test(name) && /\d(r?em|vw|vh)\b|calc\(/i.test(v)) {
+      var tout = '', ti = 0, tre = /(^|[^a-z-])(calc|min|max|clamp)\(/gi, tm;
+      while ((tm = tre.exec(v)) !== null) {
+        var ts = tm.index + tm[1].length, tc = findClose(v, ts + tm[2].length, '(', ')');
+        if (tc < 0) break;
+        var tpx = calcPx(v.slice(ts, tc + 1), ctx);
+        tout += v.slice(ti, ts) + (tpx === null ? v.slice(ts, tc + 1) : fmtPx(tpx));
+        ti = tc + 1; tre.lastIndex = ti;
+      }
+      v = tout + v.slice(ti);
+      return v.replace(/(^|[\s(,])([+-]?(?:\d+\.?\d*|\.\d+))(rem|em|vw|vh)(?=$|[\s),])/gi, function (m, pre, n, u) {
         var q = lengthPx(n + u, ctx);
         return q === null ? m : pre + fmtPx(q);
       });
@@ -14268,7 +14294,7 @@
     }
     if (t === 'focus') { if (target) { doc._focusVisible = true; focusElement(target); } else focusElement(null); return 'ok'; }
     if (t === 'scroll') {
-      if (target) { target.scrollLeft = m.left || 0; target.scrollTop = m.top || 0; dispatch(target, new Event('scroll', { bubbles: false })); scrolled(target); }
+      if (target) { target.scrollLeft = m.left || 0; target.scrollTop = m.top || 0; var rootScroll = target === doc || target === doc.documentElement; dispatch(rootScroll ? doc : target, new Event('scroll', { bubbles: rootScroll })); scrolled(target); }
       return 'ok';
     }
     return 'unknown input ' + t;
@@ -14331,7 +14357,7 @@
     var ry = 0;
     for (var m = composedParent(el); m && m.nodeType === 1 && m !== root; m = composedParent(m)) ry += m.scrollTop || 0;
     var dtop = pos(b[1] - ry, b[3], viewport.h, root.scrollTop || 0, block, Math.max(0, pageHeight() - viewport.h));
-    if (dtop !== (root.scrollTop || 0)) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (dtop !== (root.scrollTop || 0)) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   function scrollBy(el, dx, dy) {
     for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
@@ -14358,7 +14384,7 @@
     if (!root || (computedOf(root)['overflow-y'] || '') === 'hidden') return;
     var dmax = Math.max(0, pageHeight() - viewport.h);
     var dtop = Math.max(0, Math.min(dmax, root.scrollTop + dy));
-    if (dtop !== root.scrollTop) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (dtop !== root.scrollTop) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   // how tall the page's content is: the root's box and the body's bottom
   function pageHeight() {
@@ -15451,7 +15477,7 @@
     if (typeof x === 'object' && x) { y = x.top; x = x.left; }
     var top = (by ? root.scrollTop : 0) + (+y || 0);
     top = Math.max(0, Math.min(Math.max(0, pageHeight() - viewport.h), top));
-    if (top !== root.scrollTop) { root.scrollTop = top; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (top !== root.scrollTop) { root.scrollTop = top; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   install('scrollTo', function (x, y) { scrollPage(x, y, false); });
   install('scroll', function (x, y) { scrollPage(x, y, false); });
