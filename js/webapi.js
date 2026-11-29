@@ -14089,7 +14089,7 @@
     }
     if (t === 'focus') { if (target) { doc._focusVisible = true; focusElement(target); } else focusElement(null); return 'ok'; }
     if (t === 'scroll') {
-      if (target) { target.scrollLeft = m.left || 0; target.scrollTop = m.top || 0; dispatch(target, new Event('scroll', { bubbles: false })); scrolled(target); }
+      if (target) { target.scrollLeft = m.left || 0; target.scrollTop = m.top || 0; var rootScroll = target === doc || target === doc.documentElement; dispatch(rootScroll ? doc : target, new Event('scroll', { bubbles: rootScroll })); scrolled(target); }
       return 'ok';
     }
     return 'unknown input ' + t;
@@ -14152,7 +14152,7 @@
     var ry = 0;
     for (var m = composedParent(el); m && m.nodeType === 1 && m !== root; m = composedParent(m)) ry += m.scrollTop || 0;
     var dtop = pos(b[1] - ry, b[3], viewport.h, root.scrollTop || 0, block, Math.max(0, pageHeight() - viewport.h));
-    if (dtop !== (root.scrollTop || 0)) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (dtop !== (root.scrollTop || 0)) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   function scrollBy(el, dx, dy) {
     for (var n = el; n && n.nodeType === 1; n = n.parentNode) {
@@ -14179,7 +14179,7 @@
     if (!root || (computedOf(root)['overflow-y'] || '') === 'hidden') return;
     var dmax = Math.max(0, pageHeight() - viewport.h);
     var dtop = Math.max(0, Math.min(dmax, root.scrollTop + dy));
-    if (dtop !== root.scrollTop) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (dtop !== root.scrollTop) { root.scrollTop = dtop; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   // how tall the page's content is: the root's box and the body's bottom
   function pageHeight() {
@@ -15272,7 +15272,7 @@
     if (typeof x === 'object' && x) { y = x.top; x = x.left; }
     var top = (by ? root.scrollTop : 0) + (+y || 0);
     top = Math.max(0, Math.min(Math.max(0, pageHeight() - viewport.h), top));
-    if (top !== root.scrollTop) { root.scrollTop = top; scrolled(root); dispatch(doc, new Event('scroll')); }
+    if (top !== root.scrollTop) { root.scrollTop = top; scrolled(root); dispatch(doc, new Event('scroll', { bubbles: true })); }
   }
   install('scrollTo', function (x, y) { scrollPage(x, y, false); });
   install('scroll', function (x, y) { scrollPage(x, y, false); });
