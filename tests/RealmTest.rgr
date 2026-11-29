@@ -294,6 +294,12 @@ class RealmTest {
         def got (r.eval((this.file("tests/lazystyle.js"))))
         this.check(("computed style read lazily, SVG geometry drawn again without a restyle, several inline properties as one change, an svg's markup for a paint patch (" + got + ")") (got == "true,0,2px,1px 2px,3,true,true,true,rgb(4, 5, 6),true,margin-top: 1px; margin-right: 2px; margin-bottom: 1px; width: 20px; --v: 3; height: 7px;,7px,true,true,true"))
     }
+    fn gridTrackCalc:void () {
+        def r:DomRealm (this.realm("<html><head><style>:root{--spacing:.25rem}#g{display:grid;width:500px;grid-template-columns:var(--w) minmax(0,1fr);grid-auto-rows:calc(2rem + 4px)}#h{display:grid;grid-template-columns:calc(50% - 10px) 2em [end]}</style></head><body><div id=g style='--w:calc(var(--spacing) * 72)'><i>a</i><b>b</b></div><div id=h style='font-size:10px'></div></body></html>"))
+        r.runScripts()
+        def got (r.eval("var g = getComputedStyle(document.getElementById('g')), h = getComputedStyle(document.getElementById('h')); [g.gridTemplateColumns, g.gridAutoRows, h.gridTemplateColumns].join(';')"))
+        this.check(("a grid's calc() and rem tracks in px (" + got + ")") (got == "288px minmax(0,1fr);36px;calc(50% - 10px) 20px [end]"))
+    }
     fn overlay:void () {
         def r:DomRealm (this.realm("<html><head><style>.a{left:1px;color:rgb(9,9,9)} .b{color:rgb(1,2,3);font-size:10px} path{stroke:black}</style></head><body><div id=r style='position:relative'></div></body></html>"))
         r.runScripts()
@@ -337,6 +343,7 @@ class RealmTest {
         this.focus()
         this.a11y()
         this.lazyStyle()
+        this.gridTrackCalc()
         this.overlay()
         this.wire()
         print ("passed " + (to_string passes) + ", failed " + (to_string fails))

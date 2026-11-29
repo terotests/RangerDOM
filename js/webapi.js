@@ -10581,6 +10581,26 @@
         return q === null ? m : pre + fmtPx(q);
       });
     }
+    // (a track list's calc() and rem/em lengths in px, as Chromium's
+    // computed value has them: shadcn's docs grid is
+    // `calc(var(--spacing) * 72) minmax(0,1fr)`, which the layout took for
+    // no tracks and put the article under the sidebar. minmax( and fit-
+    // content( stay as written, a calc() with a percentage too)
+    if (/^grid-(template|auto)-(columns|rows)$/.test(name) && /\d(r?em|vw|vh)\b|calc\(/i.test(v)) {
+      var tout = '', ti = 0, tre = /(^|[^a-z-])(calc|min|max|clamp)\(/gi, tm;
+      while ((tm = tre.exec(v)) !== null) {
+        var ts = tm.index + tm[1].length, tc = findClose(v, ts + tm[2].length, '(', ')');
+        if (tc < 0) break;
+        var tpx = calcPx(v.slice(ts, tc + 1), ctx);
+        tout += v.slice(ti, ts) + (tpx === null ? v.slice(ts, tc + 1) : fmtPx(tpx));
+        ti = tc + 1; tre.lastIndex = ti;
+      }
+      v = tout + v.slice(ti);
+      return v.replace(/(^|[\s(,])([+-]?(?:\d+\.?\d*|\.\d+))(rem|em|vw|vh)(?=$|[\s),])/gi, function (m, pre, n, u) {
+        var q = lengthPx(n + u, ctx);
+        return q === null ? m : pre + fmtPx(q);
+      });
+    }
     // (one or two lengths, each in px)
     if (name === 'border-spacing') {
       return v.trim().split(/\s+/).map(function (w) { var q = lengthPx(w, ctx); return q === null ? w : fmtPx(q); }).join(' ');
