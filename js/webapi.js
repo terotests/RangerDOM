@@ -625,14 +625,153 @@
   // or of the tree style the whole page again.
   function hasAbove(el) {
     if (reachCache.has !== 2 || computedCache.gen !== styleGen) return;
-    var hk = reachCache.hasKeys, sk = hk.sibOn ? hk.sib : null, top = null;
+    var hk = reachCache.hasKeys, sk = hk.sibOn ? hk.sib : null, top = null, some = null, kidsOf = null;
     for (var a = el; a && a.nodeType === 1; a = a.parentNode) {
       if (hasKeyHit(a, hk)) top = a;
       // (`.step:has(~ .on) .line`: the compound is a sibling of what
       // changed, or of something above it, so the parent's subtree)
-      else if (sk) for (var k = 0; k < a._c.length; k++) if (a._c[k].nodeType === 1 && hasKeyHit(a._c[k], sk)) { top = a; break; }
+      else if (sk && sibKeyHit(a, sk)) top = a;
+      else {
+        // (`:is(.x > *):has(+ [data-slot=p])`: a subject that is a sibling
+        // of such an element: a's children styled again, each one's
+        // subtree only when its style changed)
+        if (sk && sk.kk && !top) for (var k1 = 0; k1 < a._c.length; k1++) if (a._c[k1].nodeType === 1 && keyedBy(a._c[k1], sk.kk)) { (kidsOf || (kidsOf = [])).push(a); break; }
+        // (a compound known by its parsed keys: the subjects it reaches
+        // under a, or a's subtree)
+        var sub = hk.k ? hasKMatch(a, hk.k) : null;
+        if (sk && sk.k) for (var k2 = 0; k2 < a._c.length && sub !== true; k2++) if (a._c[k2].nodeType === 1) { var s2 = hasKMatch(a._c[k2], sk.k); if (s2) sub = s2 === true || !sub ? s2 : mergeKeys(sub, s2); }
+        if (sub === true) top = a;
+        else if (sub) (some || (some = [])).push({ at: a, keys: sub });
+      }
     }
     if (top) { dropStyle(top); eachElement(top, dropStyle); }
+    if (kidsOf) for (var ko = 0; ko < kidsOf.length; ko++) {
+      var kp = kidsOf[ko];
+      if (top && (top === kp || top.contains(kp))) continue;
+      for (var kc = 0; kc < kp._c.length; kc++) if (kp._c[kc].nodeType === 1 && kp._c[kc].isConnected) restyle(kp._c[kc]);
+    }
+    if (!some) return;
+    for (var i = 0; i < some.length; i++) {
+      var at = some[i].at, keys = some[i].keys;
+      if (top && (top === at || top.contains(at))) continue;
+      var st = [];
+      for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
+      while (st.length) {
+        var e = st.pop();
+        if (e._attrs === undefined) continue;
+        if (keyedBy(e, keys)) { dropStyle(e); eachElement(e, dropStyle); continue; }
+        for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
+      }
+    }
+  }
+  function sibKeyHit(a, sk) {
+    for (var k = 0; k < a._c.length; k++) if (a._c[k].nodeType === 1 && hasKeyHit(a._c[k], sk)) return true;
+    return false;
+  }
+  // hk.k: { key (as keyedBy reads them): true (the subtree) or the keys of
+  // the subjects it reaches }; what of it a matches, merged
+  function hasKMatch(a, km) {
+    var out = null;
+    for (var key in km) {
+      if (!keyedBy(a, oneKey(key))) continue;
+      var v = km[key];
+      if (v === true) return true;
+      out = out ? mergeKeys(out, v) : v;
+    }
+    return out;
+  }
+  var oneKeyMemo = {};
+  function oneKey(k) { var m = oneKeyMemo[k]; if (!m) { m = oneKeyMemo[k] = {}; m[k] = 1; } return m; }
+  function mergeKeys(a, b) { var o = {}; for (var x in a) o[x] = 1; for (var y in b) o[y] = 1; return o; }
+  function mergeHasK(into, from) {
+    if (from.kk) { var kk = into.kk || (into.kk = {}); for (var kx in from.kk) kk[kx] = 1; }
+    if (!from.k) return;
+    var km = into.k || (into.k = {});
+    for (var key in from.k) {
+      var v = from.k[key];
+      if (v === true || km[key] === true) km[key] = true;
+      else km[key] = km[key] ? mergeKeys(km[key], v) : mergeKeys({}, v);
+    }
+  }
+  // hasAnchors from the parsed selectors of the rules that share rules[j]'s
+  // text: [{ key, subj }] for each compound with a :has() (or a :has() in
+  // an :is()/:where() in it) above the subject. subj: the keys of the
+  // compound right of it (toward the subject), whose elements under the
+  // compound's element are styled again with all under them; null: the
+  // subtree. kids: the compound is the subject and its :has() reads
+  // siblings by key: the children of key's parent. :root for a compound
+  // without a key or with a + or ~ after it. null when nothing fits.
+  function hasAnchorsParsed(rules, j, sib) {
+    var out = [], text = rules[j].text;
+    for (var q = j; q < rules.length && (q === j || rules[q].text === text); q++) {
+      var sel = rules[q].sel;
+      if (!sel || !sel.parts) return null;
+      var parts = sel.parts;
+      for (var k = sib ? 0 : 1; k < parts.length; k++) {
+        var cs = [];
+        hasCompounds(parts[k].c, cs, 0);
+        if (!cs.length) continue;
+        var next = k > 0 ? compoundKeys(parts[k - 1].c) : null, after = false;
+        for (var r = 0; r < k; r++) if (parts[r].comb === '+' || parts[r].comb === '~') after = true;
+        for (var ci = 0; ci < cs.length; ci++) {
+          var keys = after ? null : compoundKeys(cs[ci]);
+          if (k === 0) {
+            // (the subject itself: by what its :has() reads, or its key)
+            var arg = hasArgKeys(cs[ci]);
+            if (arg) { for (var ga = 0; ga < arg.length; ga++) out.push({ key: arg[ga], kids: true }); continue; }
+            if (!keys) return null;
+            for (var kk0 = 0; kk0 < keys.length; kk0++) out.push({ key: keys[kk0], subj: null });
+            continue;
+          }
+          if (!next) { if (!keys) return null; for (var kk1 = 0; kk1 < keys.length; kk1++) out.push({ key: keys[kk1], subj: null }); continue; }
+          if (!keys && sib) {
+            var arg2 = hasArgKeys(cs[ci]);
+            if (!arg2) return null;
+            for (var gb = 0; gb < arg2.length; gb++) out.push({ key: arg2[gb], subj: next });
+            continue;
+          }
+          if (!keys) keys = [':root'];
+          for (var kk = 0; kk < keys.length; kk++) out.push({ key: keys[kk], subj: next });
+        }
+      }
+    }
+    return out;
+  }
+  // a compound's index keys (keyedBy), or null for any element
+  function compoundKeys(c) {
+    var ks = subjectKeys(c, 0);
+    if (ks) return ks;
+    var a = attrKey(c);
+    return a === '*' ? null : [a];
+  }
+  // the keys of the elements a :has(+ x) / :has(~ x) of compound c reads
+  // (one compound each), or null
+  function hasArgKeys(c) {
+    var out = [];
+    for (var i = 0; i < c.length; i++) {
+      var p = c[i];
+      if (p.t !== 'pseudo' || p.n !== 'has' || !p.list) continue;
+      for (var j = 0; j < p.list.length; j++) {
+        var rel = p.list[j];
+        if ((rel.rel !== '+' && rel.rel !== '~') || rel.parts.length !== 1) return null;
+        var ks = subjectKeys(rel.parts[0].c, 0), a = ks ? null : attrKey(rel.parts[0].c);
+        if (!ks && (a === '*' || a === ':root')) return null;
+        if (!ks) ks = [a];
+        for (var q = 0; q < ks.length; q++) if (out.indexOf(ks[q]) < 0) out.push(ks[q]);
+      }
+    }
+    return out.length ? out : null;
+  }
+  // the compounds of c that hold a :has(): c itself, or ones in its :is() or
+  // :where() lists
+  function hasCompounds(c, out, depth) {
+    for (var i = 0; i < c.length; i++) {
+      var p = c[i];
+      if (p.t !== 'pseudo') continue;
+      if (p.n === 'has') { if (out.indexOf(c) < 0) out.push(c); continue; }
+      if ((p.n === 'is' || p.n === 'where' || p.n === 'matches') && p.list && depth < 4)
+        for (var j = 0; j < p.list.length; j++) for (var k = 0; k < p.list[j].parts.length; k++) hasCompounds(p.list[j].parts[k].c, out, depth + 1);
+    }
   }
   function hasKeyHit(a, hk) {
     if (hk.tag[a.localName] === 1 || (a.id && hk.id[String(a.id).toLowerCase()] === 1)) return true;
@@ -760,9 +899,17 @@
         if (seen.indexOf(e) >= 0) continue;
         seen.push(e);
         e._rv = textStamp;
-        if (style && e.isConnected) restyle(e);
       }
     });
+    // (ancestors first: a child styled before its parent took the parent's
+    // old style, and the parent's restyle then kept it, sameBelow. The
+    // chevron of a hovered menu button kept the button's old color.)
+    if (style) {
+      var depth = function (e) { var n = 0; for (; e; e = e.parentNode) n++; return n; };
+      var order = seen.map(function (e) { return { e: e, d: depth(e) }; });
+      order.sort(function (x, y) { return x.d - y.d; });
+      for (var oi = 0; oi < order.length; oi++) if (order[oi].e.isConnected) restyle(order[oi].e);
+    }
     // (:hover or :focus in a :has() above a subject)
     if (reachCache.has === 2) [a, b].forEach(function (e) { if (e && e.nodeType === 1) hasAbove(e.parentNode); });
     if (!apart.length) return;
@@ -792,6 +939,8 @@
       if (sr.has === 2) {
         var hks = sr.hasKeys;
         ['cls', 'id', 'tag'].forEach(function (hn) { for (var hv in hks[hn]) hasKeys[hn][hv] = 1; for (var hw in hks.sib[hn]) hasKeys.sib[hn][hw] = 1; });
+        mergeHasK(hasKeys, hks);
+        mergeHasK(hasKeys.sib, hks.sib);
         if (hks.sibOn) hasKeys.sibOn = true;
       }
       if (sr.counted) counted = 1;
@@ -836,7 +985,22 @@
           // (above the subject: what is under the compound it is in; with
           // a + or ~ first in it: what is under the compound's parent)
           var an = hasAnchors(traw, sibHas), into = sibHas ? hasKeys.sib : hasKeys;
-          if (!an) { reach = 0; break; }
+          if (!an) {
+            // (a compound the text gives no name for: `:root:has(..) .x`,
+            // `:where([data-slot=a]:has(..)) .x`: its keys from the parsed
+            // selectors, with what each can reach)
+            var ap = hasAnchorsParsed(rules, j, sibHas);
+            if (!ap) { reach = 0; break; }
+            if (sibHas) hasKeys.sibOn = true;
+            for (var ak = 0; ak < ap.length; ak++) {
+              var akey = ap[ak].key, akm = into.k || (into.k = {});
+              if (ap[ak].kids) { (into.kk || (into.kk = {}))[akey] = 1; continue; }
+              if (ap[ak].subj === null || akm[akey] === true) akm[akey] = true;
+              else { var asm = akm[akey] || (akm[akey] = {}); for (var as = 0; as < ap[ak].subj.length; as++) asm[ap[ak].subj[as]] = 1; }
+            }
+            has = 2;
+            continue;
+          }
           if (sibHas) hasKeys.sibOn = true;
           for (var ai = 0; ai < an.length; ai++) {
             if (an[ai].cls.length) for (var ac = 0; ac < an[ai].cls.length; ac++) into.cls[an[ai].cls[ac]] = 1;
@@ -874,17 +1038,19 @@
   var fxCache = { gen: -1, fx: null };
   // the pseudo-classes an attribute or a control's state decides
   var STATE_PC = /^(checked|disabled|enabled|default|indeterminate|required|optional|valid|invalid|user-valid|user-invalid|in-range|out-of-range|read-only|read-write|placeholder-shown|autofill|link|any-link|local-link|visited|target|open|closed|popover-open|modal|lang|dir|defined|blank|fullscreen|playing|paused|muted)$/;
-  function featuresOf(c, out, nested) {
+  // (inHas: in a :has() argument; a change there reaches the compound's
+  // element above it, hasAbove, not what is under the changed element)
+  function featuresOf(c, out, nested, inHas) {
     for (var i = 0; i < c.length; i++) {
       var s = c[i], f = null;
       if (s.t === 'class') f = 'c:' + s.v;
       else if (s.t === 'id') f = 'i:' + s.v;
       else if (s.t === 'attr') f = 'a:' + s.n;
       else if (s.t === 'pseudo') {
-        if (s.list) { for (var j = 0; j < s.list.length; j++) for (var k = 0; k < s.list[j].parts.length; k++) featuresOf(s.list[j].parts[k].c, out, true); continue; }
+        if (s.list) { for (var j = 0; j < s.list.length; j++) for (var k = 0; k < s.list[j].parts.length; k++) featuresOf(s.list[j].parts[k].c, out, true, inHas || s.n === 'has'); continue; }
         f = 'p:' + s.n;
       }
-      if (f) out.push({ f: f, s: nested ? null : s });
+      if (f) out.push({ f: f, s: nested ? null : s, has: !!inHas });
     }
   }
   function featureIndex() {
@@ -922,6 +1088,7 @@
           var first = parts[k - 1].comb, rest = '';
           for (var q = k - 2; q >= 0; q--) rest += parts[q].comb;
           for (var n = 0; n < feats.length; n++) {
+            if (feats[n].has) continue;
             var ft = feats[n], comp = ft.s ? parts[k].c.filter(function (x) { return x !== ft.s; }) : null;
             var e = entry(ft.f);
             if (first === '+' || first === '~') {
@@ -942,6 +1109,27 @@
   // an attribute's value by its stored name (class, id, style: the same in
   // every namespace), without getAttribute's normalising
   // el's classes as a set, split again only when the attribute changed
+  // the class names in the document, as of one ancEpoch
+  var docClsCache = { e: -1, set: null };
+  function docClasses() {
+    if (docClsCache.e === ancEpoch && docClsCache.set) return docClsCache.set;
+    var set = Object.create(null);
+    if (doc && doc.documentElement) {
+      var root = doc.documentElement;
+      var cr = classSet(root);
+      for (var c0 in cr) set[c0] = true;
+      eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
+    }
+    docClsCache = { e: ancEpoch, set: set };
+    return set;
+  }
+  // a class the subject of a :has() argument needs, or null
+  function relClassNeed(rel) {
+    if (!rel || !rel.parts || !rel.parts.length || shadowCount) return null;
+    var c = rel.parts[0].c;
+    for (var i = 0; i < c.length; i++) if (c[i].t === 'class') return c[i].v;
+    return null;
+  }
   function classSet(el) {
     var v = attrOf(el, 'class');
     if (el._clsV !== v || !el._clsSet) {
@@ -6882,6 +7070,13 @@
       case 'has':
         for (var h = 0; h < s.list.length; h++) {
           var rel = s.list[h], found = false;
+          // (a class the relative selector's subject needs that no element
+          // of the document has: no walk. Tailwind's
+          // `:root:has(.\[\:root\:has\(\&\)_.excalidraw\]\:..) .excalidraw`
+          // rules walked the whole page each, for every restyle of <html>)
+          var rk = rel._ck;
+          if (rk === undefined) rk = rel._ck = relClassNeed(rel);
+          if (rk !== null && el.ownerDocument === doc && !docClasses()[rk]) continue;
           if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
           } else {
@@ -8863,6 +9058,9 @@
     if (rxEls.size) rxEls.forEach(function (e, k) { if (!e.isConnected || e.ownerDocument !== doc) rxEls.delete(k); });
     if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(); changed(); }
   }
+  // (how many times an element's rules were looked for: a test's,
+  // __webdom.matchCount)
+  var matchCount = 0;
   function cascade1(el, pe) {
     var d = el.ownerDocument || doc;
     var esr = shadowCount ? shadowRootOf(el) : null;
@@ -8875,6 +9073,7 @@
     shadowCtx = esr;
     var cand = [], rs = null, sg = 0, sc = null, dyn = null, nPlain = 0, scw = null;
     if (kept === undefined) {
+      matchCount++;
       rs = scopeRuleSet(d, esr);
       // (elements alike in what the plain selectors read, see sigOf: the
       // rules found for the first one; only the others are tried)
@@ -15715,7 +15914,7 @@
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },
     rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
     rsxCheck: function (on) { if (on !== undefined) { rsxCheckOn = !!on; rsxBad = []; if (on) changed(); return rsxCheckOn; } return JSON.stringify({ bad: rsxBad, n: rsxN }); },
-    restyleAll: function () { changed(); }, overlay: function (on) { overlayOn = !!on; changed(); }, computedOf: computedOf, cascade: cascade, parseSelectorList: parseSelectorList, normalizeColor: normalizeColor, resolveURL: resolveURL, nodeById: nodeById, lengthPx: lengthPx,
+    restyleAll: function () { changed(); }, matchCount: function () { return matchCount; }, reach: function () { return doc ? selectorReach() : 0; }, overlay: function (on) { overlayOn = !!on; changed(); }, computedOf: computedOf, cascade: cascade, parseSelectorList: parseSelectorList, normalizeColor: normalizeColor, resolveURL: resolveURL, nodeById: nodeById, lengthPx: lengthPx,
     // an <svg>'s markup as the render tree gives it ("svg"): a host that
     // changed only a shape in it sends this as a paint patch
     svgMarkup: function (n) { return serializeSvg(n, true); } };
