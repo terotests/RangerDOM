@@ -229,6 +229,15 @@ class RealmTest {
         def got (r.eval("var l = document.getElementById('l'), a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c'), w = document.getElementById('w'), o = []; var k = function () { __render(); o.push(getComputedStyle(l).color + '/' + getComputedStyle(a).marginLeft + '/' + (__styleCheck() === '')); }; k(); c.className = 'st on'; k(); c.className = 'st'; k(); b.className = 'st nx'; k(); w.removeChild(b); k(); var d = document.createElement('div'); d.className = 'on'; w.appendChild(d); k(); o.join(';')"))
         this.check(":has(~ x) and :has(+ x): a sibling's change styles the parent's subtree again" (got == "rgb(9, 9, 9)/0px/true;rgb(1, 2, 3)/0px/true;rgb(9, 9, 9)/0px/true;rgb(9, 9, 9)/5px/true;rgb(9, 9, 9)/0px/true;rgb(1, 2, 3)/0px/true"))
     }
+    ; the page's own scroll (the wheel, scrollTo) fires scroll at the
+    ; document, which goes on to window: slack.com's header listens there
+    ; and takes a class that gives it its background
+    fn windowScroll:void () {
+        def r:DomRealm (this.realm("<html><head><style>body{margin:0}.nav:has(.panel){position:fixed;top:0}.nav:has(.panel).scrolled{background-color:rgb(255,255,255)}</style></head><body><nav class=nav id=n><div class=panel>p</div></nav><div style='height:3000px'>x</div><script>var log = []; window.addEventListener('scroll', function () { log.push(window.scrollY); var n = document.getElementById('n'); window.scrollY > 0 ? n.classList.add('scrolled') : n.classList.remove('scrolled'); }, { passive: true }); document.addEventListener('scroll', function (e) { log.push('d' + e.bubbles); });</script></body></html>"))
+        r.runScripts()
+        def got (r.eval("var o = [], n = document.getElementById('n'); __render(); var bx = {}; bx[document.documentElement.__id] = [0, 0, 1024, 3000]; __layout({ boxes: bx }); __input({ type: 'wheel', dx: 0, dy: 120 }); __render(); o.push(log.join(), n.className, getComputedStyle(n).backgroundColor); window.scrollTo(0, 0); __render(); o.push(log.join(), n.className, getComputedStyle(n).backgroundColor); o.join(';')"))
+        this.check("page scroll: window's scroll listener runs, a class it sets restyles a :has() rule" (got == "dtrue,120;nav scrolled;rgb(255, 255, 255);dtrue,120,dtrue,0;nav;rgba(0, 0, 0, 0)"))
+    }
     fn styleElement:void () {
         def r:DomRealm (this.realm("<html><head></head><body><p id=p>p</p></body></html>"))
         r.runScripts()
@@ -294,6 +303,12 @@ class RealmTest {
         def got (r.eval((this.file("tests/lazystyle.js"))))
         this.check(("computed style read lazily, SVG geometry drawn again without a restyle, several inline properties as one change, an svg's markup for a paint patch (" + got + ")") (got == "true,0,2px,1px 2px,3,true,true,true,rgb(4, 5, 6),true,margin-top: 1px; margin-right: 2px; margin-bottom: 1px; width: 20px; --v: 3; height: 7px;,7px,true,true,true"))
     }
+    fn gridTrackCalc:void () {
+        def r:DomRealm (this.realm("<html><head><style>:root{--spacing:.25rem}#g{display:grid;width:500px;grid-template-columns:var(--w) minmax(0,1fr);grid-auto-rows:calc(2rem + 4px)}#h{display:grid;grid-template-columns:calc(50% - 10px) 2em [end]}</style></head><body><div id=g style='--w:calc(var(--spacing) * 72)'><i>a</i><b>b</b></div><div id=h style='font-size:10px'></div></body></html>"))
+        r.runScripts()
+        def got (r.eval("var g = getComputedStyle(document.getElementById('g')), h = getComputedStyle(document.getElementById('h')); [g.gridTemplateColumns, g.gridAutoRows, h.gridTemplateColumns].join(';')"))
+        this.check(("a grid's calc() and rem tracks in px (" + got + ")") (got == "288px minmax(0,1fr);36px;calc(50% - 10px) 20px [end]"))
+    }
     fn overlay:void () {
         def r:DomRealm (this.realm("<html><head><style>.a{left:1px;color:rgb(9,9,9)} .b{color:rgb(1,2,3);font-size:10px} path{stroke:black}</style></head><body><div id=r style='position:relative'></div></body></html>"))
         r.runScripts()
@@ -328,6 +343,7 @@ class RealmTest {
         this.declarativeShadowPage()
         this.sameSheetTwoUrls()
         this.hasSibling()
+        this.windowScroll()
         this.styleElement()
         this.scopedStyles()
         this.detachedImage()
@@ -337,6 +353,7 @@ class RealmTest {
         this.focus()
         this.a11y()
         this.lazyStyle()
+        this.gridTrackCalc()
         this.overlay()
         this.wire()
         print ("passed " + (to_string passes) + ", failed " + (to_string fails))
