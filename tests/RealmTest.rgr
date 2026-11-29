@@ -229,6 +229,15 @@ class RealmTest {
         def got (r.eval("var l = document.getElementById('l'), a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c'), w = document.getElementById('w'), o = []; var k = function () { __render(); o.push(getComputedStyle(l).color + '/' + getComputedStyle(a).marginLeft + '/' + (__styleCheck() === '')); }; k(); c.className = 'st on'; k(); c.className = 'st'; k(); b.className = 'st nx'; k(); w.removeChild(b); k(); var d = document.createElement('div'); d.className = 'on'; w.appendChild(d); k(); o.join(';')"))
         this.check(":has(~ x) and :has(+ x): a sibling's change styles the parent's subtree again" (got == "rgb(9, 9, 9)/0px/true;rgb(1, 2, 3)/0px/true;rgb(9, 9, 9)/0px/true;rgb(9, 9, 9)/5px/true;rgb(9, 9, 9)/0px/true;rgb(1, 2, 3)/0px/true"))
     }
+    ; the page's own scroll (the wheel, scrollTo) fires scroll at the
+    ; document, which goes on to window: slack.com's header listens there
+    ; and takes a class that gives it its background
+    fn windowScroll:void () {
+        def r:DomRealm (this.realm("<html><head><style>body{margin:0}.nav:has(.panel){position:fixed;top:0}.nav:has(.panel).scrolled{background-color:rgb(255,255,255)}</style></head><body><nav class=nav id=n><div class=panel>p</div></nav><div style='height:3000px'>x</div><script>var log = []; window.addEventListener('scroll', function () { log.push(window.scrollY); var n = document.getElementById('n'); window.scrollY > 0 ? n.classList.add('scrolled') : n.classList.remove('scrolled'); }, { passive: true }); document.addEventListener('scroll', function (e) { log.push('d' + e.bubbles); });</script></body></html>"))
+        r.runScripts()
+        def got (r.eval("var o = [], n = document.getElementById('n'); __render(); var bx = {}; bx[document.documentElement.__id] = [0, 0, 1024, 3000]; __layout({ boxes: bx }); __input({ type: 'wheel', dx: 0, dy: 120 }); __render(); o.push(log.join(), n.className, getComputedStyle(n).backgroundColor); window.scrollTo(0, 0); __render(); o.push(log.join(), n.className, getComputedStyle(n).backgroundColor); o.join(';')"))
+        this.check("page scroll: window's scroll listener runs, a class it sets restyles a :has() rule" (got == "dtrue,120;nav scrolled;rgb(255, 255, 255);dtrue,120,dtrue,0;nav;rgba(0, 0, 0, 0)"))
+    }
     fn styleElement:void () {
         def r:DomRealm (this.realm("<html><head></head><body><p id=p>p</p></body></html>"))
         r.runScripts()
@@ -328,6 +337,7 @@ class RealmTest {
         this.declarativeShadowPage()
         this.sameSheetTwoUrls()
         this.hasSibling()
+        this.windowScroll()
         this.styleElement()
         this.scopedStyles()
         this.detachedImage()
