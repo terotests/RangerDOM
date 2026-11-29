@@ -10567,6 +10567,12 @@
       var lh = lengthPx(v, { em: ctx.em, rem: ctx.rem, vw: ctx.vw, vh: ctx.vh, pct: ctx.em });
       return lh === null ? v : fmtPx(lh);
     }
+    // (an integer property's calc() is its integer: Tailwind v4's `-z-10`
+    // is `z-index: calc(10 * -1)`, CSS Values 4 10.9 rounds it)
+    if ((name === 'z-index' || name === 'order') && /^(calc|min|max|clamp)\(/i.test(v)) {
+      var zi = unitlessCalc(v);
+      if (zi !== null) return String(Math.round(zi));
+    }
     if (kind & 1) {
       if (v === 'thin') return '1px';
       if (v === 'medium') return '3px';

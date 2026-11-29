@@ -2793,6 +2793,35 @@ impl DomView {
     /// whether a clip: rect(top, right, bottom, left) leaves nothing: its
     /// right not past its left or its bottom not below its top (auto
     /// edges are the box's, so they leave something)
+    /// a clip-path that is a box of the element (a reference box, or an
+    /// inset() of nothing but zeros)
+    pub fn boxClipPath(v: &str) -> bool {
+        let t: String = v.trim().to_string();
+        if t == "border-box" || t == "padding-box" || t == "content-box" || t == "fill-box" || t == "stroke-box" || t == "view-box" {
+            return true;
+        }
+        if DomText::index_of(&t, "inset(") == 0 && t.ends_with(")") {
+            let mut inner: String = t[(6) as usize..((t.as_bytes().len() as i64) - 1) as usize].to_string();
+            // (a `round` radius: the box's own corners, as EVG clips them)
+            let ri: i64 = DomText::index_of(&inner, " round ");
+            if ri >= 0 {
+                inner = inner[(0) as usize..(ri) as usize].to_string();
+            }
+            let parts: Vec<String> = inner.split(" ").map(|x| x.to_string()).collect::<Vec<String>>();
+            let n = parts.len() as i64;
+            if n == 0 {
+                return false;
+            }
+            for i in 0..n {
+                let pt: String = parts[i as usize].clone();
+                if !(pt.is_empty() || pt == "0" || pt == "0px" || pt == "0%") {
+                    return false;
+                }
+            }
+            return true;
+        }
+        false
+    }
     pub fn clipEmpty(v: &str, fs: f64) -> bool {
         let t: String = v.trim().to_string();
         if !t.starts_with("rect(") || !t.ends_with(")") {
@@ -6539,6 +6568,14 @@ impl DomView {
                     }
                 }
             }
+        }
+        // a clip-path that is the box itself (`border-box`, `inset(0)`) cuts
+        // what is drawn to the box, as overflow: clip does, and a fixed or
+        // absolute descendant too (CSS Masking 1, 5.1): X's skeleton bars
+        // have a fixed 30vw shimmer that shows only inside the bar
+        if (ox.is_empty() || ox == "visible") && (oy.is_empty() || oy == "visible") && DomView::boxClipPath(&s.borrow().getText("clip-path")) {
+            EVGElement::set_attribute(&e, "overflow", "clip".to_string());
+            EVGElement::set_attribute(&e, "scrollbar-width", "none".to_string());
         }
         if !ox.is_empty() || !oy.is_empty() {
             let mut o: String = oy.clone();
