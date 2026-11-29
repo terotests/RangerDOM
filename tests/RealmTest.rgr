@@ -303,6 +303,13 @@ class RealmTest {
         def got (r.eval((this.file("tests/hasreach.js"))))
         this.check(("a :has() above the subject reaches only what it can (" + got + ")") (got == "true,true,rgb(0, 0, 255),rgb(0, 0, 255),true,rgb(1, 2, 3),true,rgba(0, 0, 0, 0),true,3px,true,0px,true,rgb(9, 0, 0),true"))
     }
+    fn streams:void () {
+        def r:DomRealm (this.realm("<html><body></body></html>"))
+        r.runScripts()
+        r.eval((this.file("tests/streams.js")))
+        def got (r.eval((this.file("tests/streams.js"))))
+        this.check(("streams: ReadableStream, TransformStream and TextDecoder (" + got + ")") (got == "aä€😀b,5001,ab,Q"))
+    }
     fn lazyStyle:void () {
         def r:DomRealm (this.realm("<html><head><style>circle[r='5']{stroke:rgb(4,5,6)} path{fill:rgb(1,2,3)}</style></head><body><div id=w style='margin:1px 2px;width:10px;--v:3'><svg width=10 height=10 viewBox='0 0 10 10'><path id=p d='M0 0 L1 1'/><circle id=c r='4'/></svg><span>x</span></div></body></html>"))
         r.runScripts()
@@ -359,6 +366,7 @@ class RealmTest {
         this.focus()
         this.a11y()
         this.hasReach()
+        this.streams()
         this.lazyStyle()
         this.gridTrackCalc()
         this.overlay()

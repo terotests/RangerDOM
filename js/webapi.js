@@ -214,7 +214,8 @@
   // it is in (_es), so a subtree never styled is known by its root
   function styledNow(e) { for (; e && !e._es; e = e.parentNode) e._es = true; }
   // (and not from its style without animations: e._abKeep, animRestyle)
-  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; }
+  // (a host's shadow tree takes its style from it: dropped with it)
+  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropStyle); }
   // the style e had when it was dropped, until it has one again: what is
   // under it was styled from that one (styling a child styles its parent
   // first), so restyle and inheritDown compare with it. Without it, an
@@ -224,7 +225,7 @@
   function oldStyle(e) { return computedCache.map[e.__id] || (e._ocg === styleGen ? e._ocs : undefined); }
   // e's computed style goes, the rules that matched it stay (cascade1's
   // _hm): for a change that alters no selector's answer for e
-  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; }
+  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropComputed); }
   // e styled again; what is under it too unless e's style changed only in
   // what its children do not take from it
   function restyle(e) {
@@ -245,7 +246,7 @@
   // each matched all 2 500 elements of the page again.
   function inheritDown(el, a, b) {
     var kids = el._sr ? null : el._c;
-    if (!kids || shadowCount) { eachElement(el, dropStyle); return; }
+    if (!kids || shadowNear(el)) { eachElement(el, dropStyle); return; }
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i];
       if (c._attrs === undefined) continue;
@@ -277,7 +278,7 @@
       return false;
     }
     // (its first animation: the style it has is the one without)
-    if (old && !ab && !shadowCount && !e._anims && !(old.animation && old.animation !== 'none') && !(old['animation-name'] && old['animation-name'] !== 'none')) {
+    if (old && !ab && !shadowNear(e) && !e._anims && !(old.animation && old.animation !== 'none') && !(old['animation-name'] && old['animation-name'] !== 'none')) {
       var pel = e.parentNode && e.parentNode.nodeType === 1 ? e.parentNode : null, ps = pel ? computedCache.map[pel.__id] : null;
       if (ps && old.display !== 'table-cell') ab = e._ab = { gen: styleGen, parent: ps, base: old, out: old, t: animNow() };
     }
@@ -373,7 +374,7 @@
   // template changed styled and rendered its 2 850 descendants again, to
   // the same styles and the same text.)
   function kidsKept(el, a, b, drop) {
-    if (shadowCount || a._fontPx !== b._fontPx || a._fsKw !== b._fsKw || !varsEqual(a._vars, b._vars)) return false;
+    if (shadowNear(el) || a._fontPx !== b._fontPx || a._fsKw !== b._fsKw || !varsEqual(a._vars, b._vars)) return false;
     if (KEPT_NOT.test(a.display || '') || KEPT_NOT.test(b.display || '')) return false;
     for (var k in a) if (k.charCodeAt(0) !== 95 && a[k] !== b[k] && !BOX_ONLY[k] && !OWN_ONLY[k] && k !== 'display') return false;
     for (var k2 in b) if (k2.charCodeAt(0) !== 95 && a[k2] === undefined && b[k2] !== undefined && !BOX_ONLY[k2] && !OWN_ONLY[k2] && k2 !== 'display') return false;
@@ -1125,7 +1126,7 @@
   }
   // a class the subject of a :has() argument needs, or null
   function relClassNeed(rel) {
-    if (!rel || !rel.parts || !rel.parts.length || shadowCount) return null;
+    if (!rel || !rel.parts || !rel.parts.length) return null;
     var c = rel.parts[0].c;
     for (var i = 0; i < c.length; i++) if (c[i].t === 'class') return c[i].v;
     return null;
@@ -2119,6 +2120,16 @@
     var p = n.parentNode;
     if (p && p._sr) return true;
     return !!shadowRootOf(n);
+  }
+  // el, or one of its children, is in a shadow tree's scope: what is under
+  // it is styled the shadow-aware way. Elsewhere the page's own shortcuts
+  // hold: every Next.js page has a <next-route-announcer> with a shadow
+  // root, and with it each change restyled the page the slow way.
+  function shadowNear(el) {
+    if (!shadowCount || !el) return false;
+    if (inShadowScope(el)) return true;
+    for (var i = 0; i < el._c.length; i++) if (el._c[i]._sr) return true;
+    return false;
   }
   function slotNameOf(n) { return n.nodeType === 1 ? (attrOf(n, 'slot') || '') : ''; }
   // the first slot of each name in sr, found once per change
@@ -7076,7 +7087,7 @@
           // rules walked the whole page each, for every restyle of <html>)
           var rk = rel._ck;
           if (rk === undefined) rk = rel._ck = relClassNeed(rel);
-          if (rk !== null && el.ownerDocument === doc && !docClasses()[rk]) continue;
+          if (rk !== null && el.ownerDocument === doc && !(shadowCount && inShadowScope(el)) && !docClasses()[rk]) continue;
           if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
           } else {
@@ -7876,7 +7887,7 @@
   // class names) came and went with every Radix dialog, sheet, select and
   // menu, and restyled 2 500 elements twice each time.
   function styleSheetChanged(el, was) {
-    if (!doc || el.ownerDocument !== doc || shadowCount || el.namespaceURI !== HTML_NS) { changed(); return; }
+    if (!doc || el.ownerDocument !== doc || (shadowCount && inShadowScope(el)) || el.namespaceURI !== HTML_NS) { changed(); return; }
     var keys = {}, any = false;
     function take(sh) {
       if (!sh) return true;
@@ -9064,6 +9075,8 @@
   function cascade1(el, pe) {
     var d = el.ownerDocument || doc;
     var esr = shadowCount ? shadowRootOf(el) : null;
+    // (not in a shadow tree's scope: the page's shortcuts, see shadowNear)
+    var light = !shadowCount || (!esr && !el._sr && !(el.parentNode && el.parentNode._sr));
     // the rules that match el (or its pseudo-element), kept with it until
     // its style is dropped (dropStyle) or any sheet changes: an element
     // styled again for what its parent hands down matches the same rules
@@ -9078,7 +9091,7 @@
       // (elements alike in what the plain selectors read, see sigOf: the
       // rules found for the first one; only the others are tried)
       var rq = null;
-      if (!shadowCount && d === doc) {
+      if (light && d === doc) {
         // (kept with the element as for a parent: its ::before and ::after
         // ask again)
         if (el._sgE === sigEpoch && el._sgR === rs) sg = el._sg;
@@ -9113,7 +9126,7 @@
         }
       } else setCandidates(rs, el, cand, pe);
     }
-    var anc = shadowCount || !cand.length ? null : ancOf(el);
+    var anc = !light || !cand.length ? null : ancOf(el);
     // (the rules left of elements alike once their ancestors are known:
     // the same for the siblings that follow, which share the ancestors'
     // names. GitHub's `.Skeleton *` rules were tried on every element.)
@@ -9127,7 +9140,7 @@
     }
     // (the states some element is in: a rule that needs one no element is
     // in, :focus-visible with nothing focused, is not tried)
-    var stOn = shadowCount || d !== doc ? 7 : (doc._active ? 1 : 0) | (hoverEl ? 2 : 0) | (activeEl ? 4 : 0);
+    var stOn = !light || d !== doc ? 7 : (doc._active ? 1 : 0) | (hoverEl ? 2 : 0) | (activeEl ? 4 : 0);
     for (var i = 0; i < cand.length; i++) {
       var w = cand[i], r = w.r;
       if (pe ? r.sel.pseudo !== pe || !(pe === 'backdrop' ? w.sh._backdrop : w.sh._pseudo) : r.sel.pseudo) continue;
@@ -9224,7 +9237,7 @@
       // share with their computed style, and those over them
       // (computeStyle). A game writes every box whole, each with a place
       // of its own, and each was styled from the start.
-      var ov = inl && !shadowCount && overlayOn ? inlineOverlay(el, hits) : null;
+      var ov = inl && light && overlayOn ? inlineOverlay(el, hits) : null;
       if (ov) {
         var bk = ckPre + '|~' + ov.rest + ckPost, bmap = ov.rest ? specInline : specCache;
         var base = bmap.map[bk];
@@ -10159,7 +10172,7 @@
   var PATCHED = { transform: 1, opacity: 1, 'z-index': 1, translate: 1, rotate: 1, scale: 1, width: 1, height: 1, 'min-width': 1, 'min-height': 1, 'max-width': 1, 'max-height': 1, left: 1, top: 1, right: 1, bottom: 1, 'margin-top': 1, 'margin-right': 1, 'margin-bottom': 1, 'margin-left': 1, 'padding-top': 1, 'padding-right': 1, 'padding-bottom': 1, 'padding-left': 1, 'background-color': 1 };
   function patchedStyle(el, parent) {
     var pc = el._pc, st = el._style, old = pc.cs;
-    if (pc.gen !== styleGen || pc.parent !== parent || !parent || !st || shadowCount) return null;
+    if (pc.gen !== styleGen || pc.parent !== parent || !parent || !st || shadowNear(el)) return null;
     if (el._anims) return null;
     // (an element with Web Animations: the style it had without them is
     // the one patched, computedOf applies them again)
@@ -14884,10 +14897,14 @@
         if (b.length & 1) { if (this.fatal) throw new TypeError('The encoded data was not valid for encoding ' + this.encoding); parts.push('�'); }
         return parts.join('');
       }
-      var out = '', i = 0;
+      // (code units gathered and turned into text 4096 at a time: one
+      // fromCodePoint and += per character took 23 s of reui.io's 1.5 MB
+      // RSC payload on CEr)
+      var i = 0, us = [], ps = [];
       if (!this.ignoreBOM && b[0] === 0xef && b[1] === 0xbb && b[2] === 0xbf) i = 3;
       while (i < b.length) {
         var c = b[i++];
+        if (c < 0x80) { us.push(c); if (us.length >= 4096) { ps.push(String.fromCharCode.apply(null, us)); us = []; } continue; }
         var cp;
         if (c < 0x80) cp = c;
         else if (c >= 0xc2 && c < 0xe0 && i < b.length && (b[i] & 0xc0) === 0x80) { cp = ((c & 31) << 6) | (b[i++] & 63); }
@@ -14895,9 +14912,249 @@
         else if (c >= 0xf0 && c < 0xf5 && i + 2 < b.length && (b[i] & 0xc0) === 0x80 && (b[i + 1] & 0xc0) === 0x80 && (b[i + 2] & 0xc0) === 0x80) { cp = ((c & 7) << 18) | ((b[i] & 63) << 12) | ((b[i + 1] & 63) << 6) | (b[i + 2] & 63); i += 3; if (cp < 0x10000 || cp > 0x10ffff) cp = -1; }
         else cp = -1;
         if (cp < 0) { if (this.fatal) throw new TypeError('The encoded data was not valid for encoding utf-8'); cp = 0xfffd; }
-        out += String.fromCodePoint(cp);
+        if (cp >= 0x10000) { cp -= 0x10000; us.push(0xd800 + (cp >> 10), 0xdc00 + (cp & 1023)); } else us.push(cp);
+        if (us.length >= 4096) { ps.push(String.fromCharCode.apply(null, us)); us = []; }
       }
-      return out;
+      if (us.length) ps.push(String.fromCharCode.apply(null, us));
+      return ps.length === 1 ? ps[0] : ps.join('');
+    }
+  }
+
+  // ---- streams (WHATWG Streams, the parts pages use) ----------------------
+  // Next.js reads its React Server Components payload from a ReadableStream
+  // (createFromReadableStream); without one its runtime module threw and the
+  // page never hydrated (reui.io: the menu never opened). Queues, pull with a
+  // high-water mark of chunk count, readers, tee, pipeTo / pipeThrough,
+  // async iteration; WritableStream and TransformStream with sinks of their
+  // own.
+  function streamPromise() { var r, j; var p = new Promise(function (a, b) { r = a; j = b; }); return { p: p, resolve: r, reject: j }; }
+  class ReadableStreamDefaultController {
+    constructor(st) { this._st = st; }
+    get desiredSize() { var s = this._st; if (s._state === 'errored') return null; if (s._state === 'closed') return 0; return s._hwm - s._queue.length; }
+    enqueue(chunk) {
+      var s = this._st;
+      if (s._closeReq || s._state !== 'readable') throw new TypeError('Cannot enqueue a chunk into a closed ReadableStream');
+      if (s._reads.length) s._reads.shift().resolve({ value: chunk, done: false });
+      else s._queue.push(chunk);
+      s._pullIfNeeded();
+    }
+    close() {
+      var s = this._st;
+      if (s._closeReq || s._state !== 'readable') throw new TypeError('Cannot close a closed ReadableStream');
+      s._closeReq = true;
+      if (!s._queue.length) s._finish();
+    }
+    error(e) { this._st._fail(e); }
+  }
+  class ReadableStreamDefaultReader {
+    constructor(st) {
+      if (!(st instanceof ReadableStream)) throw new TypeError('ReadableStreamDefaultReader needs a ReadableStream');
+      if (st._reader) throw new TypeError('ReadableStream is locked');
+      this._st = st; st._reader = this;
+      this._closed = streamPromise();
+      if (st._state === 'closed') this._closed.resolve(undefined);
+      else if (st._state === 'errored') { this._closed.reject(st._err); this._closed.p.catch(function () {}); }
+    }
+    get closed() { return this._closed.p; }
+    read() {
+      var s = this._st;
+      if (!s) return Promise.reject(new TypeError('This reader was released'));
+      if (s._queue.length) {
+        var v = s._queue.shift();
+        if (s._closeReq && !s._queue.length) s._finish(); else s._pullIfNeeded();
+        return Promise.resolve({ value: v, done: false });
+      }
+      if (s._state === 'closed') return Promise.resolve({ value: undefined, done: true });
+      if (s._state === 'errored') return Promise.reject(s._err);
+      var d = streamPromise();
+      s._reads.push(d);
+      s._pullIfNeeded();
+      return d.p;
+    }
+    releaseLock() {
+      var s = this._st;
+      if (!s) return;
+      var err = new TypeError('Reader was released');
+      while (s._reads.length) s._reads.shift().reject(err);
+      s._reader = null; this._st = null;
+    }
+    cancel(reason) { return this._st ? this._st._cancel(reason) : Promise.reject(new TypeError('This reader was released')); }
+  }
+  class ReadableStream {
+    constructor(source, strategy) {
+      source = source || {};
+      this._src = source; this._state = 'readable'; this._queue = []; this._reads = []; this._reader = null;
+      this._closeReq = false; this._started = false; this._pulling = false; this._pullAgain = false; this._err = undefined;
+      var hwm = strategy && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : 1;
+      this._hwm = isNaN(hwm) ? 1 : hwm;
+      var self = this, c = this._ctl = new ReadableStreamDefaultController(this);
+      var started;
+      try { started = source.start ? source.start(c) : undefined; } catch (e) { this._fail(e); return; }
+      Promise.resolve(started).then(function () { self._started = true; self._pullIfNeeded(); }, function (e) { self._fail(e); });
+    }
+    static from(it) {
+      var iter = it && typeof it[Symbol.asyncIterator] === 'function' ? it[Symbol.asyncIterator]() : it[Symbol.iterator]();
+      return new ReadableStream({ pull: function (c) { return Promise.resolve(iter.next()).then(function (r) { if (r.done) c.close(); else c.enqueue(r.value); }); } }, { highWaterMark: 0 });
+    }
+    get locked() { return !!this._reader; }
+    _pullIfNeeded() {
+      if (!this._started || this._state !== 'readable' || this._closeReq || !this._src.pull) return;
+      if (!this._reads.length && this._queue.length >= this._hwm) return;
+      if (this._pulling) { this._pullAgain = true; return; }
+      this._pulling = true;
+      var self = this, r;
+      try { r = this._src.pull(this._ctl); } catch (e) { this._fail(e); return; }
+      Promise.resolve(r).then(function () { self._pulling = false; if (self._pullAgain) { self._pullAgain = false; self._pullIfNeeded(); } }, function (e) { self._fail(e); });
+    }
+    _finish() {
+      if (this._state !== 'readable') return;
+      this._state = 'closed';
+      while (this._reads.length) this._reads.shift().resolve({ value: undefined, done: true });
+      if (this._reader) this._reader._closed.resolve(undefined);
+    }
+    _fail(e) {
+      if (this._state !== 'readable') return;
+      this._state = 'errored'; this._err = e; this._queue = [];
+      while (this._reads.length) this._reads.shift().reject(e);
+      if (this._reader) { this._reader._closed.reject(e); this._reader._closed.p.catch(function () {}); }
+    }
+    _cancel(reason) {
+      if (this._state === 'closed') return Promise.resolve();
+      if (this._state === 'errored') return Promise.reject(this._err);
+      this._queue = []; this._finish();
+      var r;
+      try { r = this._src.cancel ? this._src.cancel(reason) : undefined; } catch (e) { return Promise.reject(e); }
+      return Promise.resolve(r).then(function () {});
+    }
+    cancel(reason) { if (this._reader) return Promise.reject(new TypeError('Cannot cancel a locked stream')); return this._cancel(reason); }
+    getReader(opts) {
+      if (opts && opts.mode === 'byob') throw new TypeError('byob readers are not supported');
+      return new ReadableStreamDefaultReader(this);
+    }
+    tee() {
+      var reader = this.getReader(), a, b, ca, cb, done = false, canceled = 0;
+      function pull() {
+        return reader.read().then(function (r) {
+          if (r.done) { if (!done) { done = true; try { ca.close(); } catch (e) {} try { cb.close(); } catch (e) {} } return; }
+          try { ca.enqueue(r.value); } catch (e) {}
+          try { cb.enqueue(r.value); } catch (e) {}
+        }, function (e) { ca.error(e); cb.error(e); });
+      }
+      var self = this;
+      function cancel() { if (++canceled === 2) return self._cancel(); }
+      a = new ReadableStream({ start: function (c) { ca = c; }, pull: pull, cancel: cancel });
+      b = new ReadableStream({ start: function (c) { cb = c; }, pull: pull, cancel: cancel });
+      return [a, b];
+    }
+    pipeTo(dest, opts) {
+      var reader = this.getReader(), writer = dest.getWriter(), o = opts || {};
+      return new Promise(function (resolve, reject) {
+        function step() {
+          reader.read().then(function (r) {
+            if (r.done) { reader.releaseLock(); writer.releaseLock(); if (o.preventClose) resolve(); else dest.close().then(resolve, reject); return; }
+            writer.write(r.value).then(step, function (e) { reader.cancel(e); reject(e); });
+          }, function (e) { writer.releaseLock(); if (!o.preventAbort) dest.abort(e); reject(e); });
+        }
+        step();
+      });
+    }
+    pipeThrough(t, opts) { var p = this.pipeTo(t.writable, opts); p.catch(function () {}); return t.readable; }
+    values(opts) {
+      var reader = this.getReader(), keep = opts && opts.preventCancel;
+      var it = {
+        next: function () { return reader.read().then(function (r) { if (r.done) reader.releaseLock(); return r; }); },
+        return: function (v) { if (!keep) reader.cancel(v); reader.releaseLock(); return Promise.resolve({ value: v, done: true }); }
+      };
+      it[Symbol.asyncIterator] = function () { return it; };
+      return it;
+    }
+    [Symbol.asyncIterator](opts) { return this.values(opts); }
+  }
+  class WritableStreamDefaultWriter {
+    constructor(st) { if (st._writer) throw new TypeError('WritableStream is locked'); this._st = st; st._writer = this; }
+    get closed() { return this._st ? this._st._closed.p : Promise.reject(new TypeError('released')); }
+    get ready() { return Promise.resolve(); }
+    get desiredSize() { return this._st ? Math.max(0, this._st._hwm - this._st._pending) : null; }
+    write(chunk) { return this._st ? this._st._write(chunk) : Promise.reject(new TypeError('This writer was released')); }
+    close() { return this._st ? this._st._close() : Promise.reject(new TypeError('This writer was released')); }
+    abort(reason) { return this._st ? this._st.abort(reason) : Promise.reject(new TypeError('This writer was released')); }
+    releaseLock() { if (this._st) { this._st._writer = null; this._st = null; } }
+  }
+  class WritableStream {
+    constructor(sink, strategy) {
+      sink = sink || {};
+      this._sink = sink; this._writer = null; this._state = 'writable'; this._pending = 0; this._closed = streamPromise(); this._closed.p.catch(function () {});
+      this._hwm = strategy && strategy.highWaterMark !== undefined ? Number(strategy.highWaterMark) : 1;
+      var self = this;
+      this._ctl = { error: function (e) { self._fail(e); }, signal: new AbortController().signal };
+      var started;
+      try { started = sink.start ? sink.start(this._ctl) : undefined; } catch (e) { this._fail(e); }
+      this._chain = Promise.resolve(started);
+    }
+    get locked() { return !!this._writer; }
+    getWriter() { return new WritableStreamDefaultWriter(this); }
+    _fail(e) { if (this._state === 'errored') return; this._state = 'errored'; this._err = e; this._closed.reject(e); }
+    _write(chunk) {
+      if (this._state !== 'writable') return Promise.reject(this._err || new TypeError('The stream is closed'));
+      var self = this; this._pending++;
+      this._chain = this._chain.then(function () { if (self._state === 'errored') throw self._err; return self._sink.write ? self._sink.write(chunk, self._ctl) : undefined; }).then(function () { self._pending--; }, function (e) { self._pending--; self._fail(e); throw e; });
+      return this._chain;
+    }
+    _close() {
+      if (this._state !== 'writable') return Promise.reject(this._err || new TypeError('The stream is closed'));
+      var self = this; this._state = 'closing';
+      this._chain = this._chain.then(function () { return self._sink.close ? self._sink.close() : undefined; }).then(function () { self._state = 'closed'; self._closed.resolve(undefined); }, function (e) { self._fail(e); throw e; });
+      return this._chain;
+    }
+    close() { if (this._writer) return Promise.reject(new TypeError('Cannot close a locked stream')); return this._close(); }
+    abort(reason) {
+      if (this._state === 'closed' || this._state === 'errored') return Promise.resolve();
+      var r; try { r = this._sink.abort ? this._sink.abort(reason) : undefined; } catch (e) { return Promise.reject(e); }
+      this._fail(reason);
+      return Promise.resolve(r).then(function () {});
+    }
+  }
+  class TransformStream {
+    constructor(transformer, wStrategy, rStrategy) {
+      transformer = transformer || {};
+      var rc, self = this;
+      this.readable = new ReadableStream({ start: function (c) { rc = c; } }, rStrategy || { highWaterMark: 0 });
+      var tc = {
+        enqueue: function (ch) { rc.enqueue(ch); },
+        error: function (e) { rc.error(e); self.writable._fail(e); },
+        terminate: function () { try { rc.close(); } catch (e) {} },
+        get desiredSize() { return rc.desiredSize; }
+      };
+      var started = transformer.start ? transformer.start(tc) : undefined;
+      this.writable = new WritableStream({
+        start: function () { return started; },
+        write: function (ch) { return transformer.transform ? transformer.transform(ch, tc) : tc.enqueue(ch); },
+        close: function () { return Promise.resolve(transformer.flush ? transformer.flush(tc) : undefined).then(function () { try { rc.close(); } catch (e) {} }); },
+        abort: function (e) { rc.error(e); }
+      }, wStrategy);
+    }
+  }
+  class TextEncoderStream extends TransformStream {
+    constructor() { var enc = new TextEncoder(); super({ transform: function (ch, c) { var b = enc.encode(String(ch)); if (b.length) c.enqueue(b); } }); this.encoding = 'utf-8'; }
+  }
+  class TextDecoderStream extends TransformStream {
+    constructor(label, opts) {
+      var dec = new TextDecoder(label, opts), rest = [];
+      super({
+        transform: function (ch, c) {
+          var b = ch instanceof Uint8Array ? ch : new Uint8Array(ch.buffer || ch, ch.byteOffset || 0, ch.byteLength);
+          var all = rest.length ? rest.concat(Array.prototype.slice.call(b)) : Array.prototype.slice.call(b);
+          // (an incomplete UTF-8 sequence at the end waits for the next chunk)
+          var cut = all.length, k = all.length - 1, back = 0;
+          while (k >= 0 && back < 3 && (all[k] & 0xc0) === 0x80) { k--; back++; }
+          if (k >= 0 && all[k] >= 0xc0) { var need = all[k] >= 0xf0 ? 4 : all[k] >= 0xe0 ? 3 : 2; if (all.length - k < need) cut = k; }
+          rest = all.slice(cut);
+          var s = dec.decode(new Uint8Array(all.slice(0, cut)));
+          if (s) c.enqueue(s);
+        },
+        flush: function (c) { if (rest.length) c.enqueue(dec.decode(new Uint8Array(rest))); }
+      });
+      this.encoding = dec.encoding;
     }
   }
   var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
@@ -15430,7 +15687,8 @@
     ResizeObserver: ResizeObserver, IntersectionObserver: IntersectionObserver, PerformanceObserver: PerformanceObserver, PerformanceObserverEntryList: PerformanceObserverEntryList, DOMRect: DOMRect, DOMRectReadOnly: DOMRect, DOMMatrix: DOMMatrix, DOMMatrixReadOnly: DOMMatrix, WebKitCSSMatrix: DOMMatrix, DOMPoint: DOMPoint, DOMPointReadOnly: DOMPoint, SVGMatrix: DOMMatrix, SVGPoint: DOMPoint, DOMParser: DOMParser,
     XMLSerializer: XMLSerializer, CSSRule: CSSRule, CSSStyleRule: CSSStyleRule, CSSMediaRule: CSSMediaRule, CSSStyleSheet: CSSStyleSheet,
     StyleSheet: CSSStyleSheet, MediaQueryList: MediaQueryList, URL: URL, URLSearchParams: URLSearchParams, TextEncoder: TextEncoder,
-    TextDecoder: TextDecoder, Blob: Blob, File: File, FileReader: FileReader, AbortController: AbortController, AbortSignal: AbortSignal,
+    TextDecoder: TextDecoder, ReadableStream: ReadableStream, ReadableStreamDefaultReader: ReadableStreamDefaultReader, ReadableStreamDefaultController: ReadableStreamDefaultController,
+    WritableStream: WritableStream, WritableStreamDefaultWriter: WritableStreamDefaultWriter, TransformStream: TransformStream, TextEncoderStream: TextEncoderStream, TextDecoderStream: TextDecoderStream, Blob: Blob, File: File, FileReader: FileReader, AbortController: AbortController, AbortSignal: AbortSignal,
     MessageChannel: MessageChannel, MessagePort: MessagePort, BroadcastChannel: BroadcastChannel, DataTransfer: DataTransfer,
     CanvasRenderingContext2D: CanvasRenderingContext2D, OffscreenCanvasRenderingContext2D: CanvasRenderingContext2D, OffscreenCanvas: OffscreenCanvas,
     Path2D: Path2D, CanvasGradient: CanvasGradient, CanvasPattern: CanvasPattern, ImageData: ImageData, TextMetrics: TextMetrics,
