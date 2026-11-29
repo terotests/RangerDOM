@@ -297,6 +297,19 @@ class RealmTest {
         def got (r.eval((this.file("tests/a11y.js"))))
         this.check(("a11y: roles, names and states from HTML and ARIA (" + got + ")") (got == "navigation:Main|link:Home|text:no href|main:|heading:Title:lv=1|heading:Sub:lv=4|paragraph:Some text|button:Save disk|img:disk|button:Close|button:Bold:pr=2|text:Name|textbox:Name:v=Ann,rq=1|text:Agree|checkbox:Agree:ck=2|slider:Volume:vn=3|combobox:Fruit:hp=listbox,v=Pear|option:Apple|option:Pear:se=2|tablist:|tab:One:se=2|tab:Two|button:Menu:ex=1,hp=menu|text:Search box|textbox:Search box:d=type here|list:|listitem:One|table:|rowgroup:|row:|columnheader:H|row:|cell:C"))
     }
+    fn hasReach:void () {
+        def r:DomRealm (this.realm("<html><head><style>.btn{color:rgb(1,1,1)} .btn:hover{color:rgb(0,0,255)} :root:has(.zz) .excal{color:rgb(9,0,0)} :where([data-slot=sa]:has(>[data-slot=sb])) .pe{padding-right:3px} :is(.fr > *){border-radius:4px} :is(.fr > *):has(+[data-slot=fp]){border-radius:0} .cal:has([data-week=w0]:hover) [data-week=w0]{background-color:rgb(1,2,3)} .f1 span:hover{color:red}</style></head><body><button id=btn class=btn>Products<svg id=chev width=10 height=10></svg></button><div class=cal><span id=w0a data-week=w0>1</span><span id=w0b data-week=w0>2</span></div><div id=sa data-slot=sa><p id=pe class=pe>p</p></div><div id=fr class=fr><div id=fc>c</div></div><div id=ex class=excal>e</div><div id=filler></div></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/hasreach.js"))))
+        this.check(("a :has() above the subject reaches only what it can (" + got + ")") (got == "true,true,rgb(0, 0, 255),rgb(0, 0, 255),true,rgb(1, 2, 3),true,rgba(0, 0, 0, 0),true,3px,true,0px,true,rgb(9, 0, 0),true"))
+    }
+    fn streams:void () {
+        def r:DomRealm (this.realm("<html><body></body></html>"))
+        r.runScripts()
+        r.eval((this.file("tests/streams.js")))
+        def got (r.eval((this.file("tests/streams.js"))))
+        this.check(("streams: ReadableStream, TransformStream and TextDecoder (" + got + ")") (got == "aä€😀b,5001,ab,Q"))
+    }
     fn lazyStyle:void () {
         def r:DomRealm (this.realm("<html><head><style>circle[r='5']{stroke:rgb(4,5,6)} path{fill:rgb(1,2,3)}</style></head><body><div id=w style='margin:1px 2px;width:10px;--v:3'><svg width=10 height=10 viewBox='0 0 10 10'><path id=p d='M0 0 L1 1'/><circle id=c r='4'/></svg><span>x</span></div></body></html>"))
         r.runScripts()
@@ -352,6 +365,8 @@ class RealmTest {
         this.controls()
         this.focus()
         this.a11y()
+        this.hasReach()
+        this.streams()
         this.lazyStyle()
         this.gridTrackCalc()
         this.overlay()
