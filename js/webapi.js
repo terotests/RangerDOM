@@ -111,6 +111,7 @@
   // presentationalHints; viewBox of the outer <svg> sizes it, not here)
   var SVG_GEOMETRY = { d: 1, points: 1, x: 1, y: 1, x1: 1, y1: 1, x2: 1, y2: 1, cx: 1, cy: 1, r: 1, rx: 1, ry: 1, dx: 1, dy: 1, pathLength: 1, viewBox: 1, preserveAspectRatio: 1 };
   function attrChanged(el, name, was, now) {
+    if (name === 'class' && now && docClsCache.set) docClsAdd(el);
     // (what DomStyle was told of it: the attribute names, and the values
     // of class, id and the ones its selectors read; a style attribute's
     // new text is not)
@@ -131,7 +132,7 @@
     // (the root's inline style too: what matches stays, what its children
     // take from it is inheritDown's. vaul sets the root's style for each
     // drawer that opens or closes.)
-    var reach = conn && doc && el.ownerDocument === doc && (el !== doc.documentElement || name === 'style') ? selectorReach() : 0;
+    var reach = conn && doc && el.ownerDocument === doc ? selectorReach() : 0;
     if (!reach) { changed(); return; }
     generation++;
     textStamp++;
@@ -405,6 +406,7 @@
   // added or moved restyled every node.
   // (detach: gone, the element taken out, and at, where it was)
   function treeChanged(p, c, gone, at) {
+    if (c && c.nodeType === 1 && docClsCache.set) docClsAdd(c, true);
     ancEpoch++; sigEpoch++; rsxChg++;
     // (a styled element put under ones never styled: they hold one now)
     if (c && c._es) for (var es = p; es && !es._es; es = es.parentNode) es._es = true;
@@ -655,6 +657,9 @@
     for (var i = 0; i < some.length; i++) {
       var at = some[i].at, keys = some[i].keys;
       if (top && (top === at || top.contains(at))) continue;
+      // (`:root:has(.x) .excalidraw` on a page with no .excalidraw: each
+      // change anywhere walked the whole page for one)
+      if (!keysInDoc(keys)) continue;
       var st = [];
       for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
       while (st.length) {
@@ -673,6 +678,10 @@
   // the subjects it reaches }; what of it a matches, merged
   function hasKMatch(a, km) {
     var out = null;
+    // (one look with all of km's keys first: most elements have none)
+    var all = km._all;
+    if (!all) { all = {}; for (var k0 in km) all[k0] = 1; Object.defineProperty(km, '_all', { value: all, enumerable: false }); }
+    if (!keyedBy(a, all)) return null;
     for (var key in km) {
       if (!keyedBy(a, oneKey(key))) continue;
       var v = km[key];
@@ -1111,9 +1120,31 @@
   // every namespace), without getAttribute's normalising
   // el's classes as a set, split again only when the attribute changed
   // the class names in the document, as of one ancEpoch
-  var docClsCache = { e: -1, set: null };
+  var docClsCache = { d: null, set: null };
+  function docClsAdd(e, deep) {
+    var set = docClsCache.set;
+    if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
+    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) set[c] = true; } }
+    one(e);
+    if (deep) eachElement(e, one);
+  }
+  // keys (as keyedBy reads them) of which some element of the page can
+  // have one: false when each is a class no element has
+  function keysInDoc(keys) {
+    var dc = null;
+    for (var k in keys) {
+      if (k.charAt(0) !== '.') return true;
+      if ((dc || (dc = docClasses()))[k.slice(1)]) return true;
+    }
+    return false;
+  }
+  // (built once per document, then only added to: a class put on an
+  // element of the page, or the classes of what is put in it, see
+  // docClsAdd. A class that went stays in: the set says which classes
+  // can be in the page. Built again for each class change, it walked
+  // the page for each one.)
   function docClasses() {
-    if (docClsCache.e === ancEpoch && docClsCache.set) return docClsCache.set;
+    if (docClsCache.d === doc && docClsCache.set) return docClsCache.set;
     var set = Object.create(null);
     if (doc && doc.documentElement) {
       var root = doc.documentElement;
@@ -1121,7 +1152,7 @@
       for (var c0 in cr) set[c0] = true;
       eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
     }
-    docClsCache = { e: ancEpoch, set: set };
+    docClsCache = { d: doc, set: set };
     return set;
   }
   // a class the subject of a :has() argument needs, or null
@@ -1134,10 +1165,12 @@
   function classSet(el) {
     var v = attrOf(el, 'class');
     if (el._clsV !== v || !el._clsSet) {
-      var set = Object.create(null);
-      if (v) { var l = v.split(/[ \t\n\f\r]+/); for (var i = 0; i < l.length; i++) if (l[i]) set[l[i]] = true; }
+      var set = Object.create(null), dl = [];
+      if (v) { var l = v.split(/[ \t\n\f\r]+/); for (var i = 0; i < l.length; i++) if (l[i] && !set[l[i]]) { set[l[i]] = true; dl.push('.' + l[i]); } }
       el._clsV = v;
       el._clsSet = set;
+      // (the classes as keys, '.x': keyedBy)
+      el._clsD = dl;
     }
     return el._clsSet;
   }
@@ -6788,6 +6821,24 @@
     for (var q = 0; q < comps.length; q++) out[q].comb = comps[q].comb;
     return { parts: out, spec: spec, pseudo: pseudoEl, key: keyOf(out[0].c) };
   }
+  // A rule's selector that is one :is() or :where() of one complex
+  // selector matches what that complex matches: matched, keyed and
+  // filtered by its ancestors as that one, with the outer specificity.
+  // Tailwind v4 writes `space-y-4` as `:where(.space-y-4 > :not(:last-child))`
+  // and the `*:` variant as `:is(.x > *)`: keyed `*`, each was tried on
+  // every element (reui.io: 200 000 tries for one restyle of the page).
+  // (Not for a :has() argument, where an :is() does not reach outside it.)
+  function flatTop(s) {
+    for (;;) {
+      var p = s.parts;
+      if (!p || p.length !== 1 || s.pseudo || p[0].c.length !== 1) return s;
+      var x = p[0].c[0];
+      if (x.t !== 'pseudo' || (x.n !== 'is' && x.n !== 'where') || !x.list || x.list.length !== 1) return s;
+      var inner = x.list[0];
+      if (!inner || inner.pseudo || !inner.parts || !inner.parts.length) return s;
+      s = { parts: inner.parts, spec: s.spec, pseudo: null, key: inner.key };
+    }
+  }
   function addSpec(spec, c) {
     for (var i = 0; i < c.length; i++) {
       var s = c[i];
@@ -7552,7 +7603,7 @@
           if (r.type === 1) {
             var list;
             try { list = parseSelectorList(r.selectorText); } catch (e) { continue; }
-            for (var k = 0; k < list.length; k++) self._rules.push({ sel: list[k], decls: r._decls, media: media, text: r.selectorText });
+            for (var k = 0; k < list.length; k++) self._rules.push({ sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText });
           } else if (r.type === 4) add(r.cssRules, media ? media + ' and ' + r.conditionText : r.conditionText);
           else if (r.type === 12 && r._ok) add(r.cssRules, media);
           else if (r._layer) add(r.cssRules, media);
@@ -7948,7 +7999,7 @@
     for (var i = 0; i < at.length; i++) {
       var n = at[i].name;
       if (keys['[' + n]) return true;
-      if (n === 'class') { var cl = String(at[i].value).split(/\s+/); for (var j = 0; j < cl.length; j++) if (cl[j] && keys['.' + cl[j]]) return true; }
+      if (n === 'class') { classSet(e); var cl = e._clsD; for (var j = 0; j < cl.length; j++) if (keys[cl[j]]) return true; }
     }
     return false;
   }
@@ -8299,7 +8350,7 @@
       var eq = true;
       for (var q2 = 0; q2 < list.length && eq; q2++) eq = o.list[q2] === list[q2] && o.of[q2] === list[q2]._index;
       if (!eq) continue;
-      var sh = { list: o.list, of: o.of, idx: o.idx, pidx: o.pidx, _sc: new Map(), _sa: o._sa, _base: o };
+      var sh = { list: o.list, of: o.of, idx: o.idx, pidx: o.pidx, _sc: o._sc, _sa: o._sa, _base: o };
       sigSets.push(sh); if (sigSets.length > 8) sigSets.shift();
       return sh;
     }
