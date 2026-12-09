@@ -4534,22 +4534,35 @@
     getBBox() {
       if (this.localName === 'text') {
         // its run's extent (svgTextRuns measures it as it is drawn)
-        var cs = computedOf(this), size = parseFloat(cs['font-size']) || 16, txt = this.textContent;
-        var w = canvasTextWidth(txt, { size: size, weight: cs['font-weight'] || '400' });
-        var len = function (v) { if (!v) return 0; v = String(v).trim().split(/[\s,]+/)[0]; return /em$/.test(v) ? parseFloat(v) * size : parseFloat(v) || 0; };
-        var x = len(this.getAttribute('x')) + len(this.getAttribute('dx')), y = len(this.getAttribute('y')) + len(this.getAttribute('dy'));
-        var anchor = this.getAttribute('text-anchor') || cs['text-anchor'];
-        if (anchor === 'middle') x -= w / 2; else if (anchor === 'end') x -= w;
-        return DOMRect(x, y - size * 0.89, w, size * 1.15);
+        var tb = svgTextBox(this, computedOf(this));
+        return DOMRect(tb.x, tb.base - tb.size * 0.89, tb.w, tb.size * 1.15);
       }
       var r = rectOf(this);
       return { x: 0, y: 0, width: r.width, height: r.height };
     }
     getTotalLength() { return 0; }
-    // user units to the svg's (no viewBox scale) and to the page's: the
-    // outer svg's box gives the shift
-    getCTM() { return new DOMMatrix(); }
-    getScreenCTM() { var s = this.localName === 'svg' ? this : this.ownerSVGElement || this; var r = rectOf(s); return new DOMMatrix([1, 0, 0, 1, r.left, r.top]); }
+    // user units to the outer svg's viewport (its viewBox fitted into its
+    // content box as preserveAspectRatio says, svgViewMatrix, then each
+    // transform down to this one) and to the page's (where that box is)
+    getCTM() {
+      var outer = this, chain = [];
+      for (var e = this; e && e.nodeType === 1 && e.namespaceURI === SVG_NS; e = e.parentNode) { outer = e; chain.unshift(e); }
+      reflow();
+      var u = svgUsedBox(outer), vm = svgViewMatrix(outer, u.w, u.h);
+      var m = new DOMMatrix([vm[0], 0, 0, vm[1], vm[2], vm[3]]);
+      for (var i = 1; i < chain.length; i++) {
+        var t = chain[i].getAttribute('transform');
+        if (t) { try { m = m.multiply(new DOMMatrix(t)); } catch (err) {} }
+      }
+      return m;
+    }
+    getScreenCTM() {
+      var outer = this;
+      for (var e = this; e && e.nodeType === 1 && e.namespaceURI === SVG_NS; e = e.parentNode) outer = e;
+      var r = rectOf(outer), cs = computedOf(outer);
+      var ox = r.left + (parseFloat(cs['border-left-width']) || 0) + (parseFloat(cs['padding-left']) || 0), oy = r.top + (parseFloat(cs['border-top-width']) || 0) + (parseFloat(cs['padding-top']) || 0);
+      return new DOMMatrix([1, 0, 0, 1, ox, oy]).multiply(this.getCTM());
+    }
   }
   class SVGGraphicsElement extends SVGElement {}
   class SVGSVGElement extends SVGGraphicsElement {
@@ -8174,7 +8187,11 @@
     'text-shadow': 1, 'caret-color': 1, 'pointer-events': 1, 'user-select': 1, '-webkit-user-select': 1, 'border-collapse': 1,
     'border-spacing': 1, 'empty-cells': 1, 'caption-side': 1, 'writing-mode': 1, 'text-orientation': 1, 'text-rendering': 1, '-webkit-font-smoothing': 1,
     'font-feature-settings': 1, 'font-variation-settings': 1, 'color-scheme': 1, 'accent-color': 1, 'text-decoration-skip-ink': 1,
-    'line-break': 1, 'text-wrap': 1, '-webkit-text-fill-color': 1, 'paint-order': 1, 'fill': 1, 'stroke': 1, 'stroke-width': 1, 'fill-rule': 1
+    'line-break': 1, 'text-wrap': 1, '-webkit-text-fill-color': 1, 'paint-order': 1, 'fill': 1, 'stroke': 1, 'stroke-width': 1, 'fill-rule': 1,
+    // (SVG's inherited properties: a <g text-anchor="middle"> centres its texts)
+    'fill-opacity': 1, 'stroke-opacity': 1, 'stroke-linecap': 1, 'stroke-linejoin': 1, 'stroke-dasharray': 1, 'stroke-dashoffset': 1,
+    'stroke-miterlimit': 1, 'clip-rule': 1, 'text-anchor': 1, 'dominant-baseline': 1, 'marker-start': 1, 'marker-mid': 1, 'marker-end': 1,
+    'shape-rendering': 1, 'image-rendering': 1, 'color-interpolation': 1, 'color-interpolation-filters': 1
   };
   var INITIAL = {
     'display': 'inline', 'position': 'static', 'color': 'rgb(0, 0, 0)', 'font-size': '16px', 'font-weight': '400',
@@ -9478,15 +9495,29 @@
     return k;
   }
   // the SVG attributes presentationalHints reads (cascade's key: the same)
-  var SVG_PRES = ['fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity', 'display', 'visibility', 'transform', 'fill-rule', 'stroke-linecap', 'stroke-linejoin', 'stop-color', 'stop-opacity'];
+  // (SVG 2, 6.6: the text and font ones too, written as attributes in most
+  // charts: <text font-size="12" text-anchor="middle">)
+  var SVG_PRES = ['fill', 'stroke', 'stroke-width', 'opacity', 'fill-opacity', 'stroke-opacity', 'display', 'visibility', 'transform', 'fill-rule', 'stroke-linecap', 'stroke-linejoin', 'stop-color', 'stop-opacity',
+    'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit', 'clip-rule', 'color', 'cursor', 'pointer-events', 'paint-order', 'shape-rendering', 'text-rendering', 'image-rendering',
+    'font-family', 'font-size', 'font-weight', 'font-style', 'font-variant', 'font-stretch', 'text-anchor', 'dominant-baseline', 'alignment-baseline', 'baseline-shift',
+    'letter-spacing', 'word-spacing', 'text-decoration', 'writing-mode', 'direction', 'unicode-bidi', 'marker-start', 'marker-mid', 'marker-end', 'vector-effect',
+    'flood-color', 'flood-opacity', 'lighting-color', 'color-interpolation', 'color-interpolation-filters'];
   var SVG_PRES_ATTR = {};
   for (var spi = 0; spi < SVG_PRES.length; spi++) SVG_PRES_ATTR[SVG_PRES[spi]] = 1;
+  // (a length attribute without a unit is in user units: px)
+  var SVG_PRES_LEN = { 'font-size': 1, 'letter-spacing': 1, 'word-spacing': 1, 'baseline-shift': 1 };
   function presentationalHints(el, out) {
     if (el.namespaceURI === SVG_NS) {
       // (one pass over the attributes: a path has three or four, and asking
       // for each of the fourteen names was a fifth of a chart's styling)
       var sa = el._attrs;
-      for (var i = 0; i < sa.length; i++) { var an = sa[i].name; if (SVG_PRES_ATTR[an] === 1 && out[an] === undefined) out[an] = sa[i]._v; }
+      for (var i = 0; i < sa.length; i++) {
+        var an = sa[i].name;
+        if (SVG_PRES_ATTR[an] !== 1 || out[an] !== undefined) continue;
+        var av = sa[i]._v;
+        if (SVG_PRES_LEN[an] === 1 && /^\s*[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?\s*$/i.test(av)) av = String(av).trim() + 'px';
+        out[an] = av;
+      }
       if (el.localName === 'svg') {
         var w = attrOf(el, 'width'), h = attrOf(el, 'height');
         if (w !== null && out.width === undefined) out.width = /^[\d.]+$/.test(w) ? w + 'px' : w;
@@ -13830,7 +13861,7 @@
   // paint the cascade gives it: a page's style sheet often sets fill and
   // stroke (`.icon path { fill: currentColor }`), which the markup alone
   // does not carry
-  var SVG_PAINT = ['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'opacity', 'fill-rule', 'stroke-linecap', 'stroke-linejoin'];
+  var SVG_PAINT = ['fill', 'stroke', 'stroke-width', 'fill-opacity', 'stroke-opacity', 'opacity', 'fill-rule', 'stroke-linecap', 'stroke-linejoin', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit'];
   var SVG_STOP = ['stop-color', 'stop-opacity'];
   // an outer <svg> without a viewBox draws its user units as pixels from
   // its top-left corner (and past its box: React Flow's edges are paths in
@@ -13844,16 +13875,72 @@
     if (at !== null || (cs[name] && cs[name] !== 'auto')) return null;
     return dflt;
   }
+  // the viewBox of an <svg> as [x, y, w, h], null without a usable one
+  function svgViewBoxOf(svg) {
+    var vb = (svg.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(parseFloat);
+    return vb.length === 4 && vb[2] > 0 && vb[3] > 0 && vb.every(isFinite) ? vb : null;
+  }
+  // its preserveAspectRatio as [align, meetOrSlice] (SVG 2, 8.3.2)
+  function svgParOf(svg) {
+    var p = (svg.getAttribute('preserveAspectRatio') || '').trim().split(/\s+/);
+    if (p[0] === 'defer') p.shift();
+    var al = /^(none|x(Min|Mid|Max)Y(Min|Mid|Max))$/.test(p[0] || '') ? p[0] : 'xMidYMid';
+    return [al, p[1] === 'slice' ? 'slice' : 'meet'];
+  }
+  // the viewBox to the viewport (w x h, the content box): SVG 2 8.2's
+  // equivalent transform of a viewBox and preserveAspectRatio, as
+  // [a, d, e, f] (scale and translation); the identity without a viewBox
+  function svgViewMatrix(svg, w, h) {
+    var vb = svgViewBoxOf(svg);
+    if (!vb || !(w > 0) || !(h > 0)) return [1, 1, 0, 0];
+    var par = svgParOf(svg), sx = w / vb[2], sy = h / vb[3];
+    if (par[0] !== 'none') { sx = sy = par[1] === 'slice' ? Math.max(sx, sy) : Math.min(sx, sy); }
+    var tx = -vb[0] * sx, ty = -vb[1] * sy;
+    if (par[0] !== 'none') {
+      if (par[0].indexOf('xMid') === 0) tx += (w - vb[2] * sx) / 2;
+      if (par[0].indexOf('xMax') === 0) tx += w - vb[2] * sx;
+      if (/YMid$/.test(par[0])) ty += (h - vb[3] * sy) / 2;
+      if (/YMax$/.test(par[0])) ty += h - vb[3] * sy;
+    }
+    return [sx, sy, tx, ty];
+  }
+  // whether its preserveAspectRatio is other than the host painter's
+  // (which fits a viewBox as xMidYMid meet)
+  function svgOwnPar(svg) {
+    var par = svgParOf(svg);
+    return svgViewBoxOf(svg) !== null && (par[0] !== 'xMidYMid' || par[1] !== 'meet');
+  }
   // svgs whose markup took their laid-out size (a pattern tiled over a
-  // `100%` rect): drawn again when the size changes
+  // `100%` rect, texts placed through the viewBox, a preserveAspectRatio of
+  // their own): drawn again when the size changes
   var boxSvgs = [];
-  function svgBoxSize(svg) {
+  // the size an outer <svg> is drawn at, its content box: the one CSS or
+  // its attributes give in px, else the box the host laid it out in, else
+  // what the host will lay out (one side by the viewBox's ratio; with
+  // neither side, as wide as its parent), else 300 x 150 (CSS 2 10.3.2)
+  function svgUsedBox(svg) {
     var cs = computedOf(svg);
-    var w = svgUsedSize(svg, cs, 'width', 300), h = svgUsedSize(svg, cs, 'height', 150);
+    var w = svgUsedSize(svg, cs, 'width', null), h = svgUsedSize(svg, cs, 'height', null);
     var b = boxes[svg.__id];
-    if ((w === null || h === null) && !b) return null;
+    if (b && (w === null || h === null)) {
+      var side = function (a, z) { return (parseFloat(cs['padding-' + a]) || 0) + (parseFloat(cs['padding-' + z]) || 0) + (parseFloat(cs['border-' + a + '-width']) || 0) + (parseFloat(cs['border-' + z + '-width']) || 0); };
+      var bw = Math.max(0, b[2] - side('left', 'right')), bh = Math.max(0, b[3] - side('top', 'bottom'));
+      if (cs['box-sizing'] === 'border-box') { if (w !== null) w = Math.max(0, w - side('left', 'right')); if (h !== null) h = Math.max(0, h - side('top', 'bottom')); }
+      return { w: w !== null ? w : bw, h: h !== null ? h : bh };
+    }
+    var vb = svgViewBoxOf(svg), r = vb ? vb[2] / vb[3] : 0;
+    if (r > 0 && w !== null && h === null) h = w / r;
+    if (r > 0 && h !== null && w === null) w = h * r;
+    if (r > 0 && w === null && h === null) {
+      var pb = svg.parentNode && boxes[svg.parentNode.__id];
+      w = pb ? pb[2] : 300;
+      h = w / r;
+    }
+    return { w: w !== null ? w : 300, h: h !== null ? h : 150 };
+  }
+  function svgBoxSize(svg) {
+    var r = svgUsedBox(svg);
     if (boxSvgs.indexOf(svg) < 0) boxSvgs.push(svg);
-    var r = { w: w !== null ? w : b[2], h: h !== null ? h : b[3] };
     svg._usedBox = r.w + ',' + r.h;
     return r;
   }
@@ -13895,16 +13982,18 @@
     for (var c = 0; c < pat._c.length; c++) body += serializeSvg(pat._c[c]);
     return '<pattern id="' + escapeAttr(m[1]) + '" patternUnits="userSpaceOnUse" x="' + fmtNum(ox) + '" y="' + fmtNum(oy) + '" width="' + fmtNum(pw) + '" height="' + fmtNum(ph) + '">' + body + '</pattern>';
   }
-  // an svg's <text> (React Flow's edge labels): the host's SVG painter has
-  // no text, so each one is a span placed over the picture where its
-  // baseline is (x, y, dx, dy, text-anchor; the translations of the groups
-  // around it), and the svg a box holding both
-  function svgTextRuns(svg) {
+  // an svg's <text> (React Flow's edge labels, a chart's labels): the
+  // host's SVG painter has no text, so each one is a span placed over the
+  // picture where its baseline is (x, y, dx, dy, text-anchor,
+  // dominant-baseline; the transforms of the groups around it and the
+  // viewBox's to the box, svgViewMatrix), its font scaled with them
+  function svgTextRuns(svg, size) {
     var runs = [];
+    var vm = svgViewMatrix(svg, size.w, size.h);
     (function walk(e, m) {
       for (var i = 0; i < e._c.length; i++) {
         var c = e._c[i];
-        if (c.nodeType !== 1 || c.localName === 'pattern' || c.localName === 'defs' || c.localName === 'clipPath' || c.localName === 'mask') continue;
+        if (c.nodeType !== 1 || c.localName === 'pattern' || c.localName === 'defs' || c.localName === 'clipPath' || c.localName === 'mask' || c.localName === 'marker' || c.localName === 'symbol') continue;
         var cs = computedOf(c);
         if (cs.display === 'none') continue;
         var t = c.getAttribute('transform');
@@ -13914,42 +14003,74 @@
           if (cs.visibility === 'hidden') continue;
           var txt = c.textContent;
           if (!txt) continue;
-          var size = parseFloat(cs['font-size']) || 16;
-          var len = function (v) { if (!v) return 0; v = String(v).trim().split(/[\s,]+/)[0]; return /em$/.test(v) ? parseFloat(v) * size : parseFloat(v) || 0; };
-          var x = len(c.getAttribute('x')) + len(c.getAttribute('dx')), y = len(c.getAttribute('y')) + len(c.getAttribute('dy'));
-          var w = canvasTextWidth(txt, { size: size, weight: cs['font-weight'] || '400' });
-          var anchor = c.getAttribute('text-anchor') || cs['text-anchor'];
-          if (anchor === 'middle') x -= w / 2; else if (anchor === 'end') x -= w;
-          var p = cm.transformPoint({ x: x, y: y });
-          runs.push({ el: c, x: p.x, y: p.y, w: w, size: size * Math.sqrt(Math.abs(cm.a * cm.d - cm.b * cm.c)), cs: cs, text: txt });
+          var tb = svgTextBox(c, cs);
+          // (its size by the vertical scale, a stretch across as scale(),
+          // preserveAspectRatio none; a turn as rotate(), a skew left out)
+          var det = Math.abs(cm.a * cm.d - cm.b * cm.c), k, turn = null;
+          if (Math.abs(cm.b) < 1e-9 && Math.abs(cm.c) < 1e-9) {
+            // (the host scales a box by one factor: a stretch keeps the
+            // text's height, and its anchor point stays where it was)
+            k = Math.abs(cm.d) || 1;
+          } else {
+            k = Math.sqrt(det) || 1;
+            turn = 'rotate(' + fmtNum(Math.atan2(cm.b, cm.a) * 180 / Math.PI) + 'deg)';
+          }
+          // (the anchor point where the transforms put it, the run's start
+          // its share of the width back along the run's direction)
+          var p = cm.transformPoint({ x: tb.ax, y: tb.base });
+          var ul = Math.sqrt(cm.a * cm.a + cm.b * cm.b) || 1, back = tb.frac * tb.w * k;
+          p = { x: p.x - back * cm.a / ul, y: p.y - back * cm.b / ul };
+          runs.push({ el: c, x: p.x, y: p.y, w: tb.w, size: tb.size * k, turn: turn, cs: cs, text: txt });
         } else walk(c, cm);
       }
-    })(svg, new DOMMatrix());
+    })(svg, new DOMMatrix([vm[0], 0, 0, vm[1], vm[2], vm[3]]));
     return runs;
   }
+  // a <text>'s run in its user units: its start x (after text-anchor), its
+  // baseline y (after dominant-baseline), width and font size
+  function svgTextBox(c, cs) {
+    var size = parseFloat(cs['font-size']) || 16, txt = c.textContent;
+    var w = canvasTextWidth(txt, { size: size, weight: cs['font-weight'] || '400' });
+    var ls = parseFloat(cs['letter-spacing']);
+    if (ls) w += ls * txt.length;
+    var len = function (v) { if (!v) return 0; v = String(v).trim().split(/[\s,]+/)[0]; return /em$/.test(v) ? parseFloat(v) * size : parseFloat(v) || 0; };
+    var x = len(c.getAttribute('x')) + len(c.getAttribute('dx')), y = len(c.getAttribute('y')) + len(c.getAttribute('dy'));
+    var anchor = cs['text-anchor'] || c.getAttribute('text-anchor');
+    var rtl = cs.direction === 'rtl';
+    var ax = x, frac = anchor === 'middle' ? 0.5 : (anchor === 'end') !== rtl ? 1 : 0;
+    x -= frac * w;
+    // (the baseline from the em box of Arial's metrics, which the spans
+    // are drawn in: ascent .905, descent .212, x-height .519)
+    var db = cs['dominant-baseline'] || c.getAttribute('dominant-baseline') || c.getAttribute('alignment-baseline') || '';
+    var shift = { central: 0.3465, middle: 0.26, hanging: 0.72, 'text-before-edge': 0.905, 'text-top': 0.905, 'text-after-edge': -0.212, 'text-bottom': -0.212, ideographic: -0.212, mathematical: 0.35 }[db] || 0;
+    return { x: x, ax: ax, frac: frac, base: y + shift * size, w: w, size: size };
+  }
   function svgTexts(n, o) {
-    var runs = svgTextRuns(n);
+    if (!n.querySelector('text')) return;
+    var size = svgBoxSize(n);
+    var runs = svgTextRuns(n, size);
     if (!runs.length) return;
-    var size = svgBoxSize(n) || { w: 300, h: 150 };
-    var box = { display: 'block', position: 'absolute', left: '0px', top: '0px', width: fmtNum(size.w) + 'px', height: fmtNum(size.h) + 'px' };
-    var kids = [{ i: n.__id + 'c0', t: 'svg:svg', s: box, a: o.a && o.a.viewBox ? { viewBox: o.a.viewBox } : {}, svg: o.svg }];
+    // (the spans in px of the svg's content box: the svg keeps its own
+    // size, set by CSS, its attributes or its viewBox, and the host lays
+    // the spans over it)
+    var kids = [];
     for (var j = 0; j < runs.length; j++) {
       var r = runs[j], cs = r.cs;
       var fill = cs.fill && !/^(none|url\()/.test(cs.fill) ? cs.fill : 'rgb(0, 0, 0)';
+      if (/^currentcolor$/i.test(fill)) fill = cs.color || 'rgb(0, 0, 0)';
       var st = { display: 'block', position: 'absolute', left: fmtNum(r.x) + 'px', top: fmtNum(r.y - r.size * 0.89) + 'px', 'font-size': fmtNum(r.size) + 'px',
         'line-height': fmtNum(r.size) + 'px', 'font-family': cs['font-family'] || 'Arial', color: normalizeColor(fill), 'white-space': 'pre' };
-      if (cs['font-weight'] && cs['font-weight'] !== '400') st['font-weight'] = cs['font-weight'];
+      if (cs['font-weight'] && cs['font-weight'] !== '400' && cs['font-weight'] !== 'normal') st['font-weight'] = cs['font-weight'];
       if (cs['font-style'] && cs['font-style'] !== 'normal') st['font-style'] = cs['font-style'];
-      if (cs['fill-opacity'] && cs['fill-opacity'] !== '1') st.opacity = cs['fill-opacity'];
+      if (cs['font-variant'] && cs['font-variant'] !== 'normal') st['font-variant'] = cs['font-variant'];
+      var ls = parseFloat(cs['letter-spacing']);
+      if (ls) st['letter-spacing'] = fmtNum(ls * r.size / (parseFloat(cs['font-size']) || 16)) + 'px';
+      if (cs['text-decoration'] && !/^none/.test(cs['text-decoration'])) st['text-decoration'] = cs['text-decoration'];
+      var op = (parseFloat(cs['fill-opacity']) >= 0 ? parseFloat(cs['fill-opacity']) : 1) * (parseFloat(cs.opacity) >= 0 ? parseFloat(cs.opacity) : 1);
+      if (op < 1) st.opacity = fmtNum(op);
+      if (r.turn) { st.transform = r.turn; st['transform-origin'] = '0px ' + fmtNum(r.size * 0.89) + 'px'; }
       kids.push({ i: n.__id + 'c' + (j + 1), t: 'span', s: st, c: [{ i: n.__id + 'c' + (j + 1) + 't', x: r.text }] });
     }
-    delete o.svg;
-    o.t = 'div';
-    o.s = o.s || {};
-    if (!o.s.position || o.s.position === 'static') o.s.position = 'relative';
-    if (!o.s.display || o.s.display === 'inline') o.s.display = 'inline-block';
-    o.s.width = fmtNum(size.w) + 'px';
-    o.s.height = fmtNum(size.h) + 'px';
     o.c = kids;
   }
   // a path's marker-start / marker-end (React Flow's arrowheads, defined
@@ -14054,11 +14175,17 @@
       var uw = svgUsedSize(n, cs, 'width', 300), uh = svgUsedSize(n, cs, 'height', 150);
       if (uw !== null && uh !== null) { s += ' width="' + uw + '" height="' + uh + '"'; sized = true; }
     }
+    // (a preserveAspectRatio the host's painter does not follow, which
+    // fits every viewBox as xMidYMid meet: the box's own px as the viewBox
+    // and the drawing in a group carrying svgViewMatrix)
+    var ownPar = outer && svgOwnPar(n) ? svgBoxSize(n) : null;
+    if (ownPar) s += ' viewBox="0 0 ' + fmtNum(ownPar.w) + ' ' + fmtNum(ownPar.h) + '"';
     var box = null;
     for (var i = 0; i < n._attrs.length; i++) {
       var an = n._attrs[i].name;
       if (an === 'class' || an === 'style' || SVG_PAINT.indexOf(an) >= 0 || SVG_STOP.indexOf(an) >= 0) continue;
       if (sized && (an === 'width' || an === 'height')) continue;
+      if (ownPar && (an === 'viewBox' || an === 'preserveAspectRatio')) continue;
       var av = n._attrs[i]._v;
       // a shape's length in % (React Flow's background rect, 100%) of the
       // outer svg's size, which the host's SVG parser does not resolve
@@ -14078,7 +14205,9 @@
       s += ' ' + paint[p] + '="' + escapeAttr(String(v)) + '"';
     }
     s += '>';
+    if (ownPar) { var vm = svgViewMatrix(n, ownPar.w, ownPar.h); s += '<g transform="matrix(' + [vm[0], 0, 0, vm[1], vm[2], vm[3]].map(fmtNum).join(' ') + ')">'; }
     for (var j = 0; j < n._c.length; j++) s += serializeSvg(n._c[j]);
+    if (ownPar) s += '</g>';
     return s + '</' + n._qname + '>' + markers;
   }
   function render(delta) {
@@ -16187,8 +16316,8 @@
       for (var bs = 0; bs < boxSvgs.length; bs++) {
         var sv = boxSvgs[bs], sb = boxes[sv.__id];
         if (!sb) continue;
-        var scs = computedOf(sv), uw = svgUsedSize(sv, scs, 'width', 300), uh = svgUsedSize(sv, scs, 'height', 150);
-        if (sv._usedBox !== (uw !== null ? uw : sb[2]) + ',' + (uh !== null ? uh : sb[3])) textChanged(sv);
+        var ub = svgUsedBox(sv);
+        if (sv._usedBox !== ub.w + ',' + ub.h) textChanged(sv);
       }
     }
     if (m.boxes && pctTransforms.length) {
