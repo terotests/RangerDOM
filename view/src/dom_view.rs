@@ -2506,7 +2506,16 @@ impl DomView {
             return DomView::esc(&n.borrow().getText("x"));
         }
         if n.borrow().has("svg") {
-            return n.borrow().getText("svg");
+            // (with its texts, svgTexts: the spans after the picture)
+            let mut sv: String = n.borrow().getText("svg");
+            let skids: Rc<RefCell<JsonValue>> = n.borrow().get("c");
+            if skids.borrow().kind == 4 {
+                let __it_sk = skids.borrow().items.clone();
+                for c in __it_sk.iter().cloned() {
+                    sv = format!("{}{}", sv, DomView::htmlOf(&c, boxes));
+                }
+            }
+            return sv;
         }
         let t: String = n.borrow().getText("t");
         if t.is_empty() {
@@ -7737,7 +7746,19 @@ impl DomView {
             if !vb.is_empty() {
                 EVGElement::set_attribute(&p, "viewBox", vb.clone());
             }
+            // (with texts over it, svgTexts, the containing block of their
+            // absolute spans)
+            let skids: Rc<RefCell<JsonValue>> = n.borrow().get("c");
+            let stexts: bool = skids.borrow().kind == 4 && !skids.borrow().items.is_empty();
+            let spos0: String = s.borrow().getText("position");
+            if stexts && (spos0.is_empty() || spos0 == "static") {
+                self.putPage(&s, "position", "relative");
+            }
             self.style(&p, &s, "inline-block");
+            // (a picture of its own size keeps it in a flex line: its
+            // automatic minimum size is that size, CSS Flexbox 4.5; one of
+            // a viewBox only is as wide as the line and shrinks with it,
+            // below at fill)
             EVGElement::set_attribute(&p, "flex-shrink", "0".to_string());
             // in a line: on the baseline (flush), or where vertical-align says
             let va: String = s.borrow().getText("vertical-align");
@@ -7840,6 +7861,14 @@ impl DomView {
             } else {
                 if fill {
                     EVGElement::set_attribute(&p, "width", "100%".to_string());
+                    let fsh: String = s.borrow().getText("flex-shrink");
+                    if self.inFlex && fsh != "0" {
+                        EVGElement::set_attribute(&p, "flex-shrink", "1".to_string());
+                        let fmw: String = s.borrow().getText("min-width");
+                        if fmw.is_empty() || fmw == "auto" {
+                            EVGElement::set_attribute(&p, "min-width", "0px".to_string());
+                        }
+                    }
                 } else {
                     if !sh.is_empty() {
                         if aw == 0.0 && (ratio > 0.0 && DomView::pxOf(&DomView::px(&sh)) > 0.0) {
@@ -7907,12 +7936,38 @@ impl DomView {
             // positioned, it paints over its in-flow siblings as a box does
             // (below): a search field's icon set over the field
             let svpz: String = s.borrow().getText("z-index");
-            if (spos == "absolute" || (spos == "fixed" || (spos == "relative" || spos == "sticky"))) && !svpz.starts_with("-") {
+            if (spos0 == "absolute" || (spos0 == "fixed" || (spos0 == "relative" || spos0 == "sticky"))) && !svpz.starts_with("-") {
                 EVGElement::set_attribute(&p, "paint-late", "true".to_string());
                 if svpz.parse::<i64>().ok().is_some() && svpz != "0" {
                     EVGElement::set_attribute(&p, "paint-z", svpz.clone());
                 }
                 self.lateCount += 1;
+            }
+            // its <text> as spans webapi.js placed in the box (svgTexts:
+            // through the viewBox, in px of the content box), over the
+            // picture; the picture keeps the size it has without them
+            if stexts {
+                let was_flex: bool = self.inFlex;
+                let was_outer: Rc<RefCell<JsonValue>> = self.outerS.clone();
+                self.inFlex = false;
+                self.outerS = Rc::clone(&s);
+                // (the containing block of the spans, as a positioned box is)
+                let was_csc: i64 = self.clipSinceCb;
+                self.clipSinceCb = 0;
+                self.positioned += 1;
+                EVGElement::set_attribute(&p, "cb", "true".to_string());
+                self.cbStyles.push(s.clone());
+                let __it_sk = skids.borrow().items.clone();
+                for kid in __it_sk.iter().cloned() {
+                    let kinh: Rc<RefCell<JsonValue>> = self.inherit(&inh, &kid.borrow().get("s"));
+                    let ke: Rc<RefCell<EVGElement>> = self.element(&kid, kinh.clone());
+                    EVGElement::add_child(&p, Rc::clone(&ke));
+                }
+                self.positioned -= 1;
+                self.cbStyles.remove(((self.cbStyles.len() as i64) - 1) as usize);
+                self.clipSinceCb = was_csc;
+                self.inFlex = was_flex;
+                self.outerS = was_outer.clone();
             }
             return p;
         }
