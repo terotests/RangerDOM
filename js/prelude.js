@@ -70,7 +70,8 @@ function clearTimeout(id) {
 var clearInterval = clearTimeout;
 window.setTimeout = setTimeout; window.clearTimeout = clearTimeout;
 window.setInterval = setInterval; window.clearInterval = clearInterval;
-window.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
+// (queueMicrotask is the engine's: one made here of the global Promise ran
+// for ever under a page whose Promise polyfill schedules with it, core-js's)
 
 function __tick(ms) {
   var until = __clock + Math.max(0, Number(ms) || 0);
