@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! CssParse -- a page's style sheet read as webapi.js reads it
 //! (parseSheetText, parseDeclarations, parseSelectorList), for webapi.js
-//! through the host (`__hostSync`, a request `U+0001 S C U+0001 text`,
+//! through the host (`__hostSync`, a request `U+0001 S U+0001 C U+0001 text`,
 //! DomStyle::call). The answer is the sheet as JSON, which webapi.js turns
 //! into its CSSOM rules (rcssBuild) without reading the text itself:
 //!

@@ -19,10 +19,15 @@
 //!                          reads is sent empty); ns "" is HTML's
 //!   S  n json              a selector as webapi.js parsed it, by its
 //!                          number n (kept until R)
-//!   L  n json              a rule set by its number n, in use from now
-//!                          (see webapi.js rsxRules): {"w": [selector n...],
-//!                          "f": [flags...], "idx": {key: [w...]},
-//!                          "pidx": {pseudo: {key: [w...]}}}; 64 are kept
+//!   s  n sels flags ua decls idx pidx
+//!                          one sheet's rules, by its number n (512 kept):
+//!                          each rule's selector and flags, in the sheet's
+//!                          order; their declarations (RX only, declsOf's
+//!                          form with a fourth field, rules joined by
+//!                          U+0004); key U+0002 rule,rule… joined by U+0003,
+//!                          for a pseudo-element after its name and U+0002
+//!   l  n s,s,…             rule set n, the rules of those sheets one after
+//!                          the other, in use from now; 64 are kept
 //!   U  n                   rule set n again (one let go of: the next Q is
 //!                          answered "!")
 //!   E  old new             a new session number: the page tells each
@@ -33,7 +38,7 @@
 //!   T                      what it did: {"queries", "elements", "rules",
 //!                          "sets"}
 //!
-//! A request with Q gets "h,h,…|c,c,…": the rules (by their place in "w")
+//! A request with Q gets "h,h,…|c,c,…": the rules (by their place in the set)
 //! that match, and the ones it leaves to webapi.js (state the page holds,
 //! as :hover or :checked, :has(), a sibling combinator), which it then
 //! matches itself. "?" when it was not told of the element.
@@ -42,8 +47,8 @@
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
 use crate::css_parse::CssParse;
+use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
-use crate::dom_tree::{is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
 use std::collections::HashMap;
@@ -86,6 +91,15 @@ const P_HOVER: i64 = 24;
 const P_ACTIVE: i64 = 25;
 // one webapi.js answers itself
 const P_JS: i64 = 99;
+// :host and :host-context: in the page's own tree (RX renders no page with
+// shadow roots) none; a question (Q) leaves them to webapi.js
+const P_HOST: i64 = 26;
+// :has(): RX matches it over the elements it was told with their children;
+// a question leaves it to webapi.js
+const P_HAS: i64 = 27;
+const P_LANG: i64 = 28;
+const P_DISABLED: i64 = 29;
+const P_ENABLED: i64 = 30;
 
 /// elements kept before DomStyle lets go of them all
 const MAX_ELEMENTS: usize = 200000;
@@ -128,6 +142,12 @@ pub struct Sel {
     /// nodes (RX), left to webapi.js when it asks (Q), whose cascade keeps
     /// the hits of elements alike and tries again only what it was left
     pub state: bool,
+    /// an argument of :has(): how its subject is to the element (' ', '>',
+    /// '+', '~'), and a class its subject needs ("" none)
+    pub rel: String,
+    pub ck: String,
+    /// its specificity
+    pub spec: Vec<i64>,
 }
 
 pub struct El {
@@ -151,6 +171,10 @@ pub struct El {
     pub known: bool,
     /// the parent's slot (0 none)
     pub pslot: usize,
+    /// its element children as webapi.js told them for one element's match
+    /// (k), where RX was not told of them or may be behind
+    pub ek: Vec<i64>,
+    pub ekOn: bool,
     /// its own names' bits in the ancestor filter (type, id, classes)
     pub bits: Vec<i64>,
 }
@@ -172,6 +196,8 @@ impl El {
             anc: vec![0, 0, 0, 0],
             ancGen: 0,
             known: false,
+            ek: Vec::new(),
+            ekOn: false,
             pslot: 0,
             bits: vec![0, 0, 0, 0],
         }
@@ -248,6 +274,10 @@ pub struct RxEl {
     /// the last walk: its style, its parent's, the epoch, why it is a hole
     pub cs: usize,
     pub pcs: usize,
+    /// a hole for its transitions: the style it was drawn with before
+    pub base: usize,
+    /// a hole whose style cannot be told here (a shadow host)
+    pub opaque: bool,
     pub ep: i64,
     pub why: String,
     /// 0 not walked, 1 a node, 2 nothing (display none), 3 a hole
@@ -297,6 +327,8 @@ impl RxEl {
             told: false,
             cs: 0,
             pcs: 0,
+            base: 0,
+            opaque: false,
             ep: 0,
             why: String::new(),
             state: 0,
@@ -320,10 +352,13 @@ impl RxEl {
     }
 }
 
-/// a rule's declarations (D), in the order webapi.js's buildSpec sets them
+/// a rule's declarations, and what the cascade orders it by (webapi.js
+/// buildSpec's sort; its sheet's place is the rule's own in the set)
 pub struct RuleDecl {
-    pub rank: i64,
     pub ua: bool,
+    pub s0: i64,
+    pub s1: i64,
+    pub s2: i64,
     pub names: Vec<usize>,
     pub vals: Vec<i64>,
     pub imp: Vec<bool>,
@@ -336,14 +371,67 @@ fn logical_name(n: &str) -> bool {
     n.contains("-inline") || n.contains("-block") || n.starts_with("inset-") || n == "inline-size" || n == "block-size" || n.contains("inline-size") || n.contains("block-size")
 }
 
-/// a rule set webapi.js sent before (L), kept for when it is used again (U)
+/// one sheet's rules (s), kept for every rule set it is in
+pub struct SheetRec {
+    pub rules: Vec<Rc<Sel>>,
+    pub flags: Vec<i64>,
+    pub decls: Vec<Rc<RuleDecl>>,
+    pub keys: KeyIndex,
+    pub sib: bool,
+    pub has: bool,
+}
+
+/// rules by key: a key's list by its place in lists (a list in a map is
+/// copied out of it in C++); a pseudo-element's keys after its name and
+/// U+0001
+pub struct KeyIndex {
+    pub at: HashMap<String, usize>,
+    pub lists: Vec<Vec<usize>>,
+    /// the pseudo-elements that have rules
+    pub pes: Vec<String>,
+}
+
+impl KeyIndex {
+    fn new() -> KeyIndex {
+        KeyIndex { at: HashMap::new(), lists: Vec::new(), pes: Vec::new() }
+    }
+
+    fn add(&mut self, key: &str, l: &Vec<usize>, base: usize) {
+        let k = match self.at.get(key) {
+            Some(&q) => q as i64,
+            None => -1,
+        };
+        let mut i = k;
+        if k < 0 {
+            i = self.lists.len() as i64;
+            self.at.insert(key.to_string(), i as usize);
+            self.lists.push(Vec::new());
+        }
+        // (pushed in place: a list taken out first is a copy in C++)
+        for &r in l.iter() {
+            self.lists[i as usize].push(r + base);
+        }
+    }
+}
+
+/// a rule set webapi.js sent before (l), kept for when it is used again (U)
 pub struct RuleSet {
     pub rules: Vec<Rc<Sel>>,
     /// per rule: 1 it applies (its media query, its sheet's pseudo-elements),
     /// 2 it is under more than one key
     pub flags: Vec<i64>,
-    pub idx: HashMap<String, Vec<usize>>,
-    pub pidx: HashMap<String, HashMap<String, Vec<usize>>>,
+    pub decls: Vec<Rc<RuleDecl>>,
+    /// the small sheets' rules in one index, the large ones' in their own
+    /// with the place of their first rule
+    pub keys: KeyIndex,
+    pub big: Vec<Rc<SheetRec>>,
+    pub bases: Vec<usize>,
+    pub pes: HashMap<String, i64>,
+    /// a rule has a sibling combinator: a change in an element restyles
+    /// the siblings after it (RX)
+    pub sib: bool,
+    /// a rule has :has(): a change under an element restyles it (RX)
+    pub has: bool,
 }
 
 pub struct DomStyle {
@@ -357,6 +445,24 @@ pub struct DomStyle {
     pub gen: i64,
     /// the rule set in use (webapi.js's number cur), and all it sent
     pub rs: Rc<RefCell<RuleSet>>,
+    /// what a selector needed and RX was not told (siblings, children, a
+    /// state webapi.js holds): the element is webapi.js's then
+    sibMiss: Rc<RefCell<Vec<String>>>,
+    /// what RX was told of the children is the page as it is now: always in
+    /// a walk; in one element's match (Q, H) when webapi.js says so
+    fresh: bool,
+    /// one element's style for webapi.js (H): its inline declarations and
+    /// those its attributes stand for (oneLow: below the UA's too)
+    one: bool,
+    oneInl: Vec<(usize, i64, bool)>,
+    oneHint: Vec<(usize, i64, bool)>,
+    oneLow: bool,
+    /// the pseudo-element box the element styled last has ("" none)
+    rxPe: String,
+    /// why the last walk's nodes are not all there
+    missWhy: String,
+    /// the classes of :has() subjects some element of the page has (O)
+    hasCls: HashMap<String, bool>,
     pub hasRules: bool,
     cur: i64,
     sets: HashMap<i64, Rc<RefCell<RuleSet>>>,
@@ -372,7 +478,7 @@ pub struct DomStyle {
     // ---- RX (computed styles and render nodes)
     pub tree: DomTree,
     rx: Vec<RxEl>,
-    decls: HashMap<i64, Rc<Vec<RuleDecl>>>,
+    sheets: HashMap<i64, Rc<SheetRec>>,
     texts: HashMap<i64, String>,
     textNodes: HashMap<i64, (String, Rc<RefCell<JsonValue>>)>,
     holeJson: HashMap<i64, String>,
@@ -411,7 +517,7 @@ impl Default for DomStyle {
 
 impl RuleSet {
     pub fn new() -> RuleSet {
-        RuleSet { rules: Vec::new(), flags: Vec::new(), idx: HashMap::new(), pidx: HashMap::new() }
+        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false }
     }
 }
 
@@ -424,6 +530,15 @@ impl DomStyle {
             sels: HashMap::new(),
             gen: 1,
             rs: Rc::new(RefCell::new(RuleSet::new())),
+            sibMiss: Rc::new(RefCell::new(Vec::new())),
+            fresh: true,
+            one: false,
+            oneInl: Vec::new(),
+            oneHint: Vec::new(),
+            oneLow: false,
+            rxPe: String::new(),
+            missWhy: String::new(),
+            hasCls: HashMap::new(),
             hasRules: false,
             cur: -1,
             sets: HashMap::new(),
@@ -434,7 +549,7 @@ impl DomStyle {
             ids: Vec::new(),
             tree: DomTree::new(),
             rx: Vec::new(),
-            decls: HashMap::new(),
+            sheets: HashMap::new(),
             texts: HashMap::new(),
             textNodes: HashMap::new(),
             holeJson: HashMap::new(),
@@ -480,11 +595,12 @@ impl DomStyle {
         self.gen += 1;
         self.ids = vec![0];
         self.rx = Vec::new();
-        self.decls = HashMap::new();
+        self.sheets = HashMap::new();
         self.texts = HashMap::new();
         self.textNodes = HashMap::new();
         self.holeJson = HashMap::new();
         self.psMap = HashMap::new();
+        self.hasCls = HashMap::new();
         self.rxEpoch += 1;
         // (a new page, maybe in a new realm that numbers its sessions from
         // the start again: no style is taken as sent)
@@ -499,9 +615,10 @@ impl DomStyle {
     /// A request (DomStyle::mine) and its answer.
     pub fn call(&mut self, request: &str) -> String {
         // (a style sheet to read, webapi.js rcss: its text is the rest of
-        // the request, whatever characters it has)
-        if request.starts_with("\u{1}SC\u{1}") {
-            return CssParse::sheet(&request[4..]);
+        // the request, whatever characters it has. \u{1} before C: no
+        // record starts so, a C record (a parent style) first is not one)
+        if request.starts_with("\u{1}S\u{1}C\u{1}") {
+            return CssParse::sheet(&request[5..]);
         }
         // (a page's markup, webapi.js rhtml)
         if request.starts_with("\u{1}SHTML\u{1}") {
@@ -568,7 +685,12 @@ impl DomStyle {
                         }
                     }
                 }
-                "L" => {
+                "s" => {
+                    if f.len() >= 8 {
+                        self.sheetRules(&f);
+                    }
+                }
+                "l" => {
                     if f.len() >= 3 {
                         let n = num(f[1]);
                         self.setRules(n, f[2]);
@@ -592,11 +714,6 @@ impl DomStyle {
                     if f.len() >= 2 {
                         self.tree.setTables(f[1]);
                         self.rxEpoch += 1;
-                    }
-                }
-                "D" => {
-                    if f.len() >= 3 {
-                        self.rxDecls(num(f[1]), f[2]);
                     }
                 }
                 "B" => {
@@ -650,6 +767,29 @@ impl DomStyle {
                         };
                     }
                 }
+                "A" => {
+                    if f.len() >= 4 {
+                        self.tree.varsFrom(num(f[1]), num(f[2]), f[3]);
+                    }
+                }
+                "O" => {
+                    // (classes of :has() subjects now in the page: each
+                    // element styled again)
+                    if f.len() >= 2 {
+                        for c in f[1].split(' ') {
+                            if !c.is_empty() {
+                                self.hasCls.insert(c.to_string(), true);
+                            }
+                        }
+                        self.rxEpoch += 1;
+                    }
+                }
+                "M" => {
+                    if f.len() >= 2 {
+                        self.tree.setRegistered(f[1]);
+                        self.rxEpoch += 1;
+                    }
+                }
                 "C" => {
                     if f.len() >= 3 {
                         let c = self.tree.styleFrom(f[2]);
@@ -659,6 +799,35 @@ impl DomStyle {
                 "Z" => {
                     self.walks += 1;
                     out = self.rxWalk(&f);
+                }
+                "k" => {
+                    if f.len() >= 3 {
+                        let k = self.slotOf(num(f[1]));
+                        let mut l: Vec<i64> = Vec::new();
+                        if !f[2].is_empty() {
+                            for c in f[2].split(',') {
+                                l.push(num(c));
+                            }
+                        }
+                        self.els[k].ek = l;
+                        self.els[k].ekOn = true;
+                    }
+                }
+                "a" => {
+                    if f.len() >= 3 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        if self.rx[k].ax != f[2] {
+                            self.rx[k].ax = f[2].to_string();
+                            self.rx[k].patchOk = false;
+                            self.rx[k].dirty = true;
+                            self.rxTick += 1;
+                            self.rxTouchUp(k);
+                        }
+                    }
+                }
+                "H" => {
+                    out = self.rxOne(&f);
                 }
                 "J" => {
                     if f.len() >= 3 {
@@ -680,7 +849,9 @@ impl DomStyle {
                     if f.len() > 3 && num(f[3]) != self.session {
                         out = "!".to_string();
                     } else {
+                        self.fresh = f.len() > 4 && f[4] == "1";
                         out = self.query(num(f[1]), if f.len() > 2 { f[2] } else { "" });
+                        self.fresh = true;
                     }
                 }
                 _ => {}
@@ -745,42 +916,131 @@ impl DomStyle {
             self.rxTick += 1;
             self.rxDirtyDown(k);
             self.rxTouchUp(k);
+            if self.rs.borrow().sib {
+                self.rxDirtyAfter(pslot, id);
+            }
+            self.rxHasUp(pslot);
         }
+        e.ek = self.els[k].ek.clone();
+        e.ekOn = self.els[k].ekOn;
         self.els[k] = e;
     }
 
-    fn setRules(&mut self, n: i64, json: &str) {
-        self.hasRules = false;
-        let p = JsonParser::parse(json.to_string());
-        let v = p.borrow_mut().value();
-        if !p.borrow().ok {
-            return;
-        }
-        let mut set = RuleSet::new();
-        let w = v.borrow().get("w");
-        let count = w.borrow().count();
-        let mut i = 0;
-        while i < count {
-            let k = JsonValue::intOf(&w.borrow().item(i), 0);
-            if self.sels.contains_key(&k) {
-                set.rules.push(self.sels.get(&k).unwrap().clone());
-            } else {
-                set.rules.push(Rc::new(Sel { parts: Vec::new(), js: true, need: vec![0, 0, 0, 0], state: false }));
+    /// s: one sheet's rules
+    fn sheetRules(&mut self, f: &Vec<&str>) {
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), sib: false, has: false };
+        let ua = f[4] == "1";
+        if !f[2].is_empty() {
+            for t in f[2].split(',') {
+                let k = num(t);
+                if self.sels.contains_key(&k) {
+                    let sl = self.sels.get(&k).unwrap().clone();
+                    if selSib(&sl) {
+                        r.sib = true;
+                    }
+                    if selHas(&sl) {
+                        r.has = true;
+                    }
+                    r.rules.push(sl);
+                } else {
+                    r.rules.push(Rc::new(noSel()));
+                }
             }
-            i += 1;
+            for t in f[3].split(',') {
+                r.flags.push(num(t));
+            }
         }
-        let f = v.borrow().get("f");
-        let mut j = 0;
-        while j < count {
-            set.flags.push(JsonValue::intOf(&f.borrow().item(j), 0));
-            j += 1;
+        if !f[5].is_empty() && !r.rules.is_empty() {
+            let mut i = 0;
+            for dt in f[5].split('\u{4}') {
+                if i >= r.rules.len() {
+                    break;
+                }
+                let sl = r.rules[i].clone();
+                let mut rd = RuleDecl { ua: ua, s0: sl.spec[0], s1: sl.spec[1], s2: sl.spec[2], names: Vec::new(), vals: Vec::new(), imp: Vec::new(), del: Vec::new() };
+                if !dt.is_empty() {
+                    for d in dt.split('\u{3}') {
+                        let p: Vec<&str> = d.split('\u{2}').collect();
+                        if p.len() < 4 {
+                            continue;
+                        }
+                        let nid = self.tree.name(p[0]);
+                        let vid = self.tree.value(p[1]);
+                        rd.names.push(nid);
+                        rd.vals.push(vid);
+                        rd.imp.push(p[2] == "1");
+                        rd.del.push(p[3] == "1");
+                    }
+                }
+                r.decls.push(Rc::new(rd));
+                i += 1;
+            }
         }
-        set.idx = indexOf(&v.borrow().get("idx"));
-        let pv = v.borrow().get("pidx");
-        let keys = pv.borrow().keys.clone();
-        for k in keys.iter() {
-            let sub = indexOf(&pv.borrow().get(k));
-            set.pidx.insert(k.clone(), sub);
+        if !f[6].is_empty() {
+            for e in f[6].split('\u{3}') {
+                let p: Vec<&str> = e.split('\u{2}').collect();
+                if p.len() > 1 {
+                    let l = placesOf(p[1]);
+                    r.keys.add(p[0], &l, 0);
+                }
+            }
+        }
+        if !f[7].is_empty() {
+            for e in f[7].split('\u{3}') {
+                let p: Vec<&str> = e.split('\u{2}').collect();
+                if p.len() > 2 {
+                    let l = placesOf(p[2]);
+                    r.keys.add(&format!("{}\u{1}{}", p[0], p[1]), &l, 0);
+                    let pe = p[0].to_string();
+                    if !r.keys.pes.contains(&pe) {
+                        r.keys.pes.push(pe);
+                    }
+                }
+            }
+        }
+        if self.sheets.len() >= 512 {
+            self.sheets = HashMap::new();
+        }
+        self.sheets.insert(num(f[1]), Rc::new(r));
+    }
+
+    /// l: a rule set of sheets sent before
+    fn setRules(&mut self, n: i64, list: &str) {
+        self.hasRules = false;
+        let mut set = RuleSet::new();
+        if !list.is_empty() {
+            for t in list.split(',') {
+                let k = num(t);
+                if !self.sheets.contains_key(&k) {
+                    // (one let go of: the page sends it all again)
+                    self.session = -1;
+                    return;
+                }
+                let r = self.sheets.get(&k).unwrap().clone();
+                let base = set.rules.len();
+                for x in r.rules.iter() {
+                    set.rules.push(x.clone());
+                }
+                for &x in r.flags.iter() {
+                    set.flags.push(x);
+                }
+                for x in r.decls.iter() {
+                    set.decls.push(x.clone());
+                }
+                for x in r.keys.pes.iter() {
+                    set.pes.insert(x.clone(), 1);
+                }
+                set.sib = set.sib || r.sib;
+                set.has = set.has || r.has;
+                if r.rules.len() > 400 {
+                    set.big.push(r);
+                    set.bases.push(base);
+                } else {
+                    for (key, &q) in r.keys.at.iter() {
+                        set.keys.add(key, &r.keys.lists[q], base);
+                    }
+                }
+            }
         }
         // (at most 64 kept: the page sends again one let go of)
         if self.sets.len() >= 64 {
@@ -790,6 +1050,7 @@ impl DomStyle {
         self.sets.insert(n, self.rs.clone());
         self.cur = n;
         self.hasRules = true;
+        self.rxEpoch += 1;
     }
 
     // ---- RX: computed styles and render nodes (DomTree)
@@ -803,6 +1064,21 @@ impl DomStyle {
     /// B: an element's render description (its children, inline style,
     /// what webapi.js gives of it)
     /// a change at slot k: it and its ancestors are walked again
+    /// (a :has() rule: a change at or under slot k styles k and its
+    /// ancestors again)
+    fn rxHasUp(&mut self, k: usize) {
+        if !self.rs.borrow().has {
+            return;
+        }
+        let mut q = k;
+        let mut guard = 0;
+        while q != 0 && q < self.rx.len() && guard < 100000 {
+            self.rx[q].dirty = true;
+            q = self.els[q].pslot;
+            guard += 1;
+        }
+    }
+
     fn rxTouchUp(&mut self, k: usize) {
         let t = self.rxTick;
         let mut q = k;
@@ -831,27 +1107,23 @@ impl DomStyle {
                 let kind = &c[0..1];
                 let n = num(&c[1..]);
                 let code = if kind == "e" { 0 } else if kind == "t" { 1 } else { 2 };
+                if code == 2 {
+                    // (H: a shadow host, whose own tree's :host rules style
+                    // it too: its style is not known here)
+                    let ks = self.slotOf(n);
+                    self.rxEl(ks);
+                    self.rx[ks].opaque = kind == "H";
+                }
                 kids.push(n * 4 + code);
             }
         }
-        let mut inl: Vec<(usize, i64, bool)> = Vec::new();
-        if !f[3].is_empty() {
-            for d in f[3].split('\u{3}') {
-                let p: Vec<&str> = d.split('\u{2}').collect();
-                if p.len() < 3 {
-                    continue;
-                }
-                let n = self.tree.name(p[0]);
-                let v = self.tree.value(p[1]);
-                inl.push((n, v, p[2] == "1"));
-            }
-        }
+        let inl = self.declsOf(f[3]);
         // (told again as it was: only what is under it changed, its
         // holes webapi.js gives may have)
         self.rxTick += 1;
         let same = {
             let r = &self.rx[k];
-            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && r.ax == f[5] && r.sc == f[6] && r.flags == f[7]
+            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7]
         };
         if !same {
             let r = &mut self.rx[k];
@@ -861,11 +1133,26 @@ impl DomStyle {
             r.kids = kids.clone();
             r.inline = inl;
             r.a = f[4].to_string();
-            r.ax = f[5].to_string();
+            // ("?": it comes after the elements, a)
+            if f[5] != "?" {
+                r.ax = f[5].to_string();
+            }
             r.sc = f[6].to_string();
             r.flags = f[7].to_string();
             r.dirty = true;
             r.told = true;
+        }
+        if !same {
+            self.rxHasUp(k);
+        }
+        if !same && self.rs.borrow().sib {
+            for &code in kids.iter() {
+                if code % 4 != 1 {
+                    if let Some(&ks) = self.slot.get(&(code / 4)) {
+                        self.rxDirtyDown(ks);
+                    }
+                }
+            }
         }
         for &code in kids.iter() {
             if code % 4 == 2 {
@@ -939,117 +1226,132 @@ impl DomStyle {
         self.rxTouchUp(k);
     }
 
-    /// D: the declarations of rule set n's rules (by their place in "w"):
-    /// [[rank, ua, [[name, value, important, delete]...]]...]
-    fn rxDecls(&mut self, n: i64, json: &str) {
-        let p = JsonParser::parse(json.to_string());
-        let v = p.borrow_mut().value();
-        if !p.borrow().ok {
-            return;
-        }
-        let mut out: Vec<RuleDecl> = Vec::new();
-        let count = v.borrow().count();
-        let mut i = 0;
-        while i < count {
-            let w = v.borrow().item(i);
-            let mut rd = RuleDecl { rank: JsonValue::intOf(&w.borrow().item(0), 0), ua: JsonValue::intOf(&w.borrow().item(1), 0) == 1, names: Vec::new(), vals: Vec::new(), imp: Vec::new(), del: Vec::new() };
-            let ds = w.borrow().item(2);
-            let dn = ds.borrow().count();
-            let mut j = 0;
-            while j < dn {
-                let d = ds.borrow().item(j);
-                let nm = d.borrow().item(0).borrow().text();
-                let vt = d.borrow().item(1).borrow().text();
-                let nid = self.tree.name(&nm);
-                let vid = self.tree.value(&vt);
-                rd.names.push(nid);
-                rd.vals.push(vid);
-                rd.imp.push(JsonValue::intOf(&d.borrow().item(2), 0) == 1);
-                rd.del.push(JsonValue::intOf(&d.borrow().item(3), 0) == 1);
-                j += 1;
-            }
-            out.push(rd);
-            i += 1;
-        }
-        self.decls.insert(n, Rc::new(out));
-        self.rxEpoch += 1;
-    }
-
     /// the declarations an element's style is from (buildSpec), in
     /// `spec`; false when DomTree cannot style it (and why)
     fn rxSpec(&mut self, at: usize, id: i64, spec: &mut Cs) -> bool {
         let mut hits: Vec<usize> = Vec::new();
         let mut check: Vec<usize> = Vec::new();
-        if self.queryList(id, "", &mut hits, &mut check, true) == 0 {
+        let mut miss: Vec<usize> = Vec::new();
+        self.sibMiss.borrow_mut().clear();
+        if self.queryList(id, "", &mut hits, &mut check, &mut miss, true) == 0 {
             self.tree.why = "not told".to_string();
             return false;
         }
         if !check.is_empty() {
-            self.tree.why = "selector for webapi.js".to_string();
+            let sel = self.rs.borrow().rules[check[0]].clone();
+            self.tree.why = format!("selector for webapi.js{}", jsWhy(&sel));
             return false;
         }
-        // (a box of its own for ::before and the like: webapi.js's)
+        if !self.sibMiss.borrow().is_empty() {
+            self.tree.why = self.sibMiss.borrow()[0].clone();
+            return false;
+        }
+        let rs = self.rs.clone();
+        let dset = rs.borrow();
+        if dset.decls.len() != dset.rules.len() {
+            self.tree.why = "no declarations".to_string();
+            return false;
+        }
+        // (a box of its own for ::before and the like: webapi.js's. One of
+        // ::before and ::after without content is none, pseudoBox:
+        // Tailwind's `*, ::before, ::after` rules reach every element's)
         let pes = ["before", "after", "first-letter", "first-line", "marker"];
         for pe in pes.iter() {
-            if !self.rs.borrow().pidx.contains_key(*pe) {
+            if self.one {
+                break;
+            }
+            if !self.rs.borrow().pes.contains_key(*pe) {
                 continue;
             }
             let mut ph: Vec<usize> = Vec::new();
             let mut pc: Vec<usize> = Vec::new();
-            self.queryList(id, pe, &mut ph, &mut pc, true);
-            if !ph.is_empty() || !pc.is_empty() {
-                self.tree.why = format!("::{}", pe);
-                return false;
+            self.queryList(id, pe, &mut ph, &mut pc, &mut miss, true);
+            let mut boxed = !pc.is_empty() || !self.sibMiss.borrow().is_empty();
+            if *pe != "before" && *pe != "after" {
+                boxed = boxed || !ph.is_empty();
+            }
+            for &h in ph.iter() {
+                if boxed || h >= dset.decls.len() {
+                    boxed = true;
+                    break;
+                }
+                let rd = &dset.decls[h];
+                let mut j = 0;
+                while j < rd.names.len() {
+                    if rd.names[j] == self.tree.nContent && !rd.del[j] {
+                        let t = self.tree.text(rd.vals[j]);
+                        let c = t.trim();
+                        if c != "none" && c != "normal" {
+                            boxed = true;
+                        }
+                    }
+                    j += 1;
+                }
+            }
+            if boxed {
+                // (its style is known all the same: only what it holds is
+                // webapi.js's)
+                self.rxPe = format!("::{}", pe);
+                break;
             }
         }
-        if !self.decls.contains_key(&self.cur) {
-            self.tree.why = "no declarations".to_string();
-            return false;
-        }
-        let ds = self.decls.get(&self.cur).unwrap().clone();
-        // (in the cascade's order: webapi.js's rank)
+        // (in the cascade's order, buildSpec's sort)
         let mut order: Vec<usize> = Vec::new();
         for &h in hits.iter() {
-            if h >= ds.len() {
+            if h >= dset.decls.len() {
                 self.tree.why = "rule without declarations".to_string();
                 return false;
             }
             let mut p = order.len();
-            while p > 0 && ds[order[p - 1]].rank > ds[h].rank {
+            while p > 0 && rankAfter(&dset.decls[order[p - 1]], &dset.decls[h], order[p - 1], h) {
                 p -= 1;
             }
             order.insert(p, h);
         }
         let mut imp: Vec<i64> = Vec::new();
+        // (what attributes stand for: under the author's rules, an SVG
+        // element's under all, as presentationalHints has it)
+        let mut hint = self.one && !self.oneHint.is_empty();
+        if hint && self.oneLow {
+            self.rxHints(spec);
+            hint = false;
+        }
         for &h in order.iter() {
-            let rd = &ds[h];
+            let rd = &dset.decls[h];
+            if hint && !rd.ua {
+                self.rxHints(spec);
+                hint = false;
+            }
             let mut j = 0;
             while j < rd.names.len() {
                 let n = rd.names[j];
                 if rd.del[j] {
                     spec.del(n);
                 } else {
-                    spec.set(n, rd.vals[j]);
+                    self.tree.put(spec, n, rd.vals[j]);
                 }
                 j += 1;
             }
         }
-        let inl = self.rx[at].inline.clone();
+        if hint {
+            self.rxHints(spec);
+        }
+        let inl = if self.one { self.oneInl.clone() } else { self.rx[at].inline.clone() };
         for &(n, v, _p) in inl.iter() {
             if n < imp.len() && imp[n] != 0 {
                 continue;
             }
-            spec.set(n, v);
+            self.tree.put(spec, n, v);
         }
         for &h in order.iter() {
-            let rd = &ds[h];
+            let rd = &dset.decls[h];
             let mut j = 0;
             while j < rd.names.len() {
                 if rd.imp[j] && rd.del[j] {
                     spec.del(rd.names[j]);
                 } else if rd.imp[j] {
                     let n = rd.names[j];
-                    spec.set(n, rd.vals[j]);
+                    self.tree.put(spec, n, rd.vals[j]);
                     while imp.len() <= n {
                         imp.push(0);
                     }
@@ -1060,29 +1362,24 @@ impl DomStyle {
         }
         for &(n, v, p) in inl.iter() {
             if p {
-                spec.set(n, v);
-            }
-        }
-        // what DomTree leaves to webapi.js
-        for &n in spec.order.iter() {
-            let nm = &self.tree.names[n];
-            if nm.starts_with("--") || nm.starts_with("animation") || nm.starts_with("transition") || logical_name(nm) {
-                self.tree.why = format!("property {}", nm);
-                return false;
-            }
-            let v = spec.vals[n];
-            if v >= 0 && self.tree.values[v as usize].contains("var(") {
-                self.tree.why = "var()".to_string();
-                return false;
+                self.tree.put(spec, n, v);
             }
         }
         true
+    }
+
+    fn rxHints(&mut self, spec: &mut Cs) {
+        let hs = self.oneHint.clone();
+        for &(n, v, _p) in hs.iter() {
+            self.tree.put(spec, n, v);
+        }
     }
 
     /// the computed style of the element in slot at under parent style
     /// pcs (0 none, the root); 0 when DomTree cannot style it
     fn rxStyle(&mut self, at: usize, id: i64, pcs: usize) -> usize {
         let mut spec = Cs::new();
+        self.rxPe = String::new();
         if !self.rxSpec(at, id, &mut spec) {
             return 0;
         }
@@ -1109,13 +1406,7 @@ impl DomStyle {
         let ctx = Ctx::new(old.fontPx, self.rxRootPx, self.rxVw / 100.0, self.rxVh / 100.0);
         let pc = self.tree.style(self.rx[at].pcs);
         let hasP = self.rx[at].pcs != 0;
-        let mut out = Cs::new();
-        out.order = old.order.clone();
-        out.vals = old.vals.clone();
-        out.fontPx = old.fontPx;
-        out.fsKw = old.fsKw;
-        out.cc = old.cc.clone();
-        out.ia = old.ia;
+        let mut out = old.copy();
         let ps = self.rx[at].patch.clone();
         for &(n, a, b) in ps.iter() {
             if n != nT && n != nO {
@@ -1151,7 +1442,7 @@ impl DomStyle {
     fn rxDrawable(&mut self, cs: usize) -> bool {
         let c = self.tree.style(cs);
         let d = self.tree.text(c.get(self.tree.nDisplay));
-        if !(d == "block" || d == "inline" || d == "inline-block" || d == "flex" || d == "inline-flex" || d == "grid" || d == "inline-grid" || d == "flow-root" || d == "none") {
+        if !(d == "block" || d == "inline" || d == "inline-block" || d == "flex" || d == "inline-flex" || d == "grid" || d == "inline-grid" || d == "flow-root" || d == "list-item" || d == "none") {
             self.tree.why = format!("display {}", d);
             return false;
         }
@@ -1164,7 +1455,18 @@ impl DomStyle {
             self.tree.why = "visibility collapse".to_string();
             return false;
         }
-        let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nTranslate, self.tree.nRotate, self.tree.nScale];
+        if d == "none" {
+            return true;
+        }
+        if d == "list-item" && self.tree.text(c.get(self.tree.nListPos)) == "inside" && c.get(self.tree.nListType) != self.tree.vNone {
+            self.tree.why = "inside marker".to_string();
+            return false;
+        }
+        if self.tree.oneTransform(&c) == "%" {
+            self.tree.why = "translate %".to_string();
+            return false;
+        }
+        let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nAnimation, self.tree.nAnimationName, self.tree.nMask, self.tree.nWebkitMask];
         for &n in none_or_absent.iter() {
             let v = c.get(n);
             if v >= 0 && self.tree.values[v as usize] != "none" {
@@ -1226,6 +1528,16 @@ impl DomStyle {
             self.rx[at].patch = Vec::new();
             self.rx[at].patchOk = true;
             cs = if pcsx != 0 { pcsx } else if self.rx[at].told { self.rxStyle(at, id, pcs) } else { 0 };
+            // (one with a pseudo-element box: an inline is not told apart
+            // from one holding a block)
+            let mut pe = if pcsx != 0 { String::new() } else { self.rxPe.clone() };
+            if cs != 0 && !pe.is_empty() && self.tree.styles[cs].get(self.tree.nDisplay) == self.tree.vInline {
+                self.tree.why = pe.clone();
+                pe = String::new();
+                cs = 0;
+            }
+            self.rx[at].base = 0;
+            let drawn = self.rx[at].state == 1;
             self.rx[at].cs = cs;
             if cs == 0 {
                 let w = if self.rx[at].told { self.tree.why.clone() } else { "not described".to_string() };
@@ -1233,6 +1545,13 @@ impl DomStyle {
             } else if !self.rxDrawable(cs) {
                 let w = self.tree.why.clone();
                 self.rx[at].why = w;
+            } else if !pe.is_empty() && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) != "none" {
+                self.rx[at].why = pe;
+            } else if drawn && pc0 != 0 && pc0 != cs && self.tree.transits(cs) {
+                // (from one style to another: webapi.js runs the transitions
+                // from the one drawn here, base)
+                self.rx[at].why = "transition".to_string();
+                self.rx[at].base = pc0;
             }
         }
         if cs == 0 || !self.rx[at].why.is_empty() {
@@ -1312,7 +1631,7 @@ impl DomStyle {
                         r.state != 3 || r.pcs != cs || r.ep != self.rxEp || r.walked != r.touch || !r.got
                     };
                     if stale {
-                        let hc = if self.els[ks].known { self.rxStyle(ks, kid, cs) } else { 0 };
+                        let hc = if self.els[ks].known && !self.rx[ks].opaque { self.rxStyle(ks, kid, cs) } else { 0 };
                         let r = &mut self.rx[ks];
                         r.cs = hc;
                         r.pcs = cs;
@@ -1431,11 +1750,118 @@ impl DomStyle {
         1
     }
 
+    /// a parent style as webapi.js names it: one it told (C), or below 0
+    /// one of DomTree's own; 0 when it is not known
+    fn psOf(&self, n: i64) -> usize {
+        if n < 0 {
+            let k = (0 - n) as usize;
+            return if k < self.tree.styles.len() { k } else { 0 };
+        }
+        match self.psMap.get(&n) {
+            Some(&c) => c,
+            None => 0,
+        }
+    }
+
+    /// H: the computed style of one element under a parent style, for
+    /// webapi.js's own cascade (computedOf): "P", its number, whether it
+    /// was an inline out of flow ("ia"), and its JSON when not sent before;
+    /// "-why" when DomTree cannot style it
+    fn rxOne(&mut self, f: &Vec<&str>) -> String {
+        if f.len() < 10 {
+            return "-bad request".to_string();
+        }
+        if num(f[6]) != self.session {
+            return "!".to_string();
+        }
+        if !self.tree.hasTables || !self.hasRules {
+            return "-no tables".to_string();
+        }
+        let id = num(f[1]);
+        let pcs = self.psOf(num(f[2]));
+        let at = match self.slot.get(&id) {
+            Some(&k) => k,
+            None => 0,
+        };
+        if at == 0 || pcs == 0 {
+            return "-not told".to_string();
+        }
+        self.rxVw = parse_float(f[3]);
+        self.rxVh = parse_float(f[4]);
+        self.rxRootPx = parse_float(f[5]);
+        self.oneInl = self.declsOf(f[7]);
+        self.oneHint = self.declsOf(f[8]);
+        self.oneLow = f[9] == "1";
+        self.one = true;
+        self.fresh = f.len() > 10 && f[10] == "1";
+        let cs = self.rxStyle(at, id, pcs);
+        self.one = false;
+        self.fresh = true;
+        if cs == 0 {
+            return format!("-{}", self.tree.why);
+        }
+        let ia = if self.tree.styles[cs].ia { "1" } else { "" };
+        if self.tree.styles[cs].sent == self.session {
+            return format!("P\u{1}{}\u{1}{}", cs, ia);
+        }
+        let j = self.tree.styleJson(cs, self.session);
+        self.markSent(cs);
+        format!("P\u{1}{}\u{1}{}\u{1}{}", cs, ia, j)
+    }
+
+    /// (Rc: marked sent through a fresh copy)
+    fn markSent(&mut self, cs: usize) {
+        let c = self.tree.styles[cs].clone();
+        let mut n = c.copy();
+        n.sent = self.session;
+        self.tree.styles[cs] = Rc::new(n);
+    }
+
+    /// declarations as webapi.js sends them (name, value, important)
+    fn declsOf(&mut self, t: &str) -> Vec<(usize, i64, bool)> {
+        let mut out: Vec<(usize, i64, bool)> = Vec::new();
+        if t.is_empty() {
+            return out;
+        }
+        for d in t.split('\u{3}') {
+            let p: Vec<&str> = d.split('\u{2}').collect();
+            if p.len() < 3 {
+                continue;
+            }
+            let n = self.tree.name(p[0]);
+            let v = self.tree.value(p[1]);
+            out.push((n, v, p[2] == "1"));
+        }
+        out
+    }
+
     fn rxIdOf(&self, at: usize) -> i64 {
         if at < self.ids.len() {
             self.ids[at]
         } else {
             0
+        }
+    }
+
+    /// (a sibling selector: the element children of slot p after the one
+    /// numbered id, and all under them, styled again)
+    fn rxDirtyAfter(&mut self, p: usize, id: i64) {
+        if p == 0 || p >= self.rx.len() {
+            return;
+        }
+        let kids = self.rx[p].kids.clone();
+        let mut after = false;
+        for &code in kids.iter() {
+            if code % 4 == 1 {
+                continue;
+            }
+            if after {
+                if let Some(&ks) = self.slot.get(&(code / 4)) {
+                    self.rxDirtyDown(ks);
+                }
+            } else if code / 4 == id {
+                after = true;
+            }
         }
     }
 
@@ -1501,13 +1927,15 @@ impl DomStyle {
         if s.borrow().kind != 5 {
             return false;
         }
-        let d = s.borrow().getText("display");
+        // (an initial value is left out of a node: an inline)
+        let d0 = s.borrow().getText("display");
+        let d = if d0.is_empty() { "inline".to_string() } else { d0 };
         let pos = s.borrow().getText("position");
         let z = s.borrow().getText("z-index");
         let cs = self.rx[at].cs;
         let pd = if cs == 0 { String::new() } else { self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) };
         let fg = pd == "flex" || pd == "inline-flex" || pd == "grid" || pd == "inline-grid";
-        if d.is_empty() || d == "contents" || (!fg && d.starts_with("table")) {
+        if d == "contents" || (!fg && d.starts_with("table")) {
             return false;
         }
         if pos != "" && pos != "static" && z != "" && z != "auto" {
@@ -1538,7 +1966,7 @@ impl DomStyle {
             if pos == "absolute" || pos == "fixed" || d == "none" {
                 continue;
             }
-            if d == "inline" || d == "contents" {
+            if d.is_empty() || d == "inline" || d == "contents" {
                 if DomStyle::holdsBlockJson(k) {
                     return true;
                 }
@@ -1617,6 +2045,26 @@ impl DomStyle {
             }
             names.push(n);
             vals.push(self.tree.values[v as usize].clone());
+        }
+        let mut f = 0;
+        while f < vals.len() {
+            if vals[f].starts_with("calc(") {
+                vals[f] = flat_calc(&vals[f]);
+            }
+            f += 1;
+        }
+        let tf = self.tree.oneTransform(&c);
+        if !tf.is_empty() {
+            let mut i = 0;
+            while i < names.len() && names[i] != self.tree.nTransform {
+                i += 1;
+            }
+            if i < names.len() {
+                vals[i] = tf;
+            } else {
+                names.push(self.tree.nTransform);
+                vals.push(tf);
+            }
         }
         // (a border with no colour of its own is in the element's colour)
         let col = c.get(self.tree.nColor);
@@ -1775,7 +2223,8 @@ impl DomStyle {
         }
         // (a delta: the nodes it names, {"r": n}, the host keeps; one it
         // does not keep, and the hole is not had)
-        let refs = text.contains("{\"r\":");
+        // ("ax":{"r":"img"} is a role)
+        let refs = text.replace("{\"r\":\"", "").contains("{\"r\":");
         if refs && !self.ext.borrow().shares {
             return None;
         }
@@ -1997,8 +2446,21 @@ impl DomStyle {
                 self.rxHoleTake(ks, kid);
                 if !self.rx[ks].got {
                     all = false;
+                    if self.missWhy.is_empty() {
+                        self.missWhy = "no node".to_string();
+                    }
                 }
                 if let Some(n) = self.rx[ks].node.clone() {
+                    // (a shadow host: an inline holding a block is split
+                    // around it by webapi.js's render of this box)
+                    if self.rx[ks].opaque && !self.rxHoleFits(at, &n) {
+                        if self.missWhy.is_empty() {
+                            self.missWhy = "shadow host".to_string();
+                        }
+                        self.rx[ks].holeBad = true;
+                        self.rx[at].dirty = true;
+                        all = false;
+                    }
                     kidNodes.push(n);
                 }
                 continue;
@@ -2008,6 +2470,9 @@ impl DomStyle {
                 // this box would treat apart is not taken, and this box is
                 // a hole the next walk)
                 if self.rx[ks].state == 3 && self.rx[ks].cs == 0 && !self.rxPlainHole(ks) && !self.rxHoleFits(at, &n) {
+                    if self.missWhy.is_empty() {
+                        self.missWhy = format!("child {}", self.rx[ks].why);
+                    }
                     self.rx[ks].holeBad = true;
                     self.rx[at].dirty = true;
                     all = false;
@@ -2015,6 +2480,9 @@ impl DomStyle {
                 kidNodes.push(n);
             }
             if !self.rx[ks].complete {
+                if self.missWhy.is_empty() {
+                    self.missWhy = format!("child not had: {} {}", self.rx[ks].state, self.rx[ks].why);
+                }
                 all = false;
             }
         }
@@ -2105,14 +2573,10 @@ impl DomStyle {
         self.rxVw = vw;
         self.rxVh = vh;
         self.rxRootPx = rootPx;
-        let pcs = if psN > 0 {
-            match self.psMap.get(&psN) {
-                Some(&c) => c,
-                None => return "-parent style not told".to_string(),
-            }
-        } else {
-            0
-        };
+        let pcs = self.psOf(psN);
+        if pcs == 0 && psN != 0 {
+            return "-parent style not told".to_string();
+        }
         let at = match self.slot.get(&id) {
             Some(&k) => k,
             None => 0,
@@ -2127,6 +2591,10 @@ impl DomStyle {
         self.rxRootAt = 0;
         if st == 3 {
             let w = self.rx[at].why.clone();
+            let base = if w == "transition" { self.rx[at].base } else { 0 };
+            if base != 0 {
+                return format!("-{}\u{1}{}\u{1}{}", w, base, self.tree.styleJson(base, self.session));
+            }
             return format!("-{}", w);
         }
         if st == 2 {
@@ -2150,25 +2618,27 @@ impl DomStyle {
             if !holes.is_empty() {
                 holes.push(';');
             }
-            holes.push_str(&format!("{},{}", hid, hcs));
-            if hcs != 0 && self.tree.styles[hcs].sent != self.session && !sent.contains(&hcs) {
-                sent.push(hcs);
-                if !styles.is_empty() {
-                    styles.push('\u{3}');
+            let hk = self.slotOf(hid);
+            let base = if hk < self.rx.len() && self.rx[hk].why == "transition" { self.rx[hk].base } else { 0 };
+            if base != 0 {
+                holes.push_str(&format!("{},{},{}", hid, hcs, base));
+            } else {
+                holes.push_str(&format!("{},{}", hid, hcs));
+            }
+            for &st in [hcs, base].iter() {
+                if st != 0 && self.tree.styles[st].sent != self.session && !sent.contains(&st) {
+                    sent.push(st);
+                    if !styles.is_empty() {
+                        styles.push('\u{3}');
+                    }
+                    styles.push_str(&format!("{}\u{2}{}", st, self.tree.styleJson(st, self.session)));
                 }
-                styles.push_str(&format!("{}\u{2}{}", hcs, self.tree.styleJson(hcs)));
             }
         }
         for &s in sent.iter() {
             // (Rc: marked sent through a fresh copy)
             let c = self.tree.styles[s].clone();
-            let mut n = Cs::new();
-            n.order = c.order.clone();
-            n.vals = c.vals.clone();
-            n.fontPx = c.fontPx;
-            n.fsKw = c.fsKw;
-            n.cc = c.cc.clone();
-            n.ia = c.ia;
+            let mut n = c.copy();
             n.sent = self.session;
             self.tree.styles[s] = Rc::new(n);
         }
@@ -2179,6 +2649,7 @@ impl DomStyle {
     /// handle ("0" none). The node of the last walk keeps its handle; a new
     /// one gets a new handle and the old is let go.
     fn rxFinish(&mut self, at: usize) -> String {
+        self.missWhy = String::new();
         let n = self.rxB(at);
         if n.is_none() {
             return "0".to_string();
@@ -2186,7 +2657,7 @@ impl DomStyle {
         let node = n.unwrap();
         // (a hole under it that webapi.js did not give: it renders this one)
         if !self.rx[at].complete {
-            return String::new();
+            return format!("-incomplete: {}", self.missWhy);
         }
         let old = self.rx[at].handle;
         if old > 0 && self.rx[at].handleNode.is_some() && Rc::ptr_eq(self.rx[at].handleNode.as_ref().unwrap(), &node) && self.ext.borrow().map.contains_key(&old) {
@@ -2210,7 +2681,8 @@ impl DomStyle {
         self.queries += 1;
         let mut hl: Vec<usize> = Vec::new();
         let mut cl: Vec<usize> = Vec::new();
-        let r = self.queryList(id, pe, &mut hl, &mut cl, false);
+        let mut ml: Vec<usize> = Vec::new();
+        let r = self.queryList(id, pe, &mut hl, &mut cl, &mut ml, false);
         if r == 0 {
             return "?".to_string();
         }
@@ -2230,12 +2702,23 @@ impl DomStyle {
             check.push_str(&c.to_string());
         }
         hits.push_str(&check);
+        // (and those it tried that do not match: one that reads more than
+        // the element's own names may match the next element alike)
+        hits.push('|');
+        let mut k = 0;
+        for &m in ml.iter() {
+            if k > 0 {
+                hits.push(',');
+            }
+            hits.push_str(&m.to_string());
+            k += 1;
+        }
         hits
     }
 
     /// the rules that match element id (or its ::pe) in hits, those left
     /// to webapi.js in check; 0 when it was not told of the element
-    fn queryList(&mut self, id: i64, pe: &str, hits: &mut Vec<usize>, check: &mut Vec<usize>, states: bool) -> i64 {
+    fn queryList(&mut self, id: i64, pe: &str, hits: &mut Vec<usize>, check: &mut Vec<usize>, miss: &mut Vec<usize>, states: bool) -> i64 {
         let at = match self.slot.get(&id) {
             Some(&k) => k,
             None => 0,
@@ -2248,39 +2731,48 @@ impl DomStyle {
         while self.stamps.len() < set.rules.len() {
             self.stamps.push(0);
         }
+        if !pe.is_empty() && !set.pes.contains_key(pe) {
+            return 1;
+        }
         let mut cand: Vec<usize> = Vec::new();
         self.stamp += 1;
+        // (the keys first: the set's maps and the stamps are read in place,
+        // which no copy of them in C++ is made for)
+        let mut ks: Vec<String> = Vec::new();
         {
-            let idx = if pe.is_empty() {
-                &set.idx
-            } else {
-                if !set.pidx.contains_key(pe) {
-                    return 1;
-                }
-                set.pidx.get(pe).unwrap()
-            };
             let e = &self.els[at];
-            let stamp = self.stamp;
-            let flags = &set.flags;
-            let stamps = &mut self.stamps;
             if let Some(v) = e.attr("id") {
                 if !v.is_empty() {
-                    takeKey(idx, &format!("#{}", v), flags, stamps, stamp, &mut cand);
+                    ks.push(format!("#{}", v));
                 }
             }
             for c in e.classes.iter() {
-                takeKey(idx, &format!(".{}", c), flags, stamps, stamp, &mut cand);
+                ks.push(format!(".{}", c));
             }
-            takeKey(idx, &e.tag, flags, stamps, stamp, &mut cand);
+            ks.push(e.tag.clone());
             if !e.html && e.tag != e.lower {
-                takeKey(idx, &e.lower, flags, stamps, stamp, &mut cand);
+                ks.push(e.lower.clone());
             }
-            takeKey(idx, "*", flags, stamps, stamp, &mut cand);
+            ks.push("*".to_string());
             if e.parent == 0 {
-                takeKey(idx, ":root", flags, stamps, stamp, &mut cand);
+                ks.push(":root".to_string());
             }
             for n in e.names.iter() {
-                takeKey(idx, &format!("[{}", n.to_lowercase()), flags, stamps, stamp, &mut cand);
+                ks.push(format!("[{}", n.to_lowercase()));
+            }
+        }
+        for key in ks.iter() {
+            let full = if pe.is_empty() { key.clone() } else { format!("{}\u{1}{}", pe, key) };
+            if let Some(&q) = set.keys.at.get(&full) {
+                self.takeKey(&set, &set.keys.lists[q], 0, &mut cand);
+            }
+            let mut b = 0;
+            while b < set.big.len() {
+                let big = set.big[b].clone();
+                if let Some(&q) = big.keys.at.get(&full) {
+                    self.takeKey(&set, &big.keys.lists[q], set.bases[b], &mut cand);
+                }
+                b += 1;
             }
         }
         for &r in cand.iter() {
@@ -2292,11 +2784,37 @@ impl DomStyle {
                 check.push(r);
                 continue;
             }
-            if self.matchSel(at, &sel) {
+            if states {
+                if self.matchSel(at, &sel) {
+                    hits.push(r);
+                }
+                continue;
+            }
+            // (one whose match hung on something not told: webapi.js's)
+            self.sibMiss.borrow_mut().clear();
+            let hit = self.matchSel(at, &sel);
+            if !self.sibMiss.borrow().is_empty() {
+                check.push(r);
+            } else if hit {
                 hits.push(r);
+            } else {
+                miss.push(r);
             }
         }
         1
+    }
+
+    fn takeKey(&mut self, set: &RuleSet, l: &Vec<usize>, base: usize, cand: &mut Vec<usize>) {
+        for &r0 in l.iter() {
+            let r = r0 + base;
+            if set.flags[r] & 2 != 0 {
+                if self.stamps[r] == self.stamp {
+                    continue;
+                }
+                self.stamps[r] = self.stamp;
+            }
+            cand.push(r);
+        }
     }
 
     /// sel matches the element in slot at
@@ -2365,7 +2883,133 @@ impl DomStyle {
             }
             return false;
         }
+        if comb == "+" || comb == "~" {
+            let sibs = self.prevSibs(at);
+            if sibs.len() == 1 && sibs[0] == 0 {
+                // (not told: the walk leaves the element to webapi.js)
+                self.sibMiss.borrow_mut().push("relatives not told".to_string());
+                return false;
+            }
+            for &q in sibs.iter() {
+                if self.matchFrom(q, sel, k + 1) {
+                    return true;
+                }
+                if comb == "+" {
+                    return false;
+                }
+            }
+            return false;
+        }
         false
+    }
+
+    /// the element siblings after slot at, the nearest first; [0] when not
+    /// told
+    fn nextSibs(&self, at: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let p = self.els[at].pslot;
+        if p == 0 {
+            return out;
+        }
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(p, &mut all) {
+            return vec![0];
+        }
+        let mut found = false;
+        for &q in all.iter() {
+            if found {
+                out.push(q);
+            } else if q == at {
+                found = true;
+            }
+        }
+        if !found {
+            return vec![0];
+        }
+        out
+    }
+
+    /// the element children of slot p in order, into out; false when they
+    /// are not told, or not all are described
+    fn kidsOf(&self, p: usize, out: &mut Vec<usize>) -> bool {
+        if self.fresh && p < self.rx.len() && self.rx[p].told {
+            for &code in self.rx[p].kids.iter() {
+                if code % 4 == 1 {
+                    continue;
+                }
+                let q = match self.slot.get(&(code / 4)) {
+                    Some(&k) => k,
+                    None => 0,
+                };
+                if q == 0 || !self.els[q].known {
+                    return false;
+                }
+                out.push(q);
+            }
+            return true;
+        }
+        if !self.els[p].ekOn {
+            return false;
+        }
+        for &id in self.els[p].ek.iter() {
+            let q = match self.slot.get(&id) {
+                Some(&k) => k,
+                None => 0,
+            };
+            if q == 0 || !self.els[q].known {
+                return false;
+            }
+            out.push(q);
+        }
+        true
+    }
+
+    /// the elements under slot at (its children only: kids), in the
+    /// document's order, into out; false when RX was not told them all
+    fn descendants(&self, at: usize, kids: bool, out: &mut Vec<usize>) -> bool {
+        // (the children's places may be told with an element, k; what is
+        // under them only with the page)
+        if !kids && !self.fresh {
+            return false;
+        }
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(at, &mut all) {
+            return false;
+        }
+        for &q in all.iter() {
+            out.push(q);
+            if !kids && !self.descendants(q, false, out) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// the element siblings before slot at, the nearest first, from its
+    /// parent's children as RX was told them; [0] when not told
+    fn prevSibs(&self, at: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let p = self.els[at].pslot;
+        if p == 0 {
+            // (the root element: no element siblings)
+            return out;
+        }
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(p, &mut all) {
+            return vec![0];
+        }
+        let mut n = 0;
+        while n < all.len() && all[n] != at {
+            n += 1;
+        }
+        if n >= all.len() {
+            return vec![0];
+        }
+        while n > 0 {
+            n -= 1;
+            out.push(all[n]);
+        }
+        out
     }
 
     fn matchCompound(&self, at: usize, items: &Vec<Item>) -> bool {
@@ -2531,7 +3175,83 @@ impl DomStyle {
             }
             return false;
         }
-        if pc == P_FALSE {
+        if pc == P_FALSE || pc == P_HOST {
+            return false;
+        }
+        if pc == P_JS {
+            // (a state webapi.js holds: the element is its own, unless no
+            // element of this kind can have it)
+            let t = self.els[at].lower.as_str();
+            let n = s.raw.as_str();
+            if (n == "checked" && t != "input" && t != "option") || (n == "indeterminate" && t != "input") || (n == "placeholder-shown" && t != "input" && t != "textarea") || (n == "modal" && t != "dialog") || (n == "popover-open" && self.els[at].attrSel("popover").is_none()) || (n == "state" && !t.contains('-')) {
+                return false;
+            }
+            self.sibMiss.borrow_mut().push(format!("selector for webapi.js :{}", n));
+            return false;
+        }
+        if pc == P_LANG {
+            let want = s.v.to_lowercase();
+            let mut q = at;
+            while q != 0 {
+                let e = &self.els[q];
+                let mut l = e.attr("xml:lang");
+                if l.is_none() {
+                    l = e.attr("lang");
+                }
+                if l.is_some() {
+                    return l.unwrap().to_lowercase().starts_with(&want);
+                }
+                q = e.pslot;
+            }
+            return false;
+        }
+        if pc == P_DISABLED || pc == P_ENABLED {
+            let t = self.els[at].tag.as_str();
+            if !(t == "button" || t == "input" || t == "select" || t == "textarea" || t == "optgroup" || t == "option" || t == "fieldset") {
+                return false;
+            }
+            let mut off = self.els[at].attrSel("disabled").is_some();
+            let mut q = self.els[at].pslot;
+            while q != 0 && !off {
+                let e = &self.els[q];
+                off = e.tag == "fieldset" && e.attrSel("disabled").is_some();
+                q = e.pslot;
+            }
+            return off == (pc == P_DISABLED);
+        }
+        if pc == P_HAS {
+            for rel in s.list.iter() {
+                // (a class no element of the page has: none)
+                if !rel.ck.is_empty() && !self.hasCls.contains_key(&rel.ck) {
+                    continue;
+                }
+                if rel.rel == "+" || rel.rel == "~" {
+                    let sibs = self.nextSibs(at);
+                    if sibs.len() == 1 && sibs[0] == 0 {
+                        self.sibMiss.borrow_mut().push("relatives not told".to_string());
+                        return false;
+                    }
+                    for &q in sibs.iter() {
+                        if self.matchFrom(q, rel, 0) {
+                            return true;
+                        }
+                        if rel.rel == "+" {
+                            break;
+                        }
+                    }
+                } else {
+                    let mut ds: Vec<usize> = Vec::new();
+                    if !self.descendants(at, rel.rel == ">", &mut ds) {
+                        self.sibMiss.borrow_mut().push("relatives not told".to_string());
+                        return false;
+                    }
+                    for &d in ds.iter() {
+                        if self.matchFrom(d, rel, 0) {
+                            return true;
+                        }
+                    }
+                }
+            }
             return false;
         }
         if pc == P_TRUE {
@@ -2629,21 +3349,37 @@ fn spaced(v: &str) -> String {
     out
 }
 
-fn indexOf(v: &Rc<RefCell<JsonValue>>) -> HashMap<String, Vec<usize>> {
-    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
-    let keys = v.borrow().keys.clone();
-    for k in keys.iter() {
-        let l = v.borrow().get(k);
-        let n = l.borrow().count();
-        let mut list: Vec<usize> = Vec::new();
-        let mut i = 0;
-        while i < n {
-            list.push(JsonValue::intOf(&l.borrow().item(i), 0) as usize);
-            i += 1;
+/// a selector webapi.js did not send: left to it
+fn noSel() -> Sel {
+    Sel { parts: Vec::new(), js: true, need: vec![0, 0, 0, 0], state: false, rel: String::new(), ck: String::new(), spec: vec![0, 0, 0] }
+}
+
+fn placesOf(t: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    if !t.is_empty() {
+        for x in t.split(',') {
+            out.push(num(x) as usize);
         }
-        out.insert(k.clone(), list);
     }
     out
+}
+
+/// whether rule a (at i in the set) comes after rule b (at j) in the
+/// cascade: origin, specificity, sheet, place in it
+fn rankAfter(a: &RuleDecl, b: &RuleDecl, i: usize, j: usize) -> bool {
+    if a.ua != b.ua {
+        return b.ua;
+    }
+    if a.s0 != b.s0 {
+        return a.s0 > b.s0;
+    }
+    if a.s1 != b.s1 {
+        return a.s1 > b.s1;
+    }
+    if a.s2 != b.s2 {
+        return a.s2 > b.s2;
+    }
+    i > j
 }
 
 /// HTML attributes whose values match in any ASCII case (webapi.js
@@ -2654,7 +3390,11 @@ const HTML_CI: [&str; 46] = [
 
 /// a selector as webapi.js parsed it ({parts: [{c: [item…], comb}…]})
 fn selOf(v: &Rc<RefCell<JsonValue>>) -> Sel {
-    let mut sel = Sel { parts: Vec::new(), js: false, need: vec![0, 0, 0, 0], state: false };
+    let mut sel = Sel { parts: Vec::new(), js: false, need: vec![0, 0, 0, 0], state: false, rel: v.borrow().getText("rel"), ck: String::new(), spec: vec![0, 0, 0] };
+    let sp = v.borrow().get("spec");
+    if sp.borrow().count() >= 3 {
+        sel.spec = vec![JsonValue::intOf(&sp.borrow().item(0), 0), JsonValue::intOf(&sp.borrow().item(1), 0), JsonValue::intOf(&sp.borrow().item(2), 0)];
+    }
     let parts = v.borrow().get("parts");
     let n = parts.borrow().count();
     if n == 0 {
@@ -2664,24 +3404,34 @@ fn selOf(v: &Rc<RefCell<JsonValue>>) -> Sel {
     while i < n {
         let p = parts.borrow().item(i);
         let comb = p.borrow().getText("comb");
-        // (a sibling combinator: webapi.js has the siblings)
+        // (a sibling combinator: webapi.js has the siblings when it asks;
+        // RX has those of the elements it was told with their children)
         if i + 1 < n && (comb == "+" || comb == "~") {
-            sel.js = true;
+            sel.state = true;
         }
         let c = p.borrow().get("c");
         let m = c.borrow().count();
         let mut items: Vec<Item> = Vec::new();
+        let mut last: Vec<Item> = Vec::new();
         let mut j = 0;
         while j < m {
             let it = itemOf(&c.borrow().item(j));
-            if it.pc == P_JS || it.list.iter().any(|x| x.js) {
+            if it.list.iter().any(|x| x.js) {
                 sel.js = true;
             }
-            if (it.pc >= P_FOCUS && it.pc <= P_ACTIVE) || it.list.iter().any(|x| x.state) {
+            if it.pc >= P_JS || (it.pc >= P_FOCUS && it.pc <= P_ACTIVE) || (it.pc >= P_HOST && it.pc <= P_ENABLED) || it.list.iter().any(|x| x.state) {
                 sel.state = true;
             }
-            items.push(it);
+            // (the pseudo-classes last: what the element is told of first)
+            if it.kind == K_PSEUDO {
+                last.push(it);
+            } else {
+                items.push(it);
+            }
             j += 1;
+        }
+        for it in last {
+            items.push(it);
         }
         sel.parts.push(Part { items, comb });
         i += 1;
@@ -2721,22 +3471,6 @@ fn bloom(f: &mut Vec<i64>, kind: &str, name: &str) {
     let c = ((h / 120) % 120) as usize;
     f[a / 30] |= 1 << (a % 30);
     f[c / 30] |= 1 << (c % 30);
-}
-
-/// a rule set's rules under key, each rule under several keys once
-fn takeKey(idx: &HashMap<String, Vec<usize>>, key: &str, flags: &Vec<i64>, stamps: &mut Vec<i64>, stamp: i64, cand: &mut Vec<usize>) {
-    if !idx.contains_key(key) {
-        return;
-    }
-    for &r in idx.get(key).unwrap().iter() {
-        if flags[r] & 2 != 0 {
-            if stamps[r] == stamp {
-                continue;
-            }
-            stamps[r] = stamp;
-        }
-        cand.push(r);
-    }
 }
 
 fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
@@ -2822,21 +3556,115 @@ fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
             "focus-within" => P_FOCUS_WITHIN,
             "hover" => P_HOVER,
             "active" => P_ACTIVE,
-            "has" | "scope" | "empty" | "checked" | "indeterminate" | "disabled" | "enabled" | "read-only" | "read-write" | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "lang" | "modal" | "popover-open" | "state" | "host" | "host-context" => P_JS,
+            "host" | "host-context" => P_HOST,
+            "has" => P_HAS,
+            "lang" => P_LANG,
+            "disabled" => P_DISABLED,
+            "enabled" => P_ENABLED,
+            "scope" | "empty" | "checked" | "indeterminate" | "read-only" | "read-write" | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "modal" | "popover-open" | "state" => P_JS,
             // the ones webapi.js's matchPseudo answers false for
             _ => P_FALSE,
         };
-        if it.pc == P_NOT || it.pc == P_IS {
+        if it.pc == P_JS {
+            it.raw = n.clone();
+        }
+        if it.pc == P_NOT || it.pc == P_IS || it.pc == P_HAS {
             let l = o.get("list");
             let k = l.borrow().count();
             let mut i = 0;
             while i < k {
-                it.list.push(selOf(&l.borrow().item(i)));
+                let mut sl = selOf(&l.borrow().item(i));
+                if it.pc == P_HAS {
+                    // (webapi.js relClassNeed: a class of its subject)
+                    if !sl.parts.is_empty() {
+                        for x in sl.parts[0].items.iter() {
+                            if x.kind == K_CLASS {
+                                sl.ck = x.v.clone();
+                                break;
+                            }
+                        }
+                    }
+                    if sl.rel.is_empty() {
+                        sl.rel = " ".to_string();
+                    }
+                }
+                it.list.push(sl);
                 i += 1;
             }
         }
     }
     it
+}
+
+/// sel has a sibling combinator (in an :is() too)
+fn selSib(sel: &Sel) -> bool {
+    let mut k = 0;
+    while k + 1 < sel.parts.len() {
+        let cb = &sel.parts[k].comb;
+        if cb == "+" || cb == "~" {
+            return true;
+        }
+        k += 1;
+    }
+    for p in sel.parts.iter() {
+        for it in p.items.iter() {
+            for x in it.list.iter() {
+                if selSib(x) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// sel has :has()
+fn selHas(sel: &Sel) -> bool {
+    for p in sel.parts.iter() {
+        for it in p.items.iter() {
+            if it.pc == P_HAS {
+                return true;
+            }
+            for x in it.list.iter() {
+                if selHas(x) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// (what makes sel webapi.js's: the first pseudo-class, for a note)
+fn jsWhy(sel: &Sel) -> String {
+    if sel.parts.is_empty() {
+        return " (not told)".to_string();
+    }
+    let mut k = 0;
+    while k + 1 < sel.parts.len() {
+        let cb = &sel.parts[k].comb;
+        if cb == "+" || cb == "~" {
+            return format!(" {}", cb);
+        }
+        k += 1;
+    }
+    for p in sel.parts.iter() {
+        for it in p.items.iter() {
+            if it.pc == P_JS {
+                return format!(" :{}", it.raw);
+            }
+            for x in it.list.iter() {
+                let w = jsWhy(x);
+                if !w.is_empty() {
+                    return w;
+                }
+            }
+        }
+    }
+    if sel.state {
+        return " (state)".to_string();
+    }
+    String::new()
 }
 
 /// an inline value rxPatch takes: none that depends on more than the
