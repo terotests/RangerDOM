@@ -40,6 +40,9 @@
 
 (function (G) {
   'use strict';
+  // the engine's own Promise for everything in here: a page's polyfill may
+  // replace the global one, and schedule through what this file provides
+  var Promise = G.Promise;
 
   var HTML_NS = 'http://www.w3.org/1999/xhtml';
   var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1448,6 +1451,11 @@
   }
   class ErrorEvent extends Event {
     constructor(type, init) { super(type, init); init = init || {}; this.message = init.message || ''; this.error = init.error || null; }
+  }
+  // (a page's polyfill replaces the engine's Promise when this is missing:
+  // core-js. The engine does not report unhandled rejections, so none fires)
+  class PromiseRejectionEvent extends Event {
+    constructor(type, init) { super(type, init); init = init || {}; this.promise = init.promise; this.reason = init.reason; }
   }
   class AnimationEvent extends Event {}
   class TransitionEvent extends Event {}
@@ -9924,7 +9932,20 @@
   // the animations a computed style asks for: from the animation shorthand
   // (each comma part's tokens by kind, CSS Animations 1 3.10) and then the
   // longhands set after it
+  // (an animation's text read once: every frame asks for it again, of each
+  // box the same few; nothing changes the objects of a list)
+  var animLists = new Map();
   function animationList(c) {
+    var ln = c['animation-name'];
+    if ((ln && ln !== 'none') || typeof c.animation !== 'string') return animationList1(c);
+    var l = animLists.get(c.animation);
+    if (!l) {
+      if (animLists.size > 200) animLists.clear();
+      animLists.set(c.animation, l = animationList1(c));
+    }
+    return l;
+  }
+  function animationList1(c) {
     var names = [], list = [];
     var sh = c.animation && c.animation !== 'none' ? splitTop(String(c.animation), ',') : [];
     sh.forEach(function (part) {
@@ -10049,7 +10070,10 @@
     return id;
   }
   var animating = [], animTick = false;
-  function scheduleAnimationFrame(el) {
+  // (endless: only CSS animations that never end, see __endless)
+  var animEnds = false;
+  function scheduleAnimationFrame(el, endless) {
+    if (!endless) animEnds = true;
     if (animating.indexOf(el) < 0) animating.push(el);
     if (animTick) return;
     animTick = true;
@@ -10059,6 +10083,7 @@
     // tick and drew only its end)
     requestAnimationFrame(function animFrame() {
       animTick = false;
+      animEnds = false;
       var list = animating;
       animating = [];
       for (var i = 0; i < list.length; i++) {
@@ -10072,16 +10097,17 @@
     });
   }
   function animEvent(el, type, a, elapsed) {
-    setTimeout(function () {
+    var id = setTimeout(function () {
       var ev = new AnimationEvent(type, { bubbles: true });
       ev.animationName = a.name; ev.elapsedTime = elapsed / 1000; ev.pseudoElement = '';
       dispatch(el, ev);
     }, 0);
+    if (a.count === Infinity && typeof __timers !== 'undefined' && __timers.length && __timers[__timers.length - 1].id === id) __timers[__timers.length - 1].endless = true;
   }
   // c: el's computed style without animations; gives it its animations'
   // values now
   function applyAnimations(el, c, parent) {
-    var list = animationList(c), st = el._anims || (el._anims = {}), keep = {}, t = animNow(), again = false;
+    var list = animationList(c), st = el._anims || (el._anims = {}), keep = {}, t = animNow(), again = false, endless = true;
     for (var i = 0; i < list.length; i++) {
       var a = list[i], frames = keyframesNamed(a.name);
       if (!frames) continue;
@@ -10096,7 +10122,9 @@
       // (animationstart once its delay is over, CSS Animations 1 4.2)
       if (elapsed >= 0 && !s.started) { s.started = true; animEvent(el, 'animationstart', a, 0); }
       if (elapsed < 0) {
-        if (a.fill !== 'backwards' && a.fill !== 'both') { again = true; continue; }
+        again = true;
+        if (a.count !== Infinity) endless = false;
+        if (a.fill !== 'backwards' && a.fill !== 'both') continue;
         progress = 0; iter = 0;
       } else if (elapsed >= total || dur === 0) {
         if (!s.done) { s.done = true; animEvent(el, 'animationend', a, total); }
@@ -10108,6 +10136,7 @@
         progress = (elapsed - iter * dur) / dur;
         if (iter > s.iter) { s.iter = iter; animEvent(el, 'animationiteration', a, iter * dur); }
         again = true;
+        if (a.count !== Infinity) endless = false;
       }
       var rev = a.direction === 'reverse' || (a.direction === 'alternate' && iter % 2 === 1) || (a.direction === 'alternate-reverse' && iter % 2 === 0);
       if (rev) progress = 1 - progress;
@@ -10115,7 +10144,7 @@
       applyFrames(el, c, parent, frames, progress, a.timing);
     }
     for (var sk in st) if (!keep[sk]) delete st[sk];
-    if (again) scheduleAnimationFrame(el);
+    if (again) scheduleAnimationFrame(el, endless);
   }
   // ---- CSS transitions (CSS Transitions 1) ---------------------------------
 
@@ -10470,11 +10499,17 @@
   // a keyframe's computed style for el: the same from frame to frame while
   // el's style without animations (el._ab) and its parent's are the same
   function frameStyle(el, parent, fr) {
-    var ab = el._ab, k = fr._cs;
-    if (k && ab && k.ab === ab && k.el === el && ab.gen === styleGen && ab.parent === parent) return k.cs;
+    // (kept with the element's own style, not with the keyframe: boxes
+    // that share an animation, yle.fi's placeholders, each took the
+    // other's place there, and each was computed whole twice a frame)
+    var ab = el._ab, kept = ab && ab.fr;
+    if (kept && ab.gen === styleGen && ab.parent === parent) for (var i = 0; i < kept.length; i += 2) if (kept[i] === fr) return kept[i + 1];
     var cs = ab && fr.decls ? frameValues(ab.base, parent, fr.decls) : null;
     if (!cs) cs = computeStyle(el, parent, undefined, fr.decls);
-    if (fr.decls && ab) fr._cs = { ab: ab, el: el, cs: cs };
+    if (fr.decls && ab) {
+      if (!kept || kept.length >= 8) kept = ab.fr = [];
+      kept.push(fr, cs);
+    }
     return cs;
   }
   // a keyframe's own properties computed over el's style without
@@ -16131,7 +16166,7 @@
   var exportsList = {
     DOMException: DOMException, Event: Event, CustomEvent: CustomEvent, UIEvent: UIEvent, FocusEvent: FocusEvent, MouseEvent: MouseEvent,
     PointerEvent: PointerEvent, WheelEvent: WheelEvent, KeyboardEvent: KeyboardEvent, InputEvent: InputEvent, CompositionEvent: CompositionEvent,
-    MessageEvent: MessageEvent, ProgressEvent: ProgressEvent, ErrorEvent: ErrorEvent, AnimationEvent: AnimationEvent, TransitionEvent: TransitionEvent, Animation: Animation, KeyframeEffect: KeyframeEffect, AnimationEffect: AnimationEffect,
+    MessageEvent: MessageEvent, ProgressEvent: ProgressEvent, ErrorEvent: ErrorEvent, PromiseRejectionEvent: PromiseRejectionEvent, AnimationEvent: AnimationEvent, TransitionEvent: TransitionEvent, Animation: Animation, KeyframeEffect: KeyframeEffect, AnimationEffect: AnimationEffect,
     ClipboardEvent: ClipboardEvent, DragEvent: DragEvent, EventTarget: EventTarget, Node: Node, CharacterData: CharacterData, Text: Text,
     CDATASection: CDATASection, Comment: Comment, DocumentFragment: DocumentFragment, DocumentType: DocumentType, ShadowRoot: ShadowRoot,
     Attr: Attr, DOMTokenList: DOMTokenList, CSSStyleDeclaration: CSSStyleDeclaration, Element: Element, HTMLElement: HTMLElement,
@@ -16378,8 +16413,7 @@
   install('XMLHttpRequest', XMLHttpRequest);
   install('Image', function Image(w, h) { var i = doc.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
   install('Option', function Option(text, value, ds, sel) { var o = doc.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (ds) o.defaultSelected = true; if (sel) o.selected = true; return o; });
-  // the engine's own Promise, taken now (a polyfill that replaces the global
-  // Promise and patches its then may schedule through queueMicrotask)
+  // (taken now: a polyfill may patch then, and schedule through queueMicrotask)
   var resolvedNow = Promise.resolve(), nativeThen = Promise.prototype.then;
   if (!G.queueMicrotask) install('queueMicrotask', function (fn) { nativeThen.call(resolvedNow, fn); });
   Object.defineProperty(G, 'innerWidth', { get: function () { return viewport.w; }, configurable: true });
@@ -16528,6 +16562,14 @@
   G.__browserFonts = function (on) { browserFonts = on === 'measure' ? 'measure' : !!on; generation++; return String(browserFonts); };
   G.__syncLayout = function (on) { syncLayout = !!on && typeof __hostSync === 'function'; return String(syncLayout); };
   G.__generation = function () { return String(generation); };
+  // Whether the page only moves by CSS animations that never end (a
+  // spinner, a skeleton's pulse) and no timer of its own is due within ms:
+  // as still as it gets, for a host that waits for it to settle
+  G.__endless = function (ms) {
+    if (!animTick || animEnds || frameCallbacks.length !== 1 || typeof __timers === 'undefined') return false;
+    for (var i = 0; i < __timers.length; i++) if (!__timers[i].frame && !__timers[i].endless && __timers[i].due - __clock <= ms) return false;
+    return true;
+  };
   G.__layout = function (json) {
     var m = typeof json === 'string' ? JSON.parse(json) : json;
     var sizeChanged = false;
