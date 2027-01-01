@@ -1165,10 +1165,13 @@
   // el's classes as a set, split again only when the attribute changed
   // the class names in the document, as of one ancEpoch
   var docClsCache = { d: null, set: null };
+  // (a count of the classes put in it, and of the sets made: unchanged,
+  // there is no class the page did not have before)
+  var docClsN = 0;
   function docClsAdd(e, deep) {
     var set = docClsCache.set;
     if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
-    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) set[c] = true; } }
+    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) if (set[c] !== true) { set[c] = true; docClsN++; } } }
     one(e);
     if (deep) eachElement(e, one);
   }
@@ -1197,6 +1200,7 @@
       eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
     }
     docClsCache = { d: doc, set: set };
+    docClsN++;
     return set;
   }
   // a class the subject of a :has() argument needs, or null
@@ -2327,7 +2331,7 @@
   class DocumentFragment extends Node {
     get nodeType() { return 11; }
     get nodeName() { return '#document-fragment'; }
-    getElementById(id) { var f = null; eachElement(this, function (e) { if (e.id === id) { f = e; return true; } }); return f; }
+    getElementById(id) { return elementById(this, id); }
   }
   mixin(DocumentFragment, ParentNode);
 
@@ -4773,10 +4777,7 @@
     importNode(n, deep) { var c = n.cloneNode(!!deep); adopt(c, this); return c; }
     adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); adopt(n, this); return n; }
     getElementById(id) {
-      id = String(id);
-      var f = null;
-      eachElement(this, function (e) { if (e.getAttribute('id') === id) { f = e; return true; } });
-      return f;
+      return elementById(this, id);
     }
     getElementsByName(n) { var out = []; eachElement(this, function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
     elementFromPoint(x, y) { var e = hitTest(x, y); return shadowCount && e ? retarget(e, this) : e; }
@@ -7461,12 +7462,59 @@
     var list = parseSelectorList(s);
     var out = [];
     var scope = root.nodeType === 1 ? root : null;
-    eachElement(root, function (el) {
-      for (var i = 0; i < list.length; i++) {
-        if (!list[i].pseudo && matchComplex(el, list[i], scope)) { out.push(el); return firstOnly ? true : undefined; }
+    // (what each selector's subject must have, looked at before it is
+    // matched: most elements end there. Next.js's loader asks for
+    // `script[src="…"],script[src^="…"]` once a chunk, and each walked
+    // reui.io's 4 000 elements through matchComplex twice, 45 ms)
+    var need = [], q, v, i, j;
+    for (i = 0; i < list.length; i++) if (!list[i].pseudo) need.push(list[i]._sub || subjectNeed(list[i]));
+    if (!need.length) return out;
+    var stack = [], c = root._c;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      // (an element: only they have _attrs)
+      if (at === undefined) continue;
+      var ln = n.localName;
+      for (i = 0; i < need.length; i++) {
+        q = need[i];
+        if (q.tag !== null && ln !== q.tag && (n.namespaceURI === HTML_NS || ln.toLowerCase() !== q.tag)) continue;
+        if (q.id !== null && attrOf(n, 'id') !== q.id) continue;
+        if (q.cls !== null && ((v = attrOf(n, 'class')) === null || v.indexOf(q.cls) < 0)) continue;
+        if (!matchComplex(n, q.sel, scope)) continue;
+        out.push(n);
+        if (firstOnly) return out;
+        break;
       }
-    });
+      c = n._c;
+      for (j = c.length - 1; j >= 0; j--) stack.push(c[j]);
+    }
     return out;
+  }
+  function subjectNeed(sel) {
+    var c = sel.parts[0].c, o = { sel: sel, tag: null, id: null, cls: null };
+    for (var i = 0; i < c.length; i++) {
+      if (c[i].t === 'tag') o.tag = c[i].v;
+      else if (c[i].t === 'id') o.id = c[i].v;
+      else if (c[i].t === 'class') o.cls = c[i].v;
+    }
+    Object.defineProperty(sel, '_sub', { value: o, enumerable: false });
+    return o;
+  }
+  // the first element under root, in tree order, whose id is id
+  function elementById(root, id) {
+    id = String(id);
+    if (!id) return null;
+    var stack = [], c = root._c, i;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      if (at === undefined) continue;
+      for (i = 0; i < at.length; i++) if (at[i].name === 'id') { if (at[i]._v === id) return n; break; }
+      c = n._c;
+      for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    }
+    return null;
   }
 
   var hoverEl = null;
@@ -9356,7 +9404,11 @@
   }
   function rsxHasTell() {
     if (rsxHasH !== rsxHostN || !rsxHasN) return;
-    var dc = docClasses(), out = [];
+    // (asked before each question to the host: looked through again only
+    // for a new class in the page or a new one to ask for)
+    var dc = docClasses(), at = rsxHasN + ',' + docClsN, out = [];
+    if (at === rsxHasToldN) return;
+    rsxHasToldN = at;
     for (var c in rsxHasCk) if (!rsxHasTold[c] && dc[c]) { rsxHasTold[c] = true; out.push(c); }
     if (out.length) rsxOps.push('O\u0001' + out.join(' '));
   }

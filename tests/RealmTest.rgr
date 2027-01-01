@@ -403,9 +403,16 @@ class RealmTest {
         def got (r.eval((this.file("tests/insertrule.js"))))
         this.check(("insertRule and deleteRule anywhere in a sheet (" + got + ")") (got == "rgb(255, 0, 0),rgb(0, 0, 255),rgb(0, 0, 255),3,rgb(255, 0, 0),rgb(1, 2, 3)"))
     }
+    fn query:void () {
+        def r:DomRealm (this.realm("<html><body><div id=q></div></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/query.js"))))
+        this.check(("querySelectorAll finds what matches() does (" + got + ")") (got == "same,4,p,null,true"))
+    }
     fn run:void () {
         this.html()
         this.insertRule()
+        this.query()
         this.plainDom()
         this.react()
         this.timers()
