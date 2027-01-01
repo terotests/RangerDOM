@@ -9907,9 +9907,10 @@
   // (auto: on once the page has RX_ENOUGH elements the host could render.
   // The host is told every rule of the page's sheets, which a page of few
   // elements outside its shadow trees does not win back: tori.fi's item
-  // page has 133 such, x.com's start 623, and both were slower. Counted
-  // again after a change, and more seldom the longer there are too few)
-  var rxAuto = false, RX_ENOUGH = 700, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
+  // page has 133 such and was slower; x.com's start, 623, is faster with
+  // its large sheets kept in the host. Counted again after a change, and
+  // more seldom the longer there are too few)
+  var rxAuto = false, RX_ENOUGH = 400, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
   function rxMaybe() {
     var b = doc.body, st = b ? [b] : [], n = 0;
     if (!b || b._rv === rxCountRv) return;
