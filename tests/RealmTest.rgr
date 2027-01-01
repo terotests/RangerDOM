@@ -157,6 +157,16 @@ class RealmTest {
         this.check("errors: counted" ((r.summary()) == "scripts=1 failed=1 errors=1"))
     }
 
+    ; Boxes sharing an endless animation: each keeps its own colours (the
+    ; keyframes' styles are kept by element), and __endless tells them
+    ; from one that ends, and from a timer of the page's.
+    fn endlessAnimations:void () {
+        def r:DomRealm (this.realm("<html><head><style>@keyframes pulse{from{background-color:var(--a)}to{background-color:rgb(0,0,0)}} @keyframes once{from{opacity:0}to{opacity:1}} .p{animation:pulse 1000ms linear infinite} .o{animation:once 500ms linear}</style></head><body><i id=a class=p style='--a:rgb(100,0,0)'></i><i id=b class=p style='--a:rgb(0,200,0)'></i><b id=c></b></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/endless.js"))))
+        this.check(("endless animations of boxes alike, __endless (" + got + ")") (got == "true,rgb(50, 0, 0),rgb(0, 100, 0),true,rgb(25, 0, 0),rgb(0, 50, 0),true,false,true,false,true"))
+    }
+
     ; A Promise polyfill that schedules with queueMicrotask (core-js's) in
     ; the global Promise's place: queueMicrotask, mutation observers and
     ; fetch do not go through it (queueMicrotask did, and each called the
@@ -363,6 +373,7 @@ class RealmTest {
         this.form()
         this.errors()
         this.promisePolyfill()
+        this.endlessAnimations()
         this.parser()
         this.shadow()
         this.keptStyles()
