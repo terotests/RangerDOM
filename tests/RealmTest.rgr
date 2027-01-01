@@ -157,6 +157,20 @@ class RealmTest {
         this.check("errors: counted" ((r.summary()) == "scripts=1 failed=1 errors=1"))
     }
 
+    ; A Promise polyfill that schedules with queueMicrotask (core-js's) in
+    ; the global Promise's place: queueMicrotask, mutation observers and
+    ; fetch do not go through it (queueMicrotask did, and each called the
+    ; other until the host's time limit).
+    fn promisePolyfill:void () {
+        def r:DomRealm (this.realm("<html><body><div id=d></div><p id=o></p></body></html>"))
+        r.runScripts()
+        r.exec((this.file("tests/promise-polyfill.js")))
+        r.tick(0.0)
+        def got (this.text(r "#o"))
+        this.check(("a page's own Promise over queueMicrotask (" + got + ")") (got == "micro,then 1,then 2,mutation"))
+        this.check("PromiseRejectionEvent" ((r.eval("var e = new PromiseRejectionEvent('unhandledrejection', { promise: 1, reason: 'r' }); e.type + e.promise + e.reason")) == "unhandledrejection1r"))
+    }
+
     fn parser:void () {
         def r:DomRealm (this.realm("<html><body><div id=c></div></body></html>"))
         r.runScripts()
@@ -348,6 +362,7 @@ class RealmTest {
         this.inlineFirst()
         this.form()
         this.errors()
+        this.promisePolyfill()
         this.parser()
         this.shadow()
         this.keptStyles()

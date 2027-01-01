@@ -40,6 +40,9 @@
 
 (function (G) {
   'use strict';
+  // the engine's own Promise for everything in here: a page's polyfill may
+  // replace the global one, and schedule through what this file provides
+  var Promise = G.Promise;
 
   var HTML_NS = 'http://www.w3.org/1999/xhtml';
   var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -1444,6 +1447,11 @@
   }
   class ErrorEvent extends Event {
     constructor(type, init) { super(type, init); init = init || {}; this.message = init.message || ''; this.error = init.error || null; }
+  }
+  // (a page's polyfill replaces the engine's Promise when this is missing:
+  // core-js. The engine does not report unhandled rejections, so none fires)
+  class PromiseRejectionEvent extends Event {
+    constructor(type, init) { super(type, init); init = init || {}; this.promise = init.promise; this.reason = init.reason; }
   }
   class AnimationEvent extends Event {}
   class TransitionEvent extends Event {}
@@ -15957,7 +15965,7 @@
   var exportsList = {
     DOMException: DOMException, Event: Event, CustomEvent: CustomEvent, UIEvent: UIEvent, FocusEvent: FocusEvent, MouseEvent: MouseEvent,
     PointerEvent: PointerEvent, WheelEvent: WheelEvent, KeyboardEvent: KeyboardEvent, InputEvent: InputEvent, CompositionEvent: CompositionEvent,
-    MessageEvent: MessageEvent, ProgressEvent: ProgressEvent, ErrorEvent: ErrorEvent, AnimationEvent: AnimationEvent, TransitionEvent: TransitionEvent, Animation: Animation, KeyframeEffect: KeyframeEffect, AnimationEffect: AnimationEffect,
+    MessageEvent: MessageEvent, ProgressEvent: ProgressEvent, ErrorEvent: ErrorEvent, PromiseRejectionEvent: PromiseRejectionEvent, AnimationEvent: AnimationEvent, TransitionEvent: TransitionEvent, Animation: Animation, KeyframeEffect: KeyframeEffect, AnimationEffect: AnimationEffect,
     ClipboardEvent: ClipboardEvent, DragEvent: DragEvent, EventTarget: EventTarget, Node: Node, CharacterData: CharacterData, Text: Text,
     CDATASection: CDATASection, Comment: Comment, DocumentFragment: DocumentFragment, DocumentType: DocumentType, ShadowRoot: ShadowRoot,
     Attr: Attr, DOMTokenList: DOMTokenList, CSSStyleDeclaration: CSSStyleDeclaration, Element: Element, HTMLElement: HTMLElement,
@@ -16204,8 +16212,7 @@
   install('XMLHttpRequest', XMLHttpRequest);
   install('Image', function Image(w, h) { var i = doc.createElement('img'); if (w !== undefined) i.width = w; if (h !== undefined) i.height = h; return i; });
   install('Option', function Option(text, value, ds, sel) { var o = doc.createElement('option'); if (text !== undefined) o.text = text; if (value !== undefined) o.value = value; if (ds) o.defaultSelected = true; if (sel) o.selected = true; return o; });
-  // the engine's own Promise, taken now (a polyfill that replaces the global
-  // Promise and patches its then may schedule through queueMicrotask)
+  // (taken now: a polyfill may patch then, and schedule through queueMicrotask)
   var resolvedNow = Promise.resolve(), nativeThen = Promise.prototype.then;
   if (!G.queueMicrotask) install('queueMicrotask', function (fn) { nativeThen.call(resolvedNow, fn); });
   Object.defineProperty(G, 'innerWidth', { get: function () { return viewport.w; }, configurable: true });
