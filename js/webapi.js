@@ -9828,10 +9828,11 @@
     else if (f[0] === 'H') {
       if (f[2]) { var sl = f[2].split('\u0003'); for (var s = 0; s < sl.length; s++) { var sp = sl[s].indexOf('\u0002'); rxCsOf(+sl[s].slice(0, sp), sl[s].slice(sp + 1)); } }
       var hl = f[1].split(';'), out = [], hm0 = marks.length;
+      rxFindAll(n, hl);
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
       for (var i = 0; i < hl.length; i++) {
-        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id) || rxFind(n, id);
+        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
         var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = null;
         if (pel) {
@@ -9868,16 +9869,21 @@
     rxUsed = true;
     return '{"rx":' + h + '}';
   }
-  // (a hole under n by its number, when the list let go of it)
-  function rxFind(n, id) {
-    var st = [n];
-    while (st.length) {
+  // (the holes of an answer the list does not have, boxes the host could
+  // not draw: found in one walk of what is under n)
+  function rxFindAll(n, hl) {
+    var want = null, left = 0;
+    for (var h = 0; h < hl.length; h++) {
+      var id = parseInt(hl[h], 10);
+      if (!rxEls.get(id)) { (want || (want = new Set())).add(id); left++; }
+    }
+    var st = want ? [n] : [];
+    while (st.length && left) {
       var q = st.pop();
-      if (q.__id === id) { rxEls.set(id, q); return q; }
-      var ks = flatKids(q);
+      if (want.has(q.__id)) { rxEls.set(q.__id, q); left--; }
+      var ks = q._sr ? flatKids(q) : q._c;
       for (var i = 0; i < ks.length; i++) if (ks[i].nodeType === 1) st.push(ks[i]);
     }
-    return null;
   }
   // (what the host matched for elements alike, let go of: an oracle asks
   // again)
