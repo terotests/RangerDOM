@@ -111,7 +111,10 @@
   // SVG attributes only drawing reads (not presentation attributes, see
   // presentationalHints; viewBox of the outer <svg> sizes it, not here)
   var SVG_GEOMETRY = { d: 1, points: 1, x: 1, y: 1, x1: 1, y1: 1, x2: 1, y2: 1, cx: 1, cy: 1, r: 1, rx: 1, ry: 1, dx: 1, dy: 1, pathLength: 1, viewBox: 1, preserveAspectRatio: 1 };
+  // (parsing: the page's markup is being read, parseDocument)
+  var parsing = 0;
   function attrChanged(el, name, was, now) {
+    if (parsing) return;
     if (name === 'class' && now && docClsCache.set) docClsAdd(el);
     // (what DomStyle was told of it: the attribute names, and the values
     // of class, id and the ones its selectors read; a style attribute's
@@ -407,6 +410,7 @@
   // added or moved restyled every node.
   // (detach: gone, the element taken out, and at, where it was)
   function treeChanged(p, c, gone, at) {
+    if (parsing) return;
     if (c && c.nodeType === 1 && docClsCache.set) docClsAdd(c, true);
     ancEpoch++; sigEpoch++; rsxChg++;
     // (a styled element put under ones never styled: they hold one now)
@@ -2854,6 +2858,8 @@
       this._attrs = [];
       this._style = null;
       this._styleSync = false;
+      // (when it last changed: as new as it is, _rv of attrChanged)
+      this._rv = textStamp;
       this._sTop = 0;
       this._sLeft = 0;
       this.shadowRoot = null;
@@ -6507,13 +6513,13 @@
 
   var VOID = /^(area|base|br|col|embed|hr|img|input|link|meta|param|source|track|wbr)$/;
   var RAW = /^(script|style|textarea|title|xmp|iframe|noembed|noframes|plaintext)$/;
-  var ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '\u00a9', reg: '\u00ae', trade: '\u2122', hellip: '\u2026', mdash: '\u2014', ndash: '\u2013', lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201c', rdquo: '\u201d', bull: '\u2022', middot: '\u00b7', laquo: '\u00ab', raquo: '\u00bb', times: '\u00d7', divide: '\u00f7', euro: '\u20ac', pound: '\u00a3', yen: '\u00a5', cent: '\u00a2', sect: '\u00a7', deg: '\u00b0', plusmn: '\u00b1', para: '\u00b6', larr: '\u2190', rarr: '\u2192', uarr: '\u2191', darr: '\u2193', auml: '\u00e4', ouml: '\u00f6', uuml: '\u00fc', Auml: '\u00c4', Ouml: '\u00d6', Uuml: '\u00dc', aring: '\u00e5', Aring: '\u00c5', szlig: '\u00df', eacute: '\u00e9', egrave: '\u00e8', zwj: '\u200d', zwnj: '\u200c', shy: '\u00ad', ensp: '\u2002', emsp: '\u2003', thinsp: '\u2009', check: '\u2713' };
+  var ENTITIES = { __proto__: null, amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: '\u00a0', copy: '\u00a9', reg: '\u00ae', trade: '\u2122', hellip: '\u2026', mdash: '\u2014', ndash: '\u2013', lsquo: '\u2018', rsquo: '\u2019', ldquo: '\u201c', rdquo: '\u201d', bull: '\u2022', middot: '\u00b7', laquo: '\u00ab', raquo: '\u00bb', times: '\u00d7', divide: '\u00f7', euro: '\u20ac', pound: '\u00a3', yen: '\u00a5', cent: '\u00a2', sect: '\u00a7', deg: '\u00b0', plusmn: '\u00b1', para: '\u00b6', larr: '\u2190', rarr: '\u2192', uarr: '\u2191', darr: '\u2193', auml: '\u00e4', ouml: '\u00f6', uuml: '\u00fc', Auml: '\u00c4', Ouml: '\u00d6', Uuml: '\u00dc', aring: '\u00e5', Aring: '\u00c5', szlig: '\u00df', eacute: '\u00e9', egrave: '\u00e8', zwj: '\u200d', zwnj: '\u200c', shy: '\u00ad', ensp: '\u2002', emsp: '\u2003', thinsp: '\u2009', check: '\u2713' };
   function decodeEntities(s) {
     if (s.indexOf('&') < 0) return s;
     return s.replace(/&(#[xX][0-9a-fA-F]+|#\d+|[a-zA-Z][a-zA-Z0-9]*);?/g, function (m, e) {
       if (e.charAt(0) === '#') {
         var cp = e.charAt(1) === 'x' || e.charAt(1) === 'X' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
-        if (!(cp > 0 && cp < 0x110000)) return '\ufffd';
+        if (!(cp > 1 && cp < 0x110000) || (cp >= 0xd800 && cp <= 0xdfff)) return '\ufffd';
         return String.fromCodePoint(cp);
       }
       var v = ENTITIES[e];
@@ -6521,11 +6527,17 @@
     });
   }
   // the elements a start tag closes (a small part of the tree builder)
-  var CLOSES = {
+  var CLOSES = { __proto__: null,
     p: /^(address|article|aside|blockquote|details|div|dl|fieldset|figcaption|figure|footer|form|h[1-6]|header|hgroup|hr|main|menu|nav|ol|p|pre|section|table|ul)$/,
-    li: /^li$/, dt: /^(dt|dd)$/, dd: /^(dt|dd)$/, option: /^(option|optgroup)$/, optgroup: /^optgroup$/
+    li: /^li$/, dt: /^(dt|dd)$/, dd: /^(dt|dd)$/, option: /^option$/, optgroup: /^(option|optgroup)$/
   };
-  var TABLE_PART = { td: /^(td|th)$/, th: /^(td|th)$/, tr: /^tr$/, tbody: /^(tbody|thead|tfoot)$/, thead: /^(tbody|thead|tfoot)$/, tfoot: /^(tbody|thead|tfoot)$/ };
+  var TABLE_PART = { __proto__: null, td: /^(td|th)$/, th: /^(td|th)$/, tr: /^tr$/, tbody: /^(tbody|thead|tfoot)$/, thead: /^(tbody|thead|tfoot)$/, tfoot: /^(tbody|thead|tfoot)$/ };
+  // re (a name or a value, from its start) in the markup at i: in the next
+  // 200 characters, and in all of it only for one that fills those
+  function matchAt(re, html, i) {
+    var m = re.exec(html.slice(i, i + 200));
+    return m && m[0].length === 200 ? re.exec(html.slice(i)) : m;
+  }
   function parseInto(html, root, d, svgRoot, xml) {
     var xmlPrefixes = {};
     // xml: an XHTML page, whose XML parser closes every `<x/>` and implies
@@ -6569,8 +6581,8 @@
         continue;
       }
       if (html.charAt(i + 1) === '/') {
-        var m = /^<\/([a-zA-Z][^\s\/>]*)[^>]*>/.exec(html.slice(i, i + 200));
-        if (!m) {
+        var m = matchAt(/^<\/([a-zA-Z][^\s\/>]*)/, html, i), me = m ? html.indexOf('>', i) : -1;
+        if (!m || me < 0) {
           // </> is dropped; </ and anything but a letter is a bogus
           // comment up to the next > (HTML tokenizer: end tag open state)
           if (html.charAt(i + 2) === '>') { i += 3; continue; }
@@ -6587,13 +6599,13 @@
         for (var k = stack.length - 1; k > 0; k--) {
           var q = stack[k];
           // template content stands on the stack for its template
-          var qn = q.nodeType === 11 ? 'template' : q.localName;
+          var qn = q.nodeType === 11 ? 'template' : xml ? q.localName : q._qname;
           if (qn === name || (q.namespaceURI !== HTML_NS && qn.toLowerCase() === name)) { stack.length = k; break; }
         }
-        i += m[0].length;
+        i = me + 1;
         continue;
       }
-      var tm = /^<([a-zA-Z][^\s\/>]*)/.exec(html.slice(i, i + 200));
+      var tm = matchAt(/^<([a-zA-Z][^\s\/>]*)/, html, i);
       if (!tm || html.charAt(i + 1) === '!' || html.charAt(i + 1) === '?') {
         if (html.charAt(i + 1) === '!' || html.charAt(i + 1) === '?') {
           // a bogus comment (HTML tokenizer): <? keeps its ?, <! drops the
@@ -6618,7 +6630,7 @@
         if (ch === '>') { j++; break; }
         if (ch === '/' && html.charAt(j + 1) === '>') { selfClose = true; j += 2; break; }
         if (ch === '/') { j++; continue; }
-        var am = /^[^\s"'>\/=]+/.exec(html.slice(j, j + 300));
+        var am = matchAt(/^[^\s"'>\/=]+/, html, j);
         if (!am) { j++; continue; }
         var an = am[0];
         j += an.length;
@@ -6634,8 +6646,7 @@
             av = html.slice(j + 1, qe);
             j = qe + 1;
           } else {
-            var um = /^[^\s>]*/.exec(html.slice(j, j + 2000));
-            av = um[0];
+            av = matchAt(/^[^\s>]*/, html, j)[0];
             j += av.length;
           }
           av = decodeEntities(av);
@@ -6660,20 +6671,25 @@
         // a cell, row or section start closes the open one, up to its table
         var tbl = xml ? null : TABLE_PART[lower];
         if (tbl) {
-          for (var s3 = stack.length - 1; s3 > 0 && stack[s3].nodeType === 1 && stack[s3].localName !== 'table'; s3--) {
-            if (tbl.test(stack[s3].localName)) { stack.length = s3; break; }
+          for (var s3 = stack.length - 1; s3 > 0 && stack[s3].nodeType === 1 && stack[s3]._qname !== 'table'; s3--) {
+            if (tbl.test(stack[s3]._qname)) { stack.length = s3; break; }
           }
         }
         for (var s2 = stack.length - 1; s2 > 0 && !tbl && !xml; s2--) {
           var top = stack[s2];
-          if (lower === 'li' && top.localName === 'li') { stack.length = s2; break; }
-          if (top.localName === 'p' && CLOSES.p.test(lower)) { stack.length = s2; break; }
-          if (closes && closes.test(top.localName) && lower !== 'p') { stack.length = s2; break; }
-          if (top.nodeType === 11 || /^(div|ul|ol|table|body|html|dl|select|tbody|thead|tfoot|tr|td|th)$/.test(top.localName)) break;
+          if (lower === 'li' && top._qname === 'li') { stack.length = s2; break; }
+          if (top._qname === 'p' && CLOSES.p.test(lower)) { stack.length = s2; break; }
+          if (closes && closes.test(top._qname) && lower !== 'p') {
+            stack.length = s2;
+            // (an <optgroup> ends the open option and the group it is in)
+            if (lower === 'optgroup' && s2 > 1 && top._qname === 'option' && cur()._qname === 'optgroup') stack.length = s2 - 1;
+            break;
+          }
+          if (top.nodeType === 11 || /^(div|ul|ol|table|body|html|dl|select|tbody|thead|tfoot|tr|td|th)$/.test(top._qname)) break;
         }
         // the sections and rows a table implies
-        if (!xml && /^(tr|td|th)$/.test(lower) && cur().localName === 'table') stack.push(cur().appendChild(d.createElement('tbody')));
-        if (!xml && /^(td|th)$/.test(lower) && /^(tbody|thead|tfoot)$/.test(cur().localName)) stack.push(cur().appendChild(d.createElement('tr')));
+        if (!xml && /^(tr|td|th)$/.test(lower) && cur()._qname === 'table') stack.push(cur().appendChild(d.createElement('tbody')));
+        if (!xml && /^(td|th)$/.test(lower) && /^(tbody|thead|tfoot)$/.test(cur()._qname)) stack.push(cur().appendChild(d.createElement('tr')));
         if (root.nodeType === 9 && (lower === 'html' || lower === 'head' || lower === 'body')) {
           var have = lower === 'html' ? d.documentElement : lower === 'head' ? d.head : d.body;
           // (a stray element before <html>, such as a <meta>, is not it)
@@ -6685,9 +6701,11 @@
           }
         }
       }
-      var el = d.createElementNS(ns, ns === HTML_NS ? lower : svgName(tag));
+      var el = d.createElementNS(ns, ns === HTML_NS ? lower : svgName(tag, xml));
       for (var b = 0; b < attrs.length; b++) {
-        try { el.setAttribute(ns === SVG_NS ? svgAttr(attrs[b][0]) : attrs[b][0], attrs[b][1]); } catch (x) {}
+        var bn = ns === SVG_NS ? svgAttr(attrs[b][0], xml) : attrs[b][0];
+        // (the first of two attributes of a name stands)
+        try { if (!el.hasAttribute(bn)) el.setAttribute(bn, attrs[b][1]); } catch (x) {}
       }
       if (lower === 'script') el._parser = true;
       cur().appendChild(el);
@@ -6713,7 +6731,7 @@
           body = body.split(/(<!\[CDATA\[[\s\S]*?\]\]>)/).map(function (part) { return part.indexOf('<![CDATA[') === 0 ? part : part.replace(/<!--[\s\S]*?-->/g, ''); }).join('');
         }
         if (body) {
-          var target = lower === 'template' ? el.content : el;
+          var target = el;
           target.appendChild(d.createTextNode(lower === 'textarea' || lower === 'title' ? decodeEntities(body.replace(/^\n/, '')) : body));
         }
         i += cm ? cm.index + cm[0].length : rest.length;
@@ -6721,19 +6739,126 @@
       }
       if (selfClose && ns !== HTML_NS) continue;
       if (ns === HTML_NS && VOID.test(lower)) continue;
-      if (lower === 'template') { stack.push(el.content); continue; }
+      if (ns === HTML_NS && lower === 'template') { stack.push(el.content); continue; }
       stack.push(el);
     }
   }
-  var SVG_NAMES = { clippath: 'clipPath', lineargradient: 'linearGradient', radialgradient: 'radialGradient', foreignobject: 'foreignObject', textpath: 'textPath', fegaussianblur: 'feGaussianBlur', feoffset: 'feOffset', femerge: 'feMerge', femergenode: 'feMergeNode', feblend: 'feBlend', fecolormatrix: 'feColorMatrix', feflood: 'feFlood', fecomposite: 'feComposite', animatetransform: 'animateTransform' };
-  function svgName(t) { return SVG_NAMES[t.toLowerCase()] || t; }
-  var SVG_ATTRS = { viewbox: 'viewBox', preserveaspectratio: 'preserveAspectRatio', gradientunits: 'gradientUnits', gradienttransform: 'gradientTransform', patternunits: 'patternUnits', stddeviation: 'stdDeviation', clippathunits: 'clipPathUnits', markerwidth: 'markerWidth', markerheight: 'markerHeight', refx: 'refX', refy: 'refY' };
-  function svgAttr(a) { return SVG_ATTRS[a.toLowerCase()] || a; }
+  // SVG's camel-case names by their lower-case ones (HTML 13.2.6.5; the
+  // same lists are HtmlParse's, style/src/html_parse.rs). Any other name is
+  // lower case in HTML, as it stands in XML
+  function byLower(names) { var o = Object.create(null); names.split(' ').forEach(function (n) { o[n.toLowerCase()] = n; }); return o; }
+  var SVG_NAMES = byLower('altGlyph altGlyphDef altGlyphItem animateColor animateMotion animateTransform clipPath feBlend feColorMatrix feComponentTransfer feComposite feConvolveMatrix feDiffuseLighting feDisplacementMap feDistantLight feDropShadow feFlood feFuncA feFuncB feFuncG feFuncR feGaussianBlur feImage feMerge feMergeNode feMorphology feOffset fePointLight feSpecularLighting feSpotLight feTile feTurbulence foreignObject glyphRef linearGradient radialGradient textPath');
+  function svgName(t, xml) { var l = t.toLowerCase(); return SVG_NAMES[l] || (xml ? t : l); }
+  var SVG_ATTRS = byLower('attributeName attributeType baseFrequency baseProfile calcMode clipPathUnits diffuseConstant edgeMode filterUnits glyphRef gradientTransform gradientUnits kernelMatrix kernelUnitLength keyPoints keySplines keyTimes lengthAdjust limitingConeAngle markerHeight markerUnits markerWidth maskContentUnits maskUnits numOctaves pathLength patternContentUnits patternTransform patternUnits pointsAtX pointsAtY pointsAtZ preserveAlpha preserveAspectRatio primitiveUnits refX refY repeatCount repeatDur requiredExtensions requiredFeatures specularConstant specularExponent spreadMethod startOffset stdDeviation stitchTiles surfaceScale systemLanguage tableValues targetX targetY textLength viewBox viewTarget xChannelSelector yChannelSelector zoomAndPan');
+  function svgAttr(a, xml) { var l = a.toLowerCase(); return SVG_ATTRS[l] || (xml ? a : l); }
+
+  // ---- markup read by the host (HtmlParse, style/src/html_parse.rs) --------
+  // `U+0001 SHTML U+0001`, what the nodes go into (d a document, f an HTML
+  // element, s an SVG one) and the markup; the answer is the finished tree
+  // as fields, read once here (html_parse.rs says which). Off until
+  // __webdom.rhtml(true) finds a host that answers; rhtmlCheck(true) parses
+  // each markup here too and keeps where the two differ. XML is read here.
+  var rhtmlOn = false, rhtmlCheckOn = false, rhtmlBad = [], rhtmlN = { parses: 0, chars: 0, left: 0, checked: 0 };
+  function rhtmlFields(html, into) {
+    var ans = '';
+    try { ans = __hostSync('\u0001SHTML\u0001' + into + html); } catch (e) { ans = ''; }
+    if (!ans) { rhtmlN.left++; return null; }
+    rhtmlN.parses++; rhtmlN.chars += html.length;
+    return ans.split('\u0001');
+  }
+  // the nodes of the fields, made with their children in them before they
+  // are anywhere a change is told of: as children of root (a fragment
+  // nothing else holds yet), or with no root as a list of nodes without a
+  // parent
+  function htmlBuild(f, root, d) {
+    var top = root ? root._c : [], cur = root, c = top, open = [], i = 0, n = f.length;
+    while (i < n) {
+      var op = f[i++], x;
+      if (op === 't') { x = new Text(f[i++]); x.ownerDocument = d; }
+      else if (op === '/') {
+        open.pop();
+        cur = open.length ? open[open.length - 1] : root;
+        c = cur ? cur._c : top;
+        continue;
+      }
+      else if (op === 'c') { x = new Comment(f[i++]); x.ownerDocument = d; }
+      else if (op === 'd') x = new DocumentType('html');
+      else {
+        var html = op === 'h' || op === 'e', name = f[i++], an, as;
+        x = makeElement(d, name, html ? HTML_NS : SVG_NS);
+        if (x._attrHook || x._ce) { while ((an = f[i++]) !== '') x.setAttribute(an, f[i++]); }
+        else { as = x._attrs; while ((an = f[i++]) !== '') as.push(new Attr(an, f[i++], x)); }
+        if (name === 'script') x._parser = true;
+        x._i = c.length; x.parentNode = cur; c.push(x);
+        if (op === 'h' || op === 's') {
+          cur = html && name === 'template' ? x.content : x;
+          open.push(cur);
+          c = cur._c;
+        }
+        continue;
+      }
+      x._i = c.length; x.parentNode = cur; c.push(x);
+    }
+    return top;
+  }
+  // (rhtmlCheck: a tree as text to compare)
+  function rhtmlDump(list) {
+    var out = [];
+    (function walk(k, pad) {
+      for (var i = 0; i < k.length; i++) {
+        var x = k[i], t = x.nodeType;
+        if (t === 3) out.push(pad + JSON.stringify(x._data));
+        else if (t === 8) out.push(pad + '<!--' + JSON.stringify(x._data));
+        else if (t === 10) out.push(pad + '<!doctype');
+        else {
+          out.push(pad + '<' + x._qname + (x.namespaceURI === HTML_NS ? '' : ' (svg)') + (x._parser ? ' *' : '') + x._attrs.map(function (a) { return ' ' + a.name + '=' + JSON.stringify(a._v); }).join(''));
+          walk(x.localName === 'template' && x.namespaceURI === HTML_NS ? x.content._c : x._c, pad + ' ');
+        }
+      }
+    })(list, '');
+    return out;
+  }
+  function rhtmlCompare(html, a, b) {
+    rhtmlN.checked++;
+    if (rhtmlBad.length >= 20) return;
+    a = rhtmlDump(a); b = rhtmlDump(b);
+    for (var i = 0; i < a.length || i < b.length; i++) {
+      if (a[i] === b[i]) continue;
+      rhtmlBad.push({ at: i, rust: String(a[i]).slice(0, 300), js: String(b[i]).slice(0, 300), html: html.slice(0, 400) });
+      return;
+    }
+  }
+  // a whole document's markup into d, which is empty. Nothing is styled
+  // before the page is read, so its changes are told once, at the end: each
+  // element put in asked what the page's sheets reach, through the whole
+  // page so far (reui.io, 4 100 elements, 4 s)
+  function parseDocument(html, d, xml) {
+    if (d === doc) parsing++;
+    try {
+      var f = rhtmlOn && !xml && html ? rhtmlFields(html, 'd') : null;
+      if (f) {
+        var list = htmlBuild(f, null, d);
+        if (rhtmlCheckOn) { var d2 = new Document(); parseInto(html, d2, d2); rhtmlCompare(html, list, d2._c); }
+        for (var i = 0; i < list.length; i++) d.appendChild(list[i]);
+      } else parseInto(html, d, d, null, xml);
+      settleDocument(d);
+    } finally { if (d === doc) { parsing--; changed(); } }
+  }
 
   function parseFragment(html, context) {
     var d = (context && context.ownerDocument) || doc;
     var frag = d.createDocumentFragment();
-    var holder = context && context.namespaceURI === SVG_NS ? d.createElementNS(SVG_NS, 'g') : d.createElement(context && context.localName === 'template' ? 'div' : 'div');
+    if (!html) return frag;
+    // (no markup in it: a text)
+    if (html.indexOf('<') < 0) { frag.appendChild(d.createTextNode(decodeEntities(html))); return frag; }
+    var svg = !!context && context.namespaceURI === SVG_NS;
+    var f = rhtmlOn ? rhtmlFields(html, svg ? 's' : 'f') : null;
+    if (f) {
+      htmlBuild(f, frag, d);
+      if (rhtmlCheckOn) { var h2 = svg ? d.createElementNS(SVG_NS, 'g') : d.createElement('div'); parseInto(html, h2, d); rhtmlCompare(html, frag._c, h2._c); }
+      return frag;
+    }
+    var holder = svg ? d.createElementNS(SVG_NS, 'g') : d.createElement('div');
     parseInto(html, holder, d);
     while (holder.firstChild) frag.appendChild(holder.firstChild);
     return frag;
@@ -6765,6 +6890,57 @@
     return s;
   }
 
+  // a document's nodes where its parser would have put them
+  function settleDocument(d) {
+    // <html>, <head> and <body> are optional in the markup: implied ones,
+    // which the stray nodes go into
+    var h = null;
+    for (var j = 0; j < d._c.length; j++) if (d._c[j].nodeType === 1 && d._c[j].localName === 'html') { h = d._c[j]; break; }
+    if (!h) h = d.appendChild(d.createElement('html'));
+    var head = null, body = null;
+    for (var k = 0; k < h._c.length; k++) {
+      if (h._c[k].localName === 'head' && !head) head = h._c[k];
+      else if (h._c[k].localName === 'body' && !body) body = h._c[k];
+    }
+    // <head> and <body> tags beside an implied <html>
+    for (var m = 0; m < d._c.length; m++) {
+      var sn = d._c[m];
+      if (sn.nodeType !== 1 || sn === h) continue;
+      if (sn.localName === 'head' && !head) { head = h.insertBefore(sn, h.firstChild); m--; }
+      else if (sn.localName === 'body' && !body) { body = h.appendChild(sn); m--; }
+    }
+    if (!head) head = h.insertBefore(d.createElement('head'), h.firstChild);
+    if (!body) body = h.appendChild(d.createElement('body'));
+    // stray nodes in <html> beside <head> and <body>: metadata before any
+    // content into <head>, the rest into <body> (before its own nodes when
+    // they come before it)
+    var hBody = false, hIn = false, bFirst = body.firstChild;
+    for (var q = 0; q < h._c.length; q++) {
+      var hn = h._c[q];
+      if (hn === head) continue;
+      if (hn === body) { hBody = true; continue; }
+      if (hn.nodeType === 8) continue;
+      if (hn.nodeType === 3 && !hIn && !/\S/.test(hn._data)) { if (hBody) continue; h.removeChild(hn); q--; continue; }
+      if (!hIn && !hBody && hn.nodeType === 1 && /^(meta|title|link|style|script|base|noscript|template)$/.test(hn.localName)) { head.appendChild(hn); q--; continue; }
+      hIn = true;
+      if (hBody) body.appendChild(hn); else body.insertBefore(hn, bFirst);
+      q--;
+    }
+    // stray nodes beside <html>: into <body> or, metadata before any
+    // content, <head>
+    var inBody = false;
+    for (var i = 0; i < d._c.length; i++) {
+      var n = d._c[i];
+      if (n === h || n.nodeType === 10 || n.nodeType === 8) continue;
+      if (n.nodeType === 3 && !inBody && !/\S/.test(n._data)) { d.removeChild(n); i--; continue; }
+      if (!inBody && n.nodeType === 1 && /^(meta|title|link|style|script|base)$/.test(n.localName)) head.appendChild(n);
+      else { inBody = true; body.appendChild(n); }
+      i--;
+    }
+    // with <html> first, before stray nodes after it
+    if (d.firstElementChild !== h) d.appendChild(h);
+  }
+
   class DOMParser {
     parseFromString(text, type) {
       var d = new Document();
@@ -6773,10 +6949,7 @@
         parseInto(String(text), d, d);
         return d;
       }
-      var html = d.createElement('html'); d.appendChild(html);
-      html.appendChild(d.createElement('head')); html.appendChild(d.createElement('body'));
-      parseInto(String(text), d, d);
-      for (var i = 0; i < d._c.length; i++) if (d._c[i].nodeType === 3) { d.body.appendChild(d._c[i]); i--; }
+      parseDocument(String(text), d, false);
       return d;
     }
   }
@@ -8052,6 +8225,7 @@
   // class names) came and went with every Radix dialog, sheet, select and
   // menu, and restyled 2 500 elements twice each time.
   function styleSheetChanged(el, was) {
+    if (parsing) return;
     if (!doc || el.ownerDocument !== doc || (shadowCount && inShadowScope(el)) || el.namespaceURI !== HTML_NS) { changed(); return; }
     var keys = {}, any = false;
     function take(sh) {
@@ -16402,56 +16576,9 @@
     install('document', doc);
     var xml = /\.xht(ml)?([?#]|$)/i.test(String(url || '')) || /^\s*<\?xml/.test(String(html || ''));
     if (xml) doc.contentType = 'application/xhtml+xml';
-    parseInto(String(html || ''), doc, doc, null, xml);
+    parseDocument(String(html || ''), doc, xml);
     // (a page with no doctype is in quirks mode)
     if (!xml && !doc.doctype) doc.compatMode = 'BackCompat';
-    // <html>, <head> and <body> are optional in the markup: implied ones,
-    // which the stray nodes go into
-    var h = null;
-    for (var j = 0; j < doc._c.length; j++) if (doc._c[j].nodeType === 1 && doc._c[j].localName === 'html') { h = doc._c[j]; break; }
-    if (!h) h = doc.appendChild(doc.createElement('html'));
-    var head = null, body = null;
-    for (var k = 0; k < h._c.length; k++) {
-      if (h._c[k].localName === 'head' && !head) head = h._c[k];
-      else if (h._c[k].localName === 'body' && !body) body = h._c[k];
-    }
-    // <head> and <body> tags beside an implied <html>
-    for (var m = 0; m < doc._c.length; m++) {
-      var sn = doc._c[m];
-      if (sn.nodeType !== 1 || sn === h) continue;
-      if (sn.localName === 'head' && !head) { head = h.insertBefore(sn, h.firstChild); m--; }
-      else if (sn.localName === 'body' && !body) { body = h.appendChild(sn); m--; }
-    }
-    if (!head) head = h.insertBefore(doc.createElement('head'), h.firstChild);
-    if (!body) body = h.appendChild(doc.createElement('body'));
-    // stray nodes in <html> beside <head> and <body>: metadata before any
-    // content into <head>, the rest into <body> (before its own nodes when
-    // they come before it)
-    var hBody = false, hIn = false, bFirst = body.firstChild;
-    for (var q = 0; q < h._c.length; q++) {
-      var hn = h._c[q];
-      if (hn === head) continue;
-      if (hn === body) { hBody = true; continue; }
-      if (hn.nodeType === 8) continue;
-      if (hn.nodeType === 3 && !hIn && !/\S/.test(hn._data)) { if (hBody) continue; h.removeChild(hn); q--; continue; }
-      if (!hIn && !hBody && hn.nodeType === 1 && /^(meta|title|link|style|script|base|noscript|template)$/.test(hn.localName)) { head.appendChild(hn); q--; continue; }
-      hIn = true;
-      if (hBody) body.appendChild(hn); else body.insertBefore(hn, bFirst);
-      q--;
-    }
-    // stray nodes beside <html>: into <body> or, metadata before any
-    // content, <head>
-    var inBody = false;
-    for (var i = 0; i < doc._c.length; i++) {
-      var n = doc._c[i];
-      if (n === h || n.nodeType === 10 || n.nodeType === 8) continue;
-      if (n.nodeType === 3 && !inBody && !/\S/.test(n._data)) { doc.removeChild(n); i--; continue; }
-      if (!inBody && n.nodeType === 1 && /^(meta|title|link|style|script|base)$/.test(n.localName)) head.appendChild(n);
-      else { inBody = true; body.appendChild(n); }
-      i--;
-    }
-    // with <html> first, before stray nodes after it
-    if (doc.firstElementChild !== h) doc.appendChild(h);
     // (the parser attaches a declarative shadow root where it meets one,
     // HTML 13.2.6.4.7: a Podium layout's page is all inside one, tori.fi's
     // #app with its slots)
@@ -16654,6 +16781,15 @@
       return rcssOn;
     },
     rcssCheck: function (on) { if (on !== undefined) { rcssCheckOn = !!on; rcssBad = []; return rcssCheckOn; } return JSON.stringify({ bad: rcssBad, n: rcssN }); },
+    // markup read by the host (HtmlParse), as rcss reads sheets
+    rhtml: function (on) {
+      if (on === undefined) return rhtmlOn;
+      var ok = false;
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001SHTML\u0001') === 'html1'; } catch (e) { ok = false; } }
+      rhtmlOn = ok;
+      return rhtmlOn;
+    },
+    rhtmlCheck: function (on) { if (on !== undefined) { rhtmlCheckOn = !!on; rhtmlBad = []; return rhtmlCheckOn; } return JSON.stringify({ bad: rhtmlBad, n: rhtmlN }); },
     rsxCheck: function (on) { if (on !== undefined) { rsxCheckOn = !!on; rsxBad = []; if (on) changed(); return rsxCheckOn; } return JSON.stringify({ bad: rsxBad, n: rsxN }); },
     restyleAll: function () { changed(); }, matchCount: function () { return matchCount; }, reach: function () { return doc ? selectorReach() : 0; }, overlay: function (on) { overlayOn = !!on; changed(); }, computedOf: computedOf, cascade: cascade, parseSelectorList: parseSelectorList, normalizeColor: normalizeColor, resolveURL: resolveURL, nodeById: nodeById, lengthPx: lengthPx,
     // an <svg>'s markup as the render tree gives it ("svg"): a host that
@@ -17142,6 +17278,6 @@
 
   // until __page: an empty document
   doc = newDocument('about:blank');
-  parseInto('<html><head></head><body></body></html>', doc, doc);
+  parseDocument('<html><head></head><body></body></html>', doc, false);
   install('document', doc);
 })(this);

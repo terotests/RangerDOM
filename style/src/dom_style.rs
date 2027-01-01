@@ -43,6 +43,7 @@
 
 use crate::css_parse::CssParse;
 use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
+use crate::html_parse::HtmlParse;
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
 use std::collections::HashMap;
@@ -566,6 +567,13 @@ impl DomStyle {
         // record starts so, a C record (a parent style) first is not one)
         if request.starts_with("\u{1}S\u{1}C\u{1}") {
             return CssParse::sheet(&request[5..]);
+        }
+        // (a page's markup, webapi.js rhtml)
+        if request.starts_with("\u{1}SHTML\u{1}") {
+            if request.len() < 8 {
+                return "html1".to_string();
+            }
+            return HtmlParse::parse(&request[7..8], &request[8..]);
         }
         self.call1(request)
     }

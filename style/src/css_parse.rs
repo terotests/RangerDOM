@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! CssParse -- a page's style sheet read as webapi.js reads it
 //! (parseSheetText, parseDeclarations, parseSelectorList), for webapi.js
-//! through the host (`__hostSync`, a request `U+0001 S C U+0001 text`,
+//! through the host (`__hostSync`, a request `U+0001 S U+0001 C U+0001 text`,
 //! DomStyle::call). The answer is the sheet as JSON, which webapi.js turns
 //! into its CSSOM rules (rcssBuild) without reading the text itself:
 //!
@@ -1612,7 +1612,7 @@ pub struct Complex {
 }
 
 /// the end of IDENT at i (i when none):
-/// /^-?(?:[a-zA-Z_\u00a0-\uffff]|\\.)(?:[a-zA-Z0-9_\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\.)*/
+/// /^-?(?:[a-zA-Z_\u00a0-\uffff]|\\.)(?:[a-zA-Z0-9_\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\.)* /
 fn ident_end(b: &Vec<u8>, i: usize) -> usize {
         let n = b.len();
     let mut k = i;
