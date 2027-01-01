@@ -30,7 +30,7 @@ const COMMENT: i64 = 8;
 const ROOT: i64 = 9;
 const DOCTYPE: i64 = 10;
 
-struct HNode {
+struct HpNode {
     kind: i64,
     /// an element's name, a text's or comment's data
     text: String,
@@ -40,7 +40,7 @@ struct HNode {
 }
 
 pub struct HtmlParse {
-    nodes: Vec<HNode>,
+    nodes: Vec<HpNode>,
     stack: Vec<usize>,
     /// SVG's camel-case names by their lower-case ones (made when the
     /// first SVG element is met)
@@ -305,7 +305,7 @@ impl HtmlParse {
     }
 
     fn node(&mut self, kind: i64, text: &str) -> usize {
-        self.nodes.push(HNode { kind, text: text.to_string(), attrs: Vec::new(), kids: Vec::new() });
+        self.nodes.push(HpNode { kind, text: text.to_string(), attrs: Vec::new(), kids: Vec::new() });
         self.nodes.len() - 1
     }
 
@@ -755,6 +755,9 @@ impl HtmlParse {
     /// how many of its children are written, kept here: markup can nest
     /// deeper than a stack of calls)
     fn write(&mut self) {
+        // (a literal with a control character pushed as it is loses it in
+        // Ranger's JS output; one bound first keeps it)
+        let end = "\u{1}/";
         let mut open: Vec<usize> = vec![0];
         let mut done: Vec<usize> = vec![0];
         while !open.is_empty() {
@@ -765,7 +768,7 @@ impl HtmlParse {
                 open.truncate(d);
                 done.truncate(d);
                 if d > 0 {
-                    self.out.push_str("\u{1}/");
+                    self.out.push_str(end);
                 }
                 continue;
             }
@@ -780,8 +783,9 @@ impl HtmlParse {
 
     /// one node, without its children; whether it has any
     fn put(&mut self, at: usize) -> bool {
+        let sep = "\u{1}";
         if !self.out.is_empty() {
-            self.out.push('\u{1}');
+            self.out.push_str(sep);
         }
         let kind = self.nodes[at].kind;
         if kind == TEXT || kind == COMMENT {
@@ -803,10 +807,10 @@ impl HtmlParse {
         self.out.push_str(&self.nodes[at].text);
         // (each attribute's name after a U+0001, and its value after one;
         // the one after the last makes the empty field that ends them)
-        self.out.push('\u{1}');
+        self.out.push_str(sep);
         for a in self.nodes[at].attrs.iter() {
             self.out.push_str(a);
-            self.out.push('\u{1}');
+            self.out.push_str(sep);
         }
         !leaf
     }
