@@ -668,12 +668,12 @@
       // (`:root:has(.x) .excalidraw` on a page with no .excalidraw: each
       // change anywhere walked the whole page for one)
       if (!keysInDoc(keys)) continue;
-      var st = [];
+      var st = [], ks = keySplit(keys);
       for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
       while (st.length) {
         var e = st.pop();
         if (e._attrs === undefined) continue;
-        if (keyedBy(e, keys)) { dropStyle(e); eachElement(e, dropStyle); continue; }
+        if (keyedIn(e, ks)) { dropStyle(e); eachElement(e, dropStyle); continue; }
         for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
       }
     }
@@ -7376,11 +7376,9 @@
           if (rk !== null && el.ownerDocument === doc && !(shadowCount && inShadowScope(el)) && !docClasses()[rk]) continue;
           if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
-          } else {
-            eachElement(el, function (d) {
-              if ((rel.rel !== '>' || d.parentNode === el) && matchComplex(d, rel, el)) { found = true; return true; }
-            });
-          }
+          } else if (rel.rel === '>') {
+            for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk]._attrs !== undefined && matchComplex(el._c[hk], rel, el)) found = true;
+          } else found = selectIn(el, [rel._sub || subjectNeed(rel)], el, true).length > 0;
           if (found) return true;
         }
         return false;
@@ -7459,17 +7457,18 @@
   }
 
   function querySelectorAll(root, s, firstOnly) {
-    var list = parseSelectorList(s);
-    var out = [];
-    var scope = root.nodeType === 1 ? root : null;
+    var list = parseSelectorList(s), need = [];
+    for (var i = 0; i < list.length; i++) if (!list[i].pseudo) need.push(list[i]._sub || subjectNeed(list[i]));
+    return need.length ? selectIn(root, need, root.nodeType === 1 ? root : null, firstOnly) : [];
+  }
+  // the elements under root one of the selectors matches (need: each one's
+  // subjectNeed), in tree order; firstOnly: the first
+  function selectIn(root, need, scope, firstOnly) {
     // (what each selector's subject must have, looked at before it is
     // matched: most elements end there. Next.js's loader asks for
     // `script[src="…"],script[src^="…"]` once a chunk, and each walked
     // reui.io's 4 000 elements through matchComplex twice, 45 ms)
-    var need = [], q, v, i, j;
-    for (i = 0; i < list.length; i++) if (!list[i].pseudo) need.push(list[i]._sub || subjectNeed(list[i]));
-    if (!need.length) return out;
-    var stack = [], c = root._c;
+    var out = [], q, v, i, j, stack = [], c = root._c;
     for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
     while (stack.length) {
       var n = stack.pop(), at = n._attrs;
@@ -7481,6 +7480,7 @@
         if (q.tag !== null && ln !== q.tag && (n.namespaceURI === HTML_NS || ln.toLowerCase() !== q.tag)) continue;
         if (q.id !== null && attrOf(n, 'id') !== q.id) continue;
         if (q.cls !== null && ((v = attrOf(n, 'class')) === null || v.indexOf(q.cls) < 0)) continue;
+        if (q.attr !== null && attrOf(n, q.attr) === null && n.namespaceURI === HTML_NS) continue;
         if (!matchComplex(n, q.sel, scope)) continue;
         out.push(n);
         if (firstOnly) return out;
@@ -7492,12 +7492,15 @@
     return out;
   }
   function subjectNeed(sel) {
-    var c = sel.parts[0].c, o = { sel: sel, tag: null, id: null, cls: null };
+    var c = sel.parts[0].c, o = { sel: sel, tag: null, id: null, cls: null, attr: null };
     for (var i = 0; i < c.length; i++) {
       if (c[i].t === 'tag') o.tag = c[i].v;
       else if (c[i].t === 'id') o.id = c[i].v;
       else if (c[i].t === 'class') o.cls = c[i].v;
+      else if (c[i].t === 'attr') o.attr = c[i].n;
     }
+    // (an id or a class says more than an attribute)
+    if (o.id !== null || o.cls !== null) o.attr = null;
     Object.defineProperty(sel, '_sub', { value: o, enumerable: false });
     return o;
   }
@@ -8517,7 +8520,8 @@
     if (!any || computedCache.gen !== styleGen) return;
     textStamp++;
     var hit = [];
-    eachElement(doc, function (e) { if (keyedBy(e, keys)) hit.push(e); });
+    var ks = keySplit(keys);
+    eachElement(doc, function (e) { if (keyedIn(e, ks)) hit.push(e); });
     for (var i = 0; i < hit.length; i++) {
       var e = hit[i];
       for (var p = e; p && p._rv !== textStamp; p = p.parentNode) p._rv = textStamp;
@@ -8546,6 +8550,33 @@
     if (keys) return keys;
     k = attrKey(r.sel.parts[0].c);
     return k === '*' ? null : [k];
+  }
+  // the same keys by what they name, for a walk that asks keyedBy of many
+  // elements (keyedIn): no name is made for each one. `:root:has(.x)
+  // header` walked reui.io's 3 400 elements for two headers at each change
+  // of an attribute, 130 ms; the tags alone are 10.
+  function keySplit(keys) {
+    var o = { root: !!keys[':root'], tag: null, id: null, cls: null, attr: null, rest: false };
+    for (var k in keys) {
+      if (!keys[k] || k === ':root') continue;
+      var c = k.charAt(0), f = c === '#' ? 'id' : c === '.' ? 'cls' : c === '[' ? 'attr' : 'tag';
+      (o[f] || (o[f] = Object.create(null)))[f === 'tag' ? k : k.slice(1)] = true;
+      if (f !== 'tag') o.rest = true;
+    }
+    return o;
+  }
+  function keyedIn(e, o) {
+    if (o.tag !== null && o.tag[e.localName] === true) return true;
+    if (o.root && e === doc.documentElement) return true;
+    if (!o.rest) return false;
+    var at = e._attrs;
+    for (var i = 0; i < at.length; i++) {
+      var n = at[i].name;
+      if (o.attr !== null && o.attr[n] === true) return true;
+      if (n === 'id') { if (o.id !== null && o.id[at[i]._v] === true) return true; }
+      else if (n === 'class' && o.cls !== null) { var cs = classSet(e); for (var c in cs) if (o.cls[c] === true) return true; }
+    }
+    return false;
   }
   // e has one of the index keys (indexSheet): its tag, #id, .class, [attr,
   // :root
