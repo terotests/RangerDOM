@@ -163,6 +163,10 @@ pub struct El {
     pub known: bool,
     /// the parent's slot (0 none)
     pub pslot: usize,
+    /// its element children as webapi.js told them for one element's match
+    /// (k), where RX was not told of them or may be behind
+    pub ek: Vec<i64>,
+    pub ekOn: bool,
     /// its own names' bits in the ancestor filter (type, id, classes)
     pub bits: Vec<i64>,
 }
@@ -184,6 +188,8 @@ impl El {
             anc: vec![0, 0, 0, 0],
             ancGen: 0,
             known: false,
+            ek: Vec::new(),
+            ekOn: false,
             pslot: 0,
             bits: vec![0, 0, 0, 0],
         }
@@ -389,6 +395,15 @@ pub struct DomStyle {
     /// what a selector needed and RX was not told (siblings, children, a
     /// state webapi.js holds): the element is webapi.js's then
     sibMiss: Rc<RefCell<Vec<String>>>,
+    /// what RX was told of the children is the page as it is now: always in
+    /// a walk; in one element's match (Q, H) when webapi.js says so
+    fresh: bool,
+    /// one element's style for webapi.js (H): its inline declarations and
+    /// those its attributes stand for (oneLow: below the UA's too)
+    one: bool,
+    oneInl: Vec<(usize, i64, bool)>,
+    oneHint: Vec<(usize, i64, bool)>,
+    oneLow: bool,
     /// the pseudo-element box the element styled last has ("" none)
     rxPe: String,
     /// why the last walk's nodes are not all there
@@ -463,6 +478,11 @@ impl DomStyle {
             gen: 1,
             rs: Rc::new(RefCell::new(RuleSet::new())),
             sibMiss: Rc::new(RefCell::new(Vec::new())),
+            fresh: true,
+            one: false,
+            oneInl: Vec::new(),
+            oneHint: Vec::new(),
+            oneLow: false,
             rxPe: String::new(),
             missWhy: String::new(),
             hasCls: HashMap::new(),
@@ -720,6 +740,35 @@ impl DomStyle {
                     self.walks += 1;
                     out = self.rxWalk(&f);
                 }
+                "k" => {
+                    if f.len() >= 3 {
+                        let k = self.slotOf(num(f[1]));
+                        let mut l: Vec<i64> = Vec::new();
+                        if !f[2].is_empty() {
+                            for c in f[2].split(',') {
+                                l.push(num(c));
+                            }
+                        }
+                        self.els[k].ek = l;
+                        self.els[k].ekOn = true;
+                    }
+                }
+                "a" => {
+                    if f.len() >= 3 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        if self.rx[k].ax != f[2] {
+                            self.rx[k].ax = f[2].to_string();
+                            self.rx[k].patchOk = false;
+                            self.rx[k].dirty = true;
+                            self.rxTick += 1;
+                            self.rxTouchUp(k);
+                        }
+                    }
+                }
+                "H" => {
+                    out = self.rxOne(&f);
+                }
                 "J" => {
                     if f.len() >= 3 {
                         self.holeJson.insert(num(f[1]), f[2].to_string());
@@ -740,7 +789,9 @@ impl DomStyle {
                     if f.len() > 3 && num(f[3]) != self.session {
                         out = "!".to_string();
                     } else {
+                        self.fresh = f.len() > 4 && f[4] == "1";
                         out = self.query(num(f[1]), if f.len() > 2 { f[2] } else { "" });
+                        self.fresh = true;
                     }
                 }
                 _ => {}
@@ -810,6 +861,8 @@ impl DomStyle {
             }
             self.rxHasUp(pslot);
         }
+        e.ek = self.els[k].ek.clone();
+        e.ekOn = self.els[k].ekOn;
         self.els[k] = e;
     }
 
@@ -920,24 +973,13 @@ impl DomStyle {
                 kids.push(n * 4 + code);
             }
         }
-        let mut inl: Vec<(usize, i64, bool)> = Vec::new();
-        if !f[3].is_empty() {
-            for d in f[3].split('\u{3}') {
-                let p: Vec<&str> = d.split('\u{2}').collect();
-                if p.len() < 3 {
-                    continue;
-                }
-                let n = self.tree.name(p[0]);
-                let v = self.tree.value(p[1]);
-                inl.push((n, v, p[2] == "1"));
-            }
-        }
+        let inl = self.declsOf(f[3]);
         // (told again as it was: only what is under it changed, its
         // holes webapi.js gives may have)
         self.rxTick += 1;
         let same = {
             let r = &self.rx[k];
-            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && r.ax == f[5] && r.sc == f[6] && r.flags == f[7]
+            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7]
         };
         if !same {
             let r = &mut self.rx[k];
@@ -947,7 +989,10 @@ impl DomStyle {
             r.kids = kids.clone();
             r.inline = inl;
             r.a = f[4].to_string();
-            r.ax = f[5].to_string();
+            // ("?": it comes after the elements, a)
+            if f[5] != "?" {
+                r.ax = f[5].to_string();
+            }
             r.sc = f[6].to_string();
             r.flags = f[7].to_string();
             r.dirty = true;
@@ -1078,8 +1123,9 @@ impl DomStyle {
     fn rxSpec(&mut self, at: usize, id: i64, spec: &mut Cs) -> bool {
         let mut hits: Vec<usize> = Vec::new();
         let mut check: Vec<usize> = Vec::new();
+        let mut miss: Vec<usize> = Vec::new();
         self.sibMiss.borrow_mut().clear();
-        if self.queryList(id, "", &mut hits, &mut check, true) == 0 {
+        if self.queryList(id, "", &mut hits, &mut check, &mut miss, true) == 0 {
             self.tree.why = "not told".to_string();
             return false;
         }
@@ -1102,12 +1148,15 @@ impl DomStyle {
         // Tailwind's `*, ::before, ::after` rules reach every element's)
         let pes = ["before", "after", "first-letter", "first-line", "marker"];
         for pe in pes.iter() {
+            if self.one {
+                break;
+            }
             if !self.rs.borrow().pes.contains_key(*pe) {
                 continue;
             }
             let mut ph: Vec<usize> = Vec::new();
             let mut pc: Vec<usize> = Vec::new();
-            self.queryList(id, pe, &mut ph, &mut pc, true);
+            self.queryList(id, pe, &mut ph, &mut pc, &mut miss, true);
             let mut boxed = !pc.is_empty() || !self.sibMiss.borrow().is_empty();
             if *pe != "before" && *pe != "after" {
                 boxed = boxed || !ph.is_empty();
@@ -1151,8 +1200,19 @@ impl DomStyle {
             order.insert(p, h);
         }
         let mut imp: Vec<i64> = Vec::new();
+        // (what attributes stand for: under the author's rules, an SVG
+        // element's under all, as presentationalHints has it)
+        let mut hint = self.one && !self.oneHint.is_empty();
+        if hint && self.oneLow {
+            self.rxHints(spec);
+            hint = false;
+        }
         for &h in order.iter() {
             let rd = &dset.rules[h];
+            if hint && !rd.ua {
+                self.rxHints(spec);
+                hint = false;
+            }
             let mut j = 0;
             while j < rd.names.len() {
                 let n = rd.names[j];
@@ -1164,7 +1224,10 @@ impl DomStyle {
                 j += 1;
             }
         }
-        let inl = self.rx[at].inline.clone();
+        if hint {
+            self.rxHints(spec);
+        }
+        let inl = if self.one { self.oneInl.clone() } else { self.rx[at].inline.clone() };
         for &(n, v, _p) in inl.iter() {
             if n < imp.len() && imp[n] != 0 {
                 continue;
@@ -1194,6 +1257,13 @@ impl DomStyle {
             }
         }
         true
+    }
+
+    fn rxHints(&mut self, spec: &mut Cs) {
+        let hs = self.oneHint.clone();
+        for &(n, v, _p) in hs.iter() {
+            self.tree.put(spec, n, v);
+        }
     }
 
     /// the computed style of the element in slot at under parent style
@@ -1569,6 +1639,91 @@ impl DomStyle {
         self.rx[at].order = codes;
         self.rx[at].state = 1;
         1
+    }
+
+    /// a parent style as webapi.js names it: one it told (C), or below 0
+    /// one of DomTree's own; 0 when it is not known
+    fn psOf(&self, n: i64) -> usize {
+        if n < 0 {
+            let k = (0 - n) as usize;
+            return if k < self.tree.styles.len() { k } else { 0 };
+        }
+        match self.psMap.get(&n) {
+            Some(&c) => c,
+            None => 0,
+        }
+    }
+
+    /// H: the computed style of one element under a parent style, for
+    /// webapi.js's own cascade (computedOf): "P", its number, whether it
+    /// was an inline out of flow ("ia"), and its JSON when not sent before;
+    /// "-why" when DomTree cannot style it
+    fn rxOne(&mut self, f: &Vec<&str>) -> String {
+        if f.len() < 10 {
+            return "-bad request".to_string();
+        }
+        if num(f[6]) != self.session {
+            return "!".to_string();
+        }
+        if !self.tree.hasTables || !self.hasRules {
+            return "-no tables".to_string();
+        }
+        let id = num(f[1]);
+        let pcs = self.psOf(num(f[2]));
+        let at = match self.slot.get(&id) {
+            Some(&k) => k,
+            None => 0,
+        };
+        if at == 0 || pcs == 0 {
+            return "-not told".to_string();
+        }
+        self.rxVw = parse_float(f[3]);
+        self.rxVh = parse_float(f[4]);
+        self.rxRootPx = parse_float(f[5]);
+        self.oneInl = self.declsOf(f[7]);
+        self.oneHint = self.declsOf(f[8]);
+        self.oneLow = f[9] == "1";
+        self.one = true;
+        self.fresh = f.len() > 10 && f[10] == "1";
+        let cs = self.rxStyle(at, id, pcs);
+        self.one = false;
+        self.fresh = true;
+        if cs == 0 {
+            return format!("-{}", self.tree.why);
+        }
+        let ia = if self.tree.styles[cs].ia { "1" } else { "" };
+        if self.tree.styles[cs].sent == self.session {
+            return format!("P\u{1}{}\u{1}{}", cs, ia);
+        }
+        let j = self.tree.styleJson(cs, self.session);
+        self.markSent(cs);
+        format!("P\u{1}{}\u{1}{}\u{1}{}", cs, ia, j)
+    }
+
+    /// (Rc: marked sent through a fresh copy)
+    fn markSent(&mut self, cs: usize) {
+        let c = self.tree.styles[cs].clone();
+        let mut n = c.copy();
+        n.sent = self.session;
+        self.tree.styles[cs] = Rc::new(n);
+    }
+
+    /// declarations as webapi.js sends them (name, value, important)
+    fn declsOf(&mut self, t: &str) -> Vec<(usize, i64, bool)> {
+        let mut out: Vec<(usize, i64, bool)> = Vec::new();
+        if t.is_empty() {
+            return out;
+        }
+        for d in t.split('\u{3}') {
+            let p: Vec<&str> = d.split('\u{2}').collect();
+            if p.len() < 3 {
+                continue;
+            }
+            let n = self.tree.name(p[0]);
+            let v = self.tree.value(p[1]);
+            out.push((n, v, p[2] == "1"));
+        }
+        out
     }
 
     fn rxIdOf(&self, at: usize) -> i64 {
@@ -2299,14 +2454,10 @@ impl DomStyle {
         self.rxVw = vw;
         self.rxVh = vh;
         self.rxRootPx = rootPx;
-        let pcs = if psN > 0 {
-            match self.psMap.get(&psN) {
-                Some(&c) => c,
-                None => return "-parent style not told".to_string(),
-            }
-        } else {
-            0
-        };
+        let pcs = self.psOf(psN);
+        if pcs == 0 && psN != 0 {
+            return "-parent style not told".to_string();
+        }
         let at = match self.slot.get(&id) {
             Some(&k) => k,
             None => 0,
@@ -2411,7 +2562,8 @@ impl DomStyle {
         self.queries += 1;
         let mut hl: Vec<usize> = Vec::new();
         let mut cl: Vec<usize> = Vec::new();
-        let r = self.queryList(id, pe, &mut hl, &mut cl, false);
+        let mut ml: Vec<usize> = Vec::new();
+        let r = self.queryList(id, pe, &mut hl, &mut cl, &mut ml, false);
         if r == 0 {
             return "?".to_string();
         }
@@ -2431,12 +2583,23 @@ impl DomStyle {
             check.push_str(&c.to_string());
         }
         hits.push_str(&check);
+        // (and those it tried that do not match: one that reads more than
+        // the element's own names may match the next element alike)
+        hits.push('|');
+        let mut k = 0;
+        for &m in ml.iter() {
+            if k > 0 {
+                hits.push(',');
+            }
+            hits.push_str(&m.to_string());
+            k += 1;
+        }
         hits
     }
 
     /// the rules that match element id (or its ::pe) in hits, those left
     /// to webapi.js in check; 0 when it was not told of the element
-    fn queryList(&mut self, id: i64, pe: &str, hits: &mut Vec<usize>, check: &mut Vec<usize>, states: bool) -> i64 {
+    fn queryList(&mut self, id: i64, pe: &str, hits: &mut Vec<usize>, check: &mut Vec<usize>, miss: &mut Vec<usize>, states: bool) -> i64 {
         let at = match self.slot.get(&id) {
             Some(&k) => k,
             None => 0,
@@ -2497,8 +2660,21 @@ impl DomStyle {
                 check.push(r);
                 continue;
             }
-            if self.matchSel(at, &sel) {
+            if states {
+                if self.matchSel(at, &sel) {
+                    hits.push(r);
+                }
+                continue;
+            }
+            // (one whose match hung on something not told: webapi.js's)
+            self.sibMiss.borrow_mut().clear();
+            let hit = self.matchSel(at, &sel);
+            if !self.sibMiss.borrow().is_empty() {
+                check.push(r);
+            } else if hit {
                 hits.push(r);
+            } else {
+                miss.push(r);
             }
         }
         1
@@ -2610,31 +2786,16 @@ impl DomStyle {
         if p == 0 {
             return out;
         }
-        if p >= self.rx.len() || !self.rx[p].told {
-            out.push(0);
-            return out;
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(p, &mut all) {
+            return vec![0];
         }
-        let id = self.ids[at];
-        let kids = &self.rx[p].kids;
         let mut found = false;
-        for &code in kids.iter() {
-            if code % 4 == 1 {
-                continue;
-            }
-            if !found {
-                if code / 4 == id {
-                    found = true;
-                }
-                continue;
-            }
-            match self.slot.get(&(code / 4)) {
-                Some(&q) => {
-                    if !self.els[q].known {
-                        return vec![0];
-                    }
-                    out.push(q);
-                }
-                None => return vec![0],
+        for &q in all.iter() {
+            if found {
+                out.push(q);
+            } else if q == at {
+                found = true;
             }
         }
         if !found {
@@ -2643,24 +2804,54 @@ impl DomStyle {
         out
     }
 
+    /// the element children of slot p in order, into out; false when they
+    /// are not told, or not all are described
+    fn kidsOf(&self, p: usize, out: &mut Vec<usize>) -> bool {
+        if self.fresh && p < self.rx.len() && self.rx[p].told {
+            for &code in self.rx[p].kids.iter() {
+                if code % 4 == 1 {
+                    continue;
+                }
+                let q = match self.slot.get(&(code / 4)) {
+                    Some(&k) => k,
+                    None => 0,
+                };
+                if q == 0 || !self.els[q].known {
+                    return false;
+                }
+                out.push(q);
+            }
+            return true;
+        }
+        if !self.els[p].ekOn {
+            return false;
+        }
+        for &id in self.els[p].ek.iter() {
+            let q = match self.slot.get(&id) {
+                Some(&k) => k,
+                None => 0,
+            };
+            if q == 0 || !self.els[q].known {
+                return false;
+            }
+            out.push(q);
+        }
+        true
+    }
+
     /// the elements under slot at (its children only: kids), in the
     /// document's order, into out; false when RX was not told them all
     fn descendants(&self, at: usize, kids: bool, out: &mut Vec<usize>) -> bool {
-        if at >= self.rx.len() || !self.rx[at].told {
+        // (the children's places may be told with an element, k; what is
+        // under them only with the page)
+        if !kids && !self.fresh {
             return false;
         }
-        let codes = self.rx[at].kids.clone();
-        for &code in codes.iter() {
-            if code % 4 == 1 {
-                continue;
-            }
-            let q = match self.slot.get(&(code / 4)) {
-                Some(&k) => k,
-                None => return false,
-            };
-            if !self.els[q].known {
-                return false;
-            }
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(at, &mut all) {
+            return false;
+        }
+        for &q in all.iter() {
             out.push(q);
             if !kids && !self.descendants(q, false, out) {
                 return false;
@@ -2678,42 +2869,20 @@ impl DomStyle {
             // (the root element: no element siblings)
             return out;
         }
-        if p >= self.rx.len() || !self.rx[p].told {
-            out.push(0);
-            return out;
+        let mut all: Vec<usize> = Vec::new();
+        if !self.kidsOf(p, &mut all) {
+            return vec![0];
         }
-        let id = self.ids[at];
-        let kids = &self.rx[p].kids;
-        let mut i = kids.len();
-        let mut found = false;
-        while i > 0 {
-            i -= 1;
-            let code = kids[i];
-            if code % 4 == 1 {
-                continue;
-            }
-            if !found {
-                if code / 4 == id {
-                    found = true;
-                }
-                continue;
-            }
-            match self.slot.get(&(code / 4)) {
-                Some(&q) => {
-                    if !self.els[q].known {
-                        out = vec![0];
-                        return out;
-                    }
-                    out.push(q);
-                }
-                None => {
-                    out = vec![0];
-                    return out;
-                }
-            }
+        let mut n = 0;
+        while n < all.len() && all[n] != at {
+            n += 1;
         }
-        if !found {
-            out = vec![0];
+        if n >= all.len() {
+            return vec![0];
+        }
+        while n > 0 {
+            n -= 1;
+            out.push(all[n]);
         }
         out
     }

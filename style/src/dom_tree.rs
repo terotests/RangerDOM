@@ -1874,6 +1874,10 @@ impl DomTree {
         let low = v.to_lowercase();
         let calc = is_calc(&low);
         let hasCalc = low.contains("calc(") || low.contains("min(") || low.contains("max(") || low.contains("clamp(");
+        // (a font's var() in a circle is left as it is, as webapi.js does)
+        if low.contains("var(") && self.names[n] == "font-family" {
+            return v;
+        }
         if low.contains("var(") {
             let fw = format!("function value {}: {}", self.names[n], v);
             self.fail(&fw);
@@ -2378,6 +2382,8 @@ impl DomTree {
     /// renderNode's shadowLayers: the outer layers the host draws, rings
     /// and one drop shadow (box-ring, box-drop)
     pub fn shadowLayers(&mut self, bs: &str, color: &str) -> (String, String) {
+        // (bad may be left from a style given up: colorMix stops at it)
+        self.bad = false;
         let layers = split_comma(bs);
         let mut rings: Vec<String> = Vec::new();
         let mut drop = String::new();
@@ -2391,12 +2397,9 @@ impl DomTree {
                     inset = true;
                     continue;
                 }
-                if t.starts_with("calc(") {
-                    self.fail("calc shadow");
-                    return (String::new(), String::new());
-                }
-                if is_px_number(t) {
-                    lens.push(parse_float(t));
+                let fc = flat_calc(t);
+                if is_px_number(&fc) {
+                    lens.push(parse_float(&fc));
                     continue;
                 }
                 col = t.clone();

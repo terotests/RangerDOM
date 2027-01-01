@@ -305,7 +305,7 @@
     var names = Object.getOwnPropertyNames(c);
     for (var i = 0; i < names.length; i++) {
       var n = names[i];
-      if (n === '_sid' || Object.prototype.propertyIsEnumerable.call(c, n)) continue;
+      if (n === '_sid' || n === '_rxH' || n === '_rxN' || Object.prototype.propertyIsEnumerable.call(c, n)) continue;
       Object.defineProperty(out, n, { value: c[n], enumerable: false, configurable: true, writable: true });
     }
     Object.defineProperty(out, '_sid', { value: ++styleUid, enumerable: false });
@@ -8750,12 +8750,35 @@
       e._rxS = rsxSession; e._rxAv = e._av || 0; e._rxP = p; e._rxCv = cv; e._rxE = rsxChg;
     }
   }
+  // what RX told the host of the page's elements is the page as it is now
+  // (rxTell of the whole of it, nothing changed since)
+  function rxFresh() {
+    var r = doc.documentElement, tb = r ? r._rxB : undefined;
+    return rxOn && !shadowCount && rxBaseHN === rsxHostN && rxBaseW === rxWhole && tb >= rxBase && tb >= r._rv;
+  }
+  // the element children of el's parent and of its ancestors', for one
+  // element's match (k): a + or ~ reads the siblings, and what RX told may
+  // be behind the page, or never told (what is in an <svg>)
+  function rsxKids(el, fresh) {
+    for (var p = el.parentNode; p && p.nodeType === 1; p = p.parentNode) {
+      if (p._rxKE === rsxChg && p._rxKS === rsxSession) return;
+      if (fresh && p._rxB >= rxBase) return;
+      var ks = p._c, l = '', cv = p._cv || 0, tell = p._rxKS !== rsxSession || p._rxKv !== cv;
+      for (var i = 0; i < ks.length; i++) {
+        if (ks[i].nodeType !== 1) continue;
+        rsxDescribe(ks[i]);
+        if (tell) l += (l ? ',' : '') + ks[i].__id;
+      }
+      if (tell) rsxOps.push('k\u0001' + p.__id + '\u0001' + l);
+      p._rxKE = rsxChg; p._rxKS = rsxSession; p._rxKv = cv;
+    }
+  }
   // the page again, from the start (a new document, a new host, more
   // attribute values to send)
-  var rsxSel = new Map(), rsxSelSt = [], rsxHostN = 0;
+  var rsxSel = new Map(), rsxSelSt = [], rsxSelSib = [], rsxHostN = 0;
   function rsxStart() {
     rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession)];
-    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxStruct = false; rsxHostN++;
+    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxSelSib = []; rsxStruct = false; rsxHostN++;
   }
   // the rule set (scopeRuleSet): its rules (each w once), their flags and
   // webapi.js's index of them
@@ -8764,6 +8787,8 @@
     if (pe && !(pe === 'backdrop' ? w.sh._backdrop : w.sh._pseudo)) ok = false;
     return (ok ? 1 : 0) | (w.multi ? 2 : 0);
   }
+  // (a selector with a + or ~ in it)
+  var RSX_SIB = /"[+~]"/;
   var RSX_STRUCT = /"n":"(first-|last-|only-|nth-)/;
   function rsxRules(rs) {
     // (one sent before in this session: named by its number)
@@ -8773,7 +8798,7 @@
       if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
       return;
     }
-    var ws = [], pes = [], sels = [], flags = [], idx = {}, pidx = {}, stamp = ++candStamp, st = false;
+    var ws = [], pes = [], sels = [], flags = [], idx = {}, pidx = {}, stamp = ++candStamp, st = false, sib = false;
     function list(from, pe) {
       var o = {};
       for (var k in from) {
@@ -8786,11 +8811,12 @@
             var sl = w.r.sel, no = rsxSel.get(sl);
             if (no === undefined) {
               var t = JSON.stringify(sl);
-              no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t));
+              no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t)); rsxSelSib.push(RSX_SIB.test(t));
               rsxOps.push('S\u0001' + no + '\u0001' + t);
               if (t.indexOf('"n":"has"') >= 0) rsxHasNeeds(sl);
             }
             if (rsxSelSt[no]) st = true;
+            if (rsxSelSib[no]) sib = true;
             sels.push(no); flags.push(rsxFlagOf(w, pe)); pes.push(pe);
           }
           out.push(w._rx);
@@ -8801,7 +8827,7 @@
     }
     idx = list(rs.idx, '');
     for (var pn in rs.pidx) pidx[pn] = list(rs.pidx[pn], pn);
-    rs._rxW = ws; rs._rxPe = pes; rs._rxF = flags; rs._rxH = new Map(); rs._rxSt = st;
+    rs._rxW = ws; rs._rxPe = pes; rs._rxF = flags; rs._rxH = new Map(); rs._rxSt = st; rs._rxSib = sib;
     rs._rxn = ++rsxSetN;
     rsxN.rules++;
     rs._rxVW = viewport.w; rs._rxVH = viewport.h;
@@ -8858,25 +8884,31 @@
   // answer (el not in the page)
   function rsxQuery(el, rs, pe) {
     rsxPrep(rs);
+    rsxHasTell();
     rsxDescribe(el);
-    var q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
+    var fr = rxFresh();
+    if (rs._rxSib) rsxKids(el, fr);
+    var q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession + '\u0001' + (fr ? '1' : '');
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
     rsxOps = [];
     rsxN.q++;
     // (a host that does not know this page: a new one, after a snapshot,
     // or one that let go of what it had)
     if (ans === '!') {
-      rsxStart(); rsxRules(rs); rsxDescribe(el);
+      rsxStart(); rsxRules(rs); rsxHasTell(); rsxDescribe(el);
+      if (rs._rxSib) rsxKids(el, false);
       q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q); rsxOps = [];
     }
     if (typeof ans !== 'string' || ans.indexOf('|') < 0) { rsxN.fb++; return null; }
     var got = rsxHits.get(ans);
     if (!got) {
-      var bar = ans.indexOf('|'), hs = ans.slice(0, bar), cs = ans.slice(bar + 1), h = [], c = [];
+      var ap = ans.split('|'), hs = ap[0], cs = ap[1], h = [], c = [], ms = [];
+      // (tried and not matched: an element alike may match those not plain)
+      if (ap[2]) { var ml = ap[2].split(','); for (var mi = 0; mi < ml.length; mi++) { var mw = rsxW[+ml[mi]], mp = mw.r.sel._plain; if (mp === undefined) mp = plainSel(mw.r.sel); if (!mp) ms.push(mw); } }
       if (hs) { var hl = hs.split(','); for (var i = 0; i < hl.length; i++) h.push(rsxW[+hl[i]]); }
       if (cs) { var cl = cs.split(','); for (var j = 0; j < cl.length; j++) c.push(rsxW[+cl[j]]); }
-      got = { hits: h, check: c };
+      got = { hits: h, check: c, miss: ms };
       if (rsxHits.size >= 5000) rsxHits.clear();
       rsxHits.set(ans, got);
     }
@@ -9062,8 +9094,55 @@
     o._fontPx = j.f; o._fsKw = j.k;
     if (j.c.length) { var cc = {}; for (var i = 0; i < j.c.length; i++) cc[j.c[i]] = true; Object.defineProperty(o, '_cc', { value: cc, enumerable: false, configurable: true, writable: true }); }
     Object.defineProperty(o, '_sid', { value: ++styleUid, enumerable: false });
+    // (told to the host as a parent: by its own number, rxPs)
+    Object.defineProperty(o, '_rxH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
+    Object.defineProperty(o, '_rxN', { value: -n, enumerable: false, configurable: true, writable: true });
     rxCs.set(n, o);
     return o;
+  }
+  // computedOf's style of el from the host (H), null when it is webapi.js
+  // that styles it: the cascade of what webapi.js renders itself, and of
+  // what an accessible name asks (axHidden)
+  var rxOneOn = true;
+  function rxInlineOf(e) {
+    var inl = '';
+    if (e._style || attrOf(e, 'style') !== null) {
+      var st = e._style;
+      if (!st) { e.style; st = e._style; }
+      for (var q = 0; q < st._order.length; q++) { var nm = st._order[q]; if (inl) inl += '\u0003'; inl += rsxClean(nm) + '\u0002' + rsxClean(st._p[nm]) + '\u0002' + (st._prio[nm] ? '1' : ''); }
+    }
+    return inl;
+  }
+  function rxStyleOf(el, parent) {
+    if (!rxOneOn || rxSuspend || shadowCount || !parent || !doc || el.ownerDocument !== doc || !el.isConnected || (el._waapi && el._waapi.length)) return null;
+    var html = el.namespaceURI === HTML_NS, svg = el.namespaceURI === SVG_NS;
+    if (!html && !svg) return null;
+    var rs = scopeRuleSet(doc, null), rpx = rootFontPx();
+    rxPrepAll(rs);
+    var psN = rxPs(parent), hint = '', at = el._attrs, has = html && (el.localName === 'td' || el.localName === 'th');
+    for (var i = 0; i < at.length && !has; i++) { var an = at[i].name; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
+    if (has) {
+      var ho = {};
+      presentationalHints(el, ho);
+      for (var hn in ho) { if (hint) hint += '\u0003'; hint += hn + '\u0002' + rsxClean(ho[hn]) + '\u0002'; }
+    }
+    rsxDescribe(el);
+    var fr = rxFresh();
+    if (rs._rxSib) rsxKids(el, fr);
+    var q = 'H\u0001' + el.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + rsxSession + '\u0001' + rxInlineOf(el) + '\u0001' + hint + '\u0001' + (svg ? '1' : '') + '\u0001' + (fr ? '1' : '');
+    var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
+    rsxOps = [];
+    if (typeof ans !== 'string' || ans.charAt(0) !== 'P') {
+      // (a host that does not know this page: told again by the next Q or Z)
+      var w1 = 'one: ' + (typeof ans === 'string' ? ans.slice(1, 60) : 'no answer');
+      rxN.why[w1] = (rxN.why[w1] || 0) + 1;
+      return null;
+    }
+    var p = ans.split('\u0001'), cs = rxCsOf(+p[1], p[3]);
+    if (!cs) return null;
+    rxN.one = (rxN.one || 0) + 1;
+    el._ia = p[2] === '1';
+    return cs;
   }
   // renderNode's attributes of an element the host renders
   function rxAttrs(n) {
@@ -9136,18 +9215,27 @@
         else { kids += 'e' + k.__id; if (!many) (walk || (walk = [])).push(k); }
       }
     }
-    var inl = '';
-    if (e._style || attrOf(e, 'style') !== null) {
-      var st = e._style;
-      if (!st) { e.style; st = e._style; }
-      for (var q = 0; q < st._order.length; q++) { var nm = st._order[q]; if (inl) inl += '\u0003'; inl += rsxClean(nm) + '\u0002' + rsxClean(st._p[nm]) + '\u0002' + (st._prio[nm] ? '1' : ''); }
-    }
-    var ax = axOf(e);
-    rsxOps.push('B\u0001' + e.__id + '\u0001' + kids + '\u0001' + inl + '\u0001' + rsxClean(rxAttrs(e)) + '\u0001' + (ax ? rsxClean(JSON.stringify(ax)) : '') + '\u0001' + (e.scrollTop || e.scrollLeft ? '[' + e.scrollLeft + ',' + e.scrollTop + ']' : '') + '\u0001' + (outKids ? 'O' : ''));
+    var inl = rxInlineOf(e);
+    // (what it is to assistive technology comes after the elements, rxTellAx:
+    // a name from its content asks for the styles in it, which the host can
+    // tell once it knows them)
+    rxAxLate.push(e);
+    rsxOps.push('B\u0001' + e.__id + '\u0001' + kids + '\u0001' + inl + '\u0001' + rsxClean(rxAttrs(e)) + '\u0001?\u0001' + (e.scrollTop || e.scrollLeft ? '[' + e.scrollLeft + ',' + e.scrollTop + ']' : '') + '\u0001' + (outKids ? 'O' : ''));
     rxN.b++;
     e._rxB = textStamp;
     if (sc !== '0,0' || e._rxBS !== undefined) e._rxBS = sc;
     if (walk) for (var w = 0; w < walk.length; w++) rxTell(walk[w]);
+  }
+  var rxAxLate = [];
+  function rxTellAx() {
+    var l = rxAxLate;
+    rxAxLate = [];
+    for (var i = 0; i < l.length; i++) {
+      var ax = axOf(l[i]);
+      // (sent when it is not what the host has: none at first)
+      var t = ax ? JSON.stringify(ax) : '';
+      if (t || l[i]._rxAx) { rsxOps.push('a\u0001' + l[i].__id + '\u0001' + rsxClean(t)); l[i]._rxAx = !!t; }
+    }
   }
   // (rxBase: told before it, an element is told again: a new host, or a
   // change that names no element. A step of textStamp of its own: a change
@@ -9178,14 +9266,14 @@
     rxPrepAll(rs);
     var psN = rxPs(parentStyle);
     rxBases();
-    rxTell(n);
+    rxTell(n); rxTellAx();
     var root = doc.documentElement, rpx = root ? computedOf(root)._fontPx : 16;
     var z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + z);
     rsxOps = [];
     rxN.walks++;
     if (ans === '!') {
-      rsxStart(); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n);
+      rsxStart(); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n); rxTellAx();
       z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + z); rsxOps = [];
     }
@@ -9366,6 +9454,7 @@
               if (rpl === undefined) rpl = plainSel(rw.r.sel);
               if (rpl) hits.push(rw); else dyn.push(rw);
             }
+            for (var rm = 0; rm < rq.miss.length; rm++) dyn.push(rq.miss[rm]);
             cand = rq.check;
           } else setCandidates(rs, el, cand, pe);
         }
@@ -10486,7 +10575,7 @@
     var ab = el._ab, keep = el._abKeep;
     el._abKeep = false;
     if (keep && ab && ab.gen === styleGen && ab.parent === parent) c = copyStyle(ab.base);
-    else c = (el._pc ? patchedStyle(el, parent) : null) || computeStyle(el, parent);
+    else c = (el._pc ? patchedStyle(el, parent) : null) || (rxOn ? rxStyleOf(el, parent) : null) || computeStyle(el, parent);
     el._pc = null;
     // (a new style without animations: the transitions it starts)
     if (!(keep && ab && ab.gen === styleGen && ab.parent === parent)) {
