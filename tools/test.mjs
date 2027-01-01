@@ -43,6 +43,8 @@ if (cpp) {
   if (!cxx) { console.error("no C++ compiler found"); process.exit(1); }
   execFileSync(cxx, ["-std=c++17", "-O2", "-w", "build/cpp/realm_test.cpp", "-o", "build/cpp/realm_test"], { cwd: ROOT, stdio: "inherit" });
   run(path.join(ROOT, "build/cpp/realm_test"), [ROOT]);
+  // and every test in a realm restored from a saved one (DomRealm.restore)
+  run(path.join(ROOT, "build/cpp/realm_test"), [ROOT, "restored"]);
 } else {
   compile(["-es6", "tests/RealmTest.rgr", "-d=build", "-o=realm_test.cjs", "-nodecli"]);
   run(process.execPath, [path.join(ROOT, "build/realm_test.cjs"), ROOT]);
