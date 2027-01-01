@@ -14,6 +14,8 @@
 mod css_parse;
 mod dom_style;
 mod dom_tree;
+mod html_parse;
 
 pub use css_parse::CssParse;
 pub use dom_style::DomStyle;
+pub use html_parse::HtmlParse;

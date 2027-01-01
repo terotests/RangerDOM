@@ -106,10 +106,25 @@ class DomRealm {
 
     ; The page, before its scripts run.
     fn start:void (html:string url:string width:double height:double) {
+        this.setup()
+        this.open(html url width height)
+    }
+
+    ; The realm's own scripts, before any page is in it. A host that answers
+    ; __hostSync sets its function and turns on what it reads for the page
+    ; (`__webdom.rhtml(true)`, rcss, rsx) between setup and open.
+    fn setup:void () {
         this.exec((DomScripts.prelude()))
         this.exec((DomScripts.webapi()))
         this.exec((DomScripts.host()))
-        this.exec(("__page(" + (DomRealm.quote(html)) + ", " + (DomRealm.quote(url)) + ")"))
+    }
+
+    ; The page, after setup.
+    fn open:void (html:string url:string width:double height:double) {
+        ; (the markup set as a global string, not quoted into a script: the
+        ; lexer took 170 ms of yle.fi's 540 KB)
+        engine.set_string("__rdHtml" html)
+        this.exec(("__page(__rdHtml, " + (DomRealm.quote(url)) + "); __rdHtml = undefined"))
         this.exec(("__layout({viewport: [" + (to_string width) + ", " + (to_string height) + "]})"))
         this.exec("__installDefaults()")
         started = true
