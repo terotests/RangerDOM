@@ -1612,7 +1612,8 @@ pub struct Complex {
 }
 
 /// the end of IDENT at i (i when none):
-/// /^-?(?:[a-zA-Z_\u00a0-\uffff]|\\.)(?:[a-zA-Z0-9_\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\.)*/
+/// /^-?(?:[a-zA-Z_\u00a0-\uffff]|\\.)(?:[a-zA-Z0-9_\-\u00a0-\uffff]|\\[0-9a-fA-F]{1,6}\s?|\\.){0,}/
+/// (no star before the slash: it would end the JS target's comment)
 fn ident_end(b: &Vec<u8>, i: usize) -> usize {
         let n = b.len();
     let mut k = i;
