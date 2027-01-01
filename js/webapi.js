@@ -9074,13 +9074,15 @@
     if (run) tellRun();
     function tellRun() { rsxOps.push('n\u0001' + run.no + '\u0001' + run.src.key + '\u0001' + run.sn + '\u0001' + run.n); }
     function places(from, pre) {
-      var out = '';
+      // (joined once: a string grown key by key was copied at each of
+      // Tailwind's 30000)
+      var out = [];
       for (var k in from) {
-        var l = from[k], t = '';
-        for (var i = 0; i < l.length; i++) t += (i ? ',' : '') + l[i]._rxi;
-        out += (out ? '\u0003' : '') + pre + rsxClean(k) + '\u0002' + t;
+        var l = from[k], t = '' + l[0]._rxi;
+        for (var i = 1; i < l.length; i++) t += ',' + l[i]._rxi;
+        out.push(pre + rsxClean(k) + '\u0002' + t);
       }
-      return out;
+      return out.join('\u0003');
     }
     var ix = index ? places(index, '') : '', px = '';
     if (pindex) for (pn in pindex) { var pt = places(pindex[pn], pn + '\u0002'); if (pt) px += (px ? '\u0003' : '') + pt; }
