@@ -336,6 +336,11 @@ impl RxEl {
 }
 
 /// a rule's declarations (D), in the order webapi.js's buildSpec sets them
+/// a rule set's declarations (shared as one: C++ copies a list it takes)
+pub struct DeclSet {
+    pub rules: Vec<RuleDecl>,
+}
+
 pub struct RuleDecl {
     pub rank: i64,
     pub ua: bool,
@@ -358,7 +363,11 @@ pub struct RuleSet {
     /// 2 it is under more than one key
     pub flags: Vec<i64>,
     pub idx: HashMap<String, Vec<usize>>,
-    pub pidx: HashMap<String, HashMap<String, Vec<usize>>>,
+    /// (one map, a pseudo-element's under its name, U+0001 and the key: a
+    /// map in a map is copied out of it in C++)
+    pub pidx: HashMap<String, Vec<usize>>,
+    /// the pseudo-elements that have rules
+    pub pes: HashMap<String, i64>,
     /// a rule has a sibling combinator: a change in an element restyles
     /// the siblings after it (RX)
     pub sib: bool,
@@ -401,7 +410,7 @@ pub struct DomStyle {
     // ---- RX (computed styles and render nodes)
     pub tree: DomTree,
     rx: Vec<RxEl>,
-    decls: HashMap<i64, Rc<Vec<RuleDecl>>>,
+    decls: HashMap<i64, Rc<DeclSet>>,
     texts: HashMap<i64, String>,
     textNodes: HashMap<i64, (String, Rc<RefCell<JsonValue>>)>,
     holeJson: HashMap<i64, String>,
@@ -440,7 +449,7 @@ impl Default for DomStyle {
 
 impl RuleSet {
     pub fn new() -> RuleSet {
-        RuleSet { rules: Vec::new(), flags: Vec::new(), idx: HashMap::new(), pidx: HashMap::new(), sib: false, has: false }
+        RuleSet { rules: Vec::new(), flags: Vec::new(), idx: HashMap::new(), pidx: HashMap::new(), pes: HashMap::new(), sib: false, has: false }
     }
 }
 
@@ -837,12 +846,12 @@ impl DomStyle {
             set.flags.push(JsonValue::intOf(&f.borrow().item(j), 0));
             j += 1;
         }
-        set.idx = indexOf(&v.borrow().get("idx"));
+        indexInto(&v.borrow().get("idx"), "", &mut set.idx);
         let pv = v.borrow().get("pidx");
         let keys = pv.borrow().keys.clone();
         for k in keys.iter() {
-            let sub = indexOf(&pv.borrow().get(k));
-            set.pidx.insert(k.clone(), sub);
+            indexInto(&pv.borrow().get(k), &format!("{}\u{1}", k), &mut set.pidx);
+            set.pes.insert(k.clone(), 1);
         }
         // (at most 64 kept: the page sends again one let go of)
         if self.sets.len() >= 64 {
@@ -1060,7 +1069,7 @@ impl DomStyle {
             out.push(rd);
             i += 1;
         }
-        self.decls.insert(n, Rc::new(out));
+        self.decls.insert(n, Rc::new(DeclSet { rules: out }));
         self.rxEpoch += 1;
     }
 
@@ -1087,13 +1096,13 @@ impl DomStyle {
             self.tree.why = "no declarations".to_string();
             return false;
         }
-        let ds = self.decls.get(&self.cur).unwrap().clone();
+        let dset = self.decls.get(&self.cur).unwrap().clone();
         // (a box of its own for ::before and the like: webapi.js's. One of
         // ::before and ::after without content is none, pseudoBox:
         // Tailwind's `*, ::before, ::after` rules reach every element's)
         let pes = ["before", "after", "first-letter", "first-line", "marker"];
         for pe in pes.iter() {
-            if !self.rs.borrow().pidx.contains_key(*pe) {
+            if !self.rs.borrow().pes.contains_key(*pe) {
                 continue;
             }
             let mut ph: Vec<usize> = Vec::new();
@@ -1104,11 +1113,11 @@ impl DomStyle {
                 boxed = boxed || !ph.is_empty();
             }
             for &h in ph.iter() {
-                if boxed || h >= ds.len() {
+                if boxed || h >= dset.rules.len() {
                     boxed = true;
                     break;
                 }
-                let rd = &ds[h];
+                let rd = &dset.rules[h];
                 let mut j = 0;
                 while j < rd.names.len() {
                     if rd.names[j] == self.tree.nContent && !rd.del[j] {
@@ -1131,19 +1140,19 @@ impl DomStyle {
         // (in the cascade's order: webapi.js's rank)
         let mut order: Vec<usize> = Vec::new();
         for &h in hits.iter() {
-            if h >= ds.len() {
+            if h >= dset.rules.len() {
                 self.tree.why = "rule without declarations".to_string();
                 return false;
             }
             let mut p = order.len();
-            while p > 0 && ds[order[p - 1]].rank > ds[h].rank {
+            while p > 0 && dset.rules[order[p - 1]].rank > dset.rules[h].rank {
                 p -= 1;
             }
             order.insert(p, h);
         }
         let mut imp: Vec<i64> = Vec::new();
         for &h in order.iter() {
-            let rd = &ds[h];
+            let rd = &dset.rules[h];
             let mut j = 0;
             while j < rd.names.len() {
                 let n = rd.names[j];
@@ -1163,7 +1172,7 @@ impl DomStyle {
             self.tree.put(spec, n, v);
         }
         for &h in order.iter() {
-            let rd = &ds[h];
+            let rd = &dset.rules[h];
             let mut j = 0;
             while j < rd.names.len() {
                 if rd.imp[j] && rd.del[j] {
@@ -1950,7 +1959,8 @@ impl DomStyle {
         }
         // (a delta: the nodes it names, {"r": n}, the host keeps; one it
         // does not keep, and the hole is not had)
-        let refs = text.contains("{\"r\":");
+        // ("ax":{"r":"img"} is a role)
+        let refs = text.replace("{\"r\":\"", "").contains("{\"r\":");
         if refs && !self.ext.borrow().shares {
             return None;
         }
@@ -2439,39 +2449,43 @@ impl DomStyle {
         while self.stamps.len() < set.rules.len() {
             self.stamps.push(0);
         }
+        if !pe.is_empty() && !set.pes.contains_key(pe) {
+            return 1;
+        }
         let mut cand: Vec<usize> = Vec::new();
         self.stamp += 1;
+        // (the keys first: the set's maps and the stamps are read in place,
+        // which no copy of them in C++ is made for)
+        let mut ks: Vec<String> = Vec::new();
         {
-            let idx = if pe.is_empty() {
-                &set.idx
-            } else {
-                if !set.pidx.contains_key(pe) {
-                    return 1;
-                }
-                set.pidx.get(pe).unwrap()
-            };
             let e = &self.els[at];
-            let stamp = self.stamp;
-            let flags = &set.flags;
-            let stamps = &mut self.stamps;
             if let Some(v) = e.attr("id") {
                 if !v.is_empty() {
-                    takeKey(idx, &format!("#{}", v), flags, stamps, stamp, &mut cand);
+                    ks.push(format!("#{}", v));
                 }
             }
             for c in e.classes.iter() {
-                takeKey(idx, &format!(".{}", c), flags, stamps, stamp, &mut cand);
+                ks.push(format!(".{}", c));
             }
-            takeKey(idx, &e.tag, flags, stamps, stamp, &mut cand);
+            ks.push(e.tag.clone());
             if !e.html && e.tag != e.lower {
-                takeKey(idx, &e.lower, flags, stamps, stamp, &mut cand);
+                ks.push(e.lower.clone());
             }
-            takeKey(idx, "*", flags, stamps, stamp, &mut cand);
+            ks.push("*".to_string());
             if e.parent == 0 {
-                takeKey(idx, ":root", flags, stamps, stamp, &mut cand);
+                ks.push(":root".to_string());
             }
             for n in e.names.iter() {
-                takeKey(idx, &format!("[{}", n.to_lowercase()), flags, stamps, stamp, &mut cand);
+                ks.push(format!("[{}", n.to_lowercase()));
+            }
+        }
+        for key in ks.iter() {
+            if pe.is_empty() {
+                if let Some(l) = set.idx.get(key) {
+                    self.takeKey(&set, l, &mut cand);
+                }
+            } else if let Some(l) = set.pidx.get(&format!("{}\u{1}{}", pe, key)) {
+                self.takeKey(&set, l, &mut cand);
             }
         }
         for &r in cand.iter() {
@@ -2488,6 +2502,18 @@ impl DomStyle {
             }
         }
         1
+    }
+
+    fn takeKey(&mut self, set: &RuleSet, l: &Vec<usize>, cand: &mut Vec<usize>) {
+        for &r in l.iter() {
+            if set.flags[r] & 2 != 0 {
+                if self.stamps[r] == self.stamp {
+                    continue;
+                }
+                self.stamps[r] = self.stamp;
+            }
+            cand.push(r);
+        }
     }
 
     /// sel matches the element in slot at
@@ -3029,8 +3055,7 @@ fn spaced(v: &str) -> String {
     out
 }
 
-fn indexOf(v: &Rc<RefCell<JsonValue>>) -> HashMap<String, Vec<usize>> {
-    let mut out: HashMap<String, Vec<usize>> = HashMap::new();
+fn indexInto(v: &Rc<RefCell<JsonValue>>, pre: &str, out: &mut HashMap<String, Vec<usize>>) {
     let keys = v.borrow().keys.clone();
     for k in keys.iter() {
         let l = v.borrow().get(k);
@@ -3041,9 +3066,8 @@ fn indexOf(v: &Rc<RefCell<JsonValue>>) -> HashMap<String, Vec<usize>> {
             list.push(JsonValue::intOf(&l.borrow().item(i), 0) as usize);
             i += 1;
         }
-        out.insert(k.clone(), list);
+        out.insert(format!("{}{}", pre, k), list);
     }
-    out
 }
 
 /// HTML attributes whose values match in any ASCII case (webapi.js
@@ -3131,22 +3155,6 @@ fn bloom(f: &mut Vec<i64>, kind: &str, name: &str) {
     let c = ((h / 120) % 120) as usize;
     f[a / 30] |= 1 << (a % 30);
     f[c / 30] |= 1 << (c % 30);
-}
-
-/// a rule set's rules under key, each rule under several keys once
-fn takeKey(idx: &HashMap<String, Vec<usize>>, key: &str, flags: &Vec<i64>, stamps: &mut Vec<i64>, stamp: i64, cand: &mut Vec<usize>) {
-    if !idx.contains_key(key) {
-        return;
-    }
-    for &r in idx.get(key).unwrap().iter() {
-        if flags[r] & 2 != 0 {
-            if stamps[r] == stamp {
-                continue;
-            }
-            stamps[r] = stamp;
-        }
-        cand.push(r);
-    }
 }
 
 fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
