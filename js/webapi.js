@@ -8743,7 +8743,7 @@
       var rec = 'N\u0001' + e.__id + '\u0001' + (!p ? -1 : p.nodeType === 9 ? 0 : p.nodeType === 1 ? p.__id : -1) + '\u0001' + (html ? '' : e.namespaceURI || '-') + '\u0001' + e.localName + '\u0001' + pe + '\u0001' + pee + '\u0001' + pt + '\u0001' + pte;
       for (var a = 0; a < at.length; a++) {
         var an = at[a].name;
-        rec += '\u0001' + rsxClean(an) + '\u0001' + (an === 'class' || an === 'id' || rsxSa[html ? an : an.toLowerCase()] === 1 ? rsxClean(at[a]._v) : '');
+        rec += '\u0001' + rsxClean(an) + '\u0001' + (an === 'class' || an === 'id' || an === 'lang' || an === 'xml:lang' || rsxSa[html ? an : an.toLowerCase()] === 1 ? rsxClean(at[a]._v) : '');
       }
       rsxOps.push(rec);
       rsxN.desc++;
@@ -8990,9 +8990,33 @@
     // (the shorthands whose parts are known only once var() is substituted)
     var sh = [];
     for (var sn in SHORTHANDS) { var sl = expandShorthand(sn, 'var(--x)'); if (sl && sl[sn] !== undefined) sh.push(sn); }
+    ['margin', 'padding', 'inset', 'border'].forEach(function (b) { ['inline', 'block'].forEach(function (x) {
+      (b === 'border' ? ['', '-width', '-style', '-color', '-start', '-end'] : ['']).forEach(function (pt) { sh.push(b + '-' + x + pt); });
+    }); });
     var bl = expandShorthand('background', 'var(--x)');
     if (bl && bl.background !== undefined) sh.push('background');
     return 'I\u0001' + JSON.stringify({ inh: Object.keys(INHERITED), init: INITIAL, named: named, sh: sh });
+  }
+  // custom properties the host takes (A), by varsId (a set of the host's
+  // own, rxCsOf: minus its number), 0 none: once a host, those set over the
+  // ones it has as prototype, told before; null an invalid one
+  function rxVarsTell(vs) {
+    var has = Object.prototype.hasOwnProperty;
+    if (has.call(vs, '_rxVH') && vs._rxVH === rsxHostN) return vs._rxVN;
+    var pr = Object.getPrototypeOf(vs), pn = pr && pr !== Object.prototype ? rxVarsTell(pr) : 0;
+    var ks = Object.keys(vs), id = pn;
+    if (ks.length) {
+      var w = {};
+      for (var i = 0; i < ks.length; i++) w[ks[i]] = vs[ks[i]] === undefined ? null : vs[ks[i]];
+      id = varsId(vs);
+      rsxOps.push('A\u0001' + id + '\u0001' + pn + '\u0001' + JSON.stringify(w));
+    }
+    rxVarsNamed(vs, id);
+    return id;
+  }
+  function rxVarsNamed(vs, id) {
+    Object.defineProperty(vs, '_rxVH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
+    Object.defineProperty(vs, '_rxVN', { value: id, enumerable: false, configurable: true, writable: true });
   }
   // a webapi.js style the host takes (C), by its number
   function rxPs(ps) {
@@ -9002,19 +9026,8 @@
     for (var k in ps) if (k.charAt(0) !== '_' && typeof ps[k] === 'string') p[k] = ps[k];
     if (ps._cc) for (var ck in ps._cc) cc.push(ck);
     var n = ++rxPsN, o = { p: p, f: ps._fontPx, k: ps._fsKw !== false, c: cc };
-    // (its custom properties, A: once a host, by varsId; null an
-    // invalid one)
-    var vs = ps._vars, any = false;
-    if (vs) for (var vk in vs) { any = true; break; }
-    if (any) {
-      o.v = varsId(vs);
-      if (vs._rxVH !== rsxHostN) {
-        var w = {};
-        for (var vn in vs) w[vn] = vs[vn] === undefined ? null : vs[vn];
-        rsxOps.push('A\u0001' + o.v + '\u0001' + JSON.stringify(w));
-        Object.defineProperty(vs, '_rxVH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
-      }
-    }
+    var vn = ps._vars ? rxVarsTell(ps._vars) : 0;
+    if (vn) o.v = vn;
     rsxOps.push('C\u0001' + n + '\u0001' + JSON.stringify(o));
     Object.defineProperty(ps, '_rxH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
     Object.defineProperty(ps, '_rxN', { value: n, enumerable: false, configurable: true, writable: true });
@@ -9033,8 +9046,15 @@
     var j = JSON.parse(json);
     var vs = rxNoVars;
     if (j.v) {
-      if (j.w) { vs = {}; for (var wn in j.w) vs[wn] = j.w[wn] === null ? undefined : j.w[wn]; rxVars.set(j.v, vs); }
-      else vs = rxVars.get(j.v);
+      if (j.w) for (var wi = 0; wi < j.w.length; wi++) {
+        var wr = j.w[wi], wb = wr[1] ? rxVars.get(wr[1]) : null, wv = wr[2];
+        if (wr[1] && !wb) return null;
+        var wo = wb ? Object.create(wb) : {};
+        for (var wn in wv) wo[wn] = wv[wn] === null ? undefined : wv[wn];
+        rxVarsNamed(wo, -wr[0]);
+        rxVars.set(wr[0], wo);
+      }
+      vs = rxVars.get(j.v);
       if (!vs) return null;
     }
     o = { _vars: vs };
@@ -9169,6 +9189,12 @@
       z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + z); rsxOps = [];
     }
+    // (left to webapi.js for its transitions: from the style the host drew)
+    if (typeof ans === 'string' && ans.slice(0, 12) === '-transition\u0001') {
+      var tf = ans.split('\u0001'), tb = rxCsOf(+tf[1], tf[2]);
+      if (tb) { n._trBase = tb; delete computedCache.map[n.__id]; }
+      ans = tf[0];
+    }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
     if (ans === '0') { rxN.rx++; return ''; }
     var f = ans.split('\u0001'), h;
@@ -9179,7 +9205,7 @@
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
       for (var i = 0; i < hl.length; i++) {
-        var c = hl[i].indexOf(','), id = +hl[i].slice(0, c), csn = +hl[i].slice(c + 1), el = rxEls.get(id) || rxFind(n, id);
+        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id) || rxFind(n, id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
         var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = null;
         if (pel) {
@@ -9192,6 +9218,8 @@
             if (!pel._es) styledNow(pel);
           }
         }
+        // (its transitions go from the style the host drew it with)
+        if (hp[2]) { var tb0 = rxCsOf(+hp[2]); if (tb0) { el._trBase = tb0; delete computedCache.map[id]; } }
         // (as a delta when the host shares the nodes it keeps, rxHoleDelta:
         // what it has is named, {"r": n}; values over a kept node are not
         // sent, as DomStyle does not put them together)
@@ -9209,7 +9237,7 @@
       rsxOps = [];
     }
     if (h === '0') { rxN.rx++; return ''; }
-    if (!h) { if (hm0 !== undefined) unmark(hm0); rxNote('incomplete'); return null; }
+    if (!h || h.charAt(0) === '-') { if (hm0 !== undefined) unmark(hm0); rxNote(h ? h.slice(1) : 'incomplete'); return null; }
     rxN.rx++;
     rxUsed = true;
     return '{"rx":' + h + '}';
