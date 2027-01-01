@@ -48,8 +48,8 @@ What is timed (`web/meter.js`), alike in both panes:
   style, layout and painting. Waits for the display, for the page's timers
   and for files are not in it. The speed chart and `&budget` use this.
 - shown: from the step's start until the frame with its result was made,
-  waits included. A step in the browser is rarely shown sooner than the
-  display's next frame, so this says how it feels, not what it costs.
+  waits included. It depends on when the display's next frame comes, so it
+  says how a step feels, not what it costs.
 
 Not in either: the raster and GPU threads, the case's probe, the picture
 check, and what the page does after the step's frame (a transition running
