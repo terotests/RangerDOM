@@ -81,11 +81,16 @@ Ranger target build them:
 A host with DomPage, in Ranger:
 
 ```ranger
-def p:DomPage (new DomPage())
+def p:DomPage (DomPage.new_())                       ; (not `new DomPage()`, which skips the crate's own new: nothing would be kept)
 p.setSize(w h)
 def r:int (p.take((realm.eval("__renderDelta()"))))  ; -1: ask __renderDelta(1)
-if (r > 0) {
+if (r == 2) {
+    p.redraw(lay root)                                ; only values changed: written on the elements laid out last
+}
+if (r == 1) {
     lay.layout((p.view()))                            ; in the host's own tree
+}
+if (r > 0) {
     def boxes:string (p.settle())                     ; "" when none moved
     if ((strlen boxes) > 0) {
         realm.layout(("{\"boxes\":" + boxes + "}"))
