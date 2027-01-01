@@ -1,9 +1,10 @@
 :root {
   --bg: #f6f7f9; --fg: #1d2330; --muted: #5d6675; --line: #d9dde4; --card: #fff;
   --accent: #2f5bd3; --ok: #1d7a3a; --bad: #b3261e;
+  --fast: #257de0; --slow: #ec4647; --fast-ink: #1f63b4; --slow-ink: #b3261e;
 }
 @media (prefers-color-scheme: dark) {
-  :root { --bg: #14171c; --fg: #e6e9ee; --muted: #9aa3b2; --line: #2c323c; --card: #1c2027; --accent: #7c9cff; --ok: #5cc27a; --bad: #ff8a80; }
+  :root { --bg: #14171c; --fg: #e6e9ee; --muted: #9aa3b2; --line: #2c323c; --card: #1c2027; --accent: #7c9cff; --ok: #5cc27a; --bad: #ff8a80; --fast: #338ced; --slow: #eb6263; --fast-ink: #7cb2f5; --slow-ink: #ff8a80; }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
@@ -38,6 +39,27 @@ td.ok { color: var(--ok); text-align: center; }
 td.bad { color: var(--bad); text-align: center; cursor: help; }
 .note { color: var(--muted); font-size: 12px; max-width: 1000px; }
 pre#errors { background: var(--card); border: 1px solid var(--line); padding: 8px; white-space: pre-wrap; color: var(--bad); font-size: 12px; max-height: 240px; overflow: auto; }
+.speed { background: var(--card); border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; margin-top: 14px; }
+.speed-head { margin-bottom: 8px; }
+.speed-head strong { font-size: 20px; }
+.speed-head strong.slow { color: var(--slow-ink); }
+.speed-head strong.fast { color: var(--fast-ink); }
+.speed-head span { color: var(--muted); }
+.speed-rows { display: grid; gap: 2px; font-variant-numeric: tabular-nums; }
+.speed-row { display: grid; grid-template-columns: minmax(90px, 200px) 1fr 110px; gap: 8px; align-items: center; min-height: 18px; }
+.speed-row .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.speed-row .val { text-align: right; }
+.speed-row .trk { position: relative; height: 12px; }
+.speed-row .trk::before { content: ""; position: absolute; left: 50%; top: -2px; bottom: -2px; border-left: 1px solid var(--muted); }
+.speed-axis .trk { height: 16px; margin: 0; color: var(--muted); font-size: 11px; }
+.speed-axis .trk::before { display: none; }
+.speed-axis .a-l { position: absolute; left: 0; }
+.speed-axis .a-c { position: absolute; left: 50%; transform: translateX(-50%); }
+.speed-axis .a-r { position: absolute; right: 0; }
+.speed-row .sbar { position: absolute; top: 1px; bottom: 1px; }
+.speed-row .sbar.slow { background: var(--slow); border-radius: 0 4px 4px 0; }
+.speed-row .sbar.fast { background: var(--fast); border-radius: 4px 0 0 4px; }
+.speed-row:hover { background: var(--bg); }
 @media (max-width: 900px) {
   #app { grid-template-columns: 1fr; padding: 12px 16px 32px; }
   nav { flex-direction: row; flex-wrap: wrap; }
