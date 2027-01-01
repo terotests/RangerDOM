@@ -37,7 +37,9 @@ const server = http.createServer((req, res) => {
   const p = path.join(SITE, decodeURIComponent(new URL(req.url, "http://x").pathname));
   const file = fs.existsSync(p) && fs.statSync(p).isDirectory() ? path.join(p, "index.html") : p;
   if (!file.startsWith(SITE) || !fs.existsSync(file)) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, { "content-type": types[path.extname(file)] || "application/octet-stream" });
+  res.writeHead(200, { "content-type": types[path.extname(file)] || "application/octet-stream",
+    // (cross-origin isolated: performance.now() moves in 5 us, not 0.1 ms)
+    "cross-origin-opener-policy": "same-origin", "cross-origin-embedder-policy": "require-corp" });
   fs.createReadStream(file).pipe(res);
 });
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
@@ -104,10 +106,10 @@ server.close();
 
 fs.writeFileSync(path.join(OUT, "report.json"), JSON.stringify(results, null, 1) + "\n");
 const f = (v) => (typeof v === "number" ? (v < 10 ? v.toFixed(1) : String(Math.round(v))) : "–");
-let md = "# RangerDOM vs the browser\n\n| Case | Step | Browser until drawn | RangerDOM until drawn | render | layout | display list | Browser frames · gap | RangerDOM frames · gap | Same |\n|---|---|---:|---:|---:|---:|---:|---:|---:|:-:|\n";
+let md = "# RangerDOM vs the browser\n\nMilliseconds. work: the main thread busy with the step, no waits; shown: until the frame with its result was made, waits included (playground/web/meter.js).\n\n| Case | Step | Browser work | RangerDOM work | times | render | layout | display list | WebGL | Browser shown | RangerDOM shown | Browser frames · gap | RangerDOM frames · gap | Same |\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:-:|\n";
 const fg = (x) => (x && typeof x.frames === "number" ? `${x.frames} · ${f(x.gap)}` : "–");
 for (const r of results) {
-  for (const x of r.rows || []) md += `| ${r.case} | ${x.name} | ${f(x.native.drawn)} | ${f(x.rd.drawn)} | ${f(x.rd.render)} | ${f(x.rd.layout)} | ${f(x.rd.paint)} | ${fg(x.native)} | ${fg(x.rd)} | ${x.skipped ? "skipped" : x.same ? "yes" : "no"} |\n`;
+  for (const x of r.rows || []) md += `| ${r.case} | ${x.name} | ${f(x.native.work)} | ${f(x.rd.work)} | ${f(x.rd.work / x.native.work)} | ${f(x.rd.render)} | ${f(x.rd.layout)} | ${f(x.rd.paint)} | ${f(x.rd.gl)} | ${f(x.native.shown)} | ${f(x.rd.shown)} | ${fg(x.native)} | ${fg(x.rd)} | ${x.skipped ? "skipped" : x.same ? "yes" : "no"} |\n`;
 }
 md += "\n| Case | Pixels differ % | Errors |\n|---|---:|---|\n";
 for (const r of results) md += `| ${r.case} | ${f(r.pixelDiff)} | ${(r.errors || []).concat(r.pageErrors || []).slice(0, 3).join("; ").replace(/\|/g, "\\|").slice(0, 300)} |\n`;

@@ -17,6 +17,9 @@
 // that can only press may press #__bn instead. Errors from the page come as
 // {"seq","error"} lines, so a missing Web API is reported, not hidden.
 (function () {
+  // (the playground times this page's tasks in the browser: meter.js
+  // watchPage; before the page's own scripts)
+  try { if (window.parent !== window && typeof window.parent.__watchPage === 'function') window.parent.__watchPage(window); } catch (e) {}
   var seq = 0;
   var B = (window.__bench = { next: 0, busy: false });
   function out(o) {
@@ -30,6 +33,8 @@
   function probe(c) {
     try { return c.probe ? c.probe() : null; } catch (e) { return { probeError: text(e) }; }
   }
+  // (false: the host asks for the probe itself, outside the step's time)
+  B.probes = true;
   // step k; resolves with its result line
   B.run = function (k) {
     var c = window.__benchCase;
@@ -39,7 +44,7 @@
       try { r = s.run(); } catch (e) { err = text(e); }
       var t1 = performance.now();
       function done() {
-        var line = { step: k, name: s.name, js: t1 - t0, total: performance.now() - t0, error: err, probe: probe(c) };
+        var line = { step: k, name: s.name, js: t1 - t0, total: performance.now() - t0, error: err, probe: B.probes ? probe(c) : null };
         // web/dom timed inside (profile-webapi.mjs): what the step cost
         // until now, then from zero for the next one
         if (window.__prof) { line.prof = JSON.parse(JSON.stringify(window.__prof)); window.__profReset(); }
@@ -54,7 +59,7 @@
     var c = window.__benchCase, err = null, r, t0 = performance.now();
     if (!c) { out({ ready: false, error: 'no __benchCase' }); return Promise.resolve(); }
     try { r = c.setup ? c.setup() : null; } catch (e) { err = text(e); }
-    function done() { var l = { ready: true, setup: performance.now() - t0, steps: c.steps.map(function (s) { return s.name; }), error: err, probe: probe(c) }; out(l); return l; }
+    function done() { var l = { ready: true, setup: performance.now() - t0, steps: c.steps.map(function (s) { return s.name; }), error: err, probe: B.probes ? probe(c) : null }; out(l); return l; }
     if (r && typeof r.then === 'function') return r.then(done, function (e) { err = text(e); return done(); });
     return Promise.resolve(done());
   };

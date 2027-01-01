@@ -12,6 +12,8 @@ steps: [{ name, run() }], probe() }` (`bench-page.js` runs them and reports).
 bench/, `ctx.bundle(name, code, opts)` bundles an entry module with esbuild.
 
 - `build-cases.mjs` writes each case as a page (`--out <dir>`, `--only=a,b`)
+- `check-meter.mjs` checks the browser's step times against Chromium's own
+  count of its main thread (DevTools protocol)
 - `run.mjs` opens the built playground headless (Playwright) and writes
   `out/report.md`, `out/report.json` and both panes of each case as PNGs
 

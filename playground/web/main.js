@@ -17,7 +17,7 @@
 //                    only what changed since the last one
 //   &sync=0          sizes read after a change come from the last frame's
 //                    layout (default: laid out at once, as a browser does)
-//   &budget=ms       once a step took longer than this in RangerDOM, the
+//   &budget=ms       once a step's work took longer than this in RangerDOM, the
 //                    case's later steps run in the browser only (default
 //                    5000; 0 runs every step). The JavaScript build of CEr
 //                    is slow, and a 10 000-row step can exhaust the tab.
@@ -25,6 +25,7 @@ import { renderDisplayList, fontSpec } from "./evg-webgl.js";
 import { installCanvasMeasurer } from "./evg-measure.js";
 import { loadWasmPlayground } from "./rangerdom-wasm.js";
 import { createA11yMirror, pressAtCentre } from "./evg-a11y.js";
+import { watchPage, frameMade, loadMeter, workClock } from "./meter.js";
 
 const params = new URLSearchParams(location.search);
 const [W, H] = (params.get("size") || "1200,800").split(",").map(Number);
@@ -67,6 +68,7 @@ let errors = [];
 // for the display), gap: the longest time between two of them (from the
 // step's start); the browser's are counted the same way, with its own
 // animation frames (nativeRun)
+// (work: the time spent in RangerDOM's calls, meter.js)
 const acc = { render: 0, layout: 0, paint: 0, gl: 0, frames: 0, gap: 0, gaps: [], last: 0, counting: true };
 function resetAcc() { acc.render = acc.layout = acc.paint = acc.gl = acc.frames = acc.gap = 0; acc.gaps = []; acc.last = performance.now(); acc.counting = true; }
 
@@ -256,22 +258,37 @@ function tick() {
   pg.tick(Math.max(0, now - clock));
   clock = now;
 }
-// timers and frames until `done()` (or the time is up), then until the page
-// stops changing
+// timers and frames until `done()` (or the time is up) and the frame with
+// the result is made: the step's times. What the playground itself asks of
+// the page (is it done, its messages) is not the step's work.
 async function pump(done, ms) {
-  const end = performance.now() + ms;
+  const start = performance.now(), end = start + ms, clk = workClock();
   for (;;) {
-    tick();
-    const drew = pg.dirty();
-    if (drew) draw(); else barsFrame();
+    const drew = clk.run(() => {
+      tick();
+      const dirty = pg.dirty();
+      if (dirty) draw(); else barsFrame();
+      return dirty;
+    });
     drain();
     if (done()) break;
     if (performance.now() > end) { errors.push(`timed out after ${ms} ms`); break; }
     const due = pg.dueIn();
-    // (what was drawn is shown before the page's next frame runs)
-    if (due === 0 && !drew) await sleep(0); else await frame();
+    // (what was drawn is shown before the page's next frame runs; a page
+    // that only waits for a timer is not asked before it)
+    if (due === 0 && !drew) await sleep(0);
+    else if (due > 34 && !drew && !barsOn) await sleep(Math.min(due, Math.max(0, end - performance.now())));
+    else await frame();
   }
+  await frameMade();
+  const times = { work: clk.ms, shown: performance.now() - start, render: acc.render, layout: acc.layout, paint: acc.paint, gl: acc.gl, frames: acc.frames, gap: acc.gap, gaps: acc.gaps.slice() };
   acc.counting = false;
+  await settle();
+  return times;
+}
+// until the page stops changing, outside the step's times (the browser's
+// page also goes on after its step: a transition runs to its end)
+async function settle() {
   // (a page's animation frames run one per tick: the frames it has asked
   // for are given their 17 ms each here, without the wait, and the page is
   // drawn when none is due; what the layout then tells the page may ask
@@ -295,31 +312,40 @@ async function rdRun(call, ms) {
   // timers and transitions that whole time at once, a 0.15 s fade ended
   // before it was drawn)
   clock = performance.now();
-  realmValue("window.__pgDone = ''; (" + call + ").then(function (r) { __pgDone = JSON.stringify(r) || 'null'; }, function (e) { __pgDone = JSON.stringify({ error: String(e) }); })");
+  realmValue("__bench.probes = false; window.__pgDone = ''; (" + call + ").then(function (r) { __pgDone = JSON.stringify(r) || 'null'; }, function (e) { __pgDone = JSON.stringify({ error: String(e) }); })");
   let out = "";
-  await pump(() => (out = realmValue("__pgDone")) !== "", ms);
+  const called = performance.now() - clock;
+  const times = await pump(() => (out = realmValue("__pgDone")) !== "", ms);
   let line = null;
   try { line = JSON.parse(out); } catch (_) {}
-  return line;
+  // (the step's own script ran in the call)
+  times.work += called;
+  times.shown += called;
+  return { line, times };
 }
 const rdProbe = () => { try { return JSON.parse(realmValue("JSON.stringify(window.__benchCase && __benchCase.probe ? __benchCase.probe() : null)")); } catch (e) { return { probeError: String(e) }; } };
 
+// (work: the page's scripts taken in, the document, its scripts, the first
+// picture; the files are fetched before)
 async function rdLoad(name) {
   const base = new URL(`cases/${name}/`, location.href).href;
   const html = await (await fetch(base + "index.html")).text();
-  pg = new Engine();
-  pg.reset();
+  const files = [];
   for (const src of [...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1])) {
-    pg.addScript(new URL(src, base).href, await (await fetch(base + src)).text());
-    if (pg.addUnit) {
-      // compiled by the build (CEr's code cache), as a browser keeps its own
-      const u = await fetch(base + src + ".unit").catch(() => null);
-      if (u && u.ok) pg.addUnit(new URL(src, base).href, await u.text());
-    }
+    const text = await (await fetch(base + src)).text();
+    // compiled by the build (CEr's code cache), as a browser keeps its own
+    const u = await fetch(base + src + ".unit").catch(() => null);
+    files.push([new URL(src, base).href, text, u && u.ok ? await u.text() : ""]);
   }
   errors = [];
   resetAcc();
   const t0 = performance.now();
+  pg = new Engine();
+  pg.reset();
+  for (const [url, text, unit] of files) {
+    pg.addScript(url, text);
+    if (unit && pg.addUnit) pg.addUnit(url, unit);
+  }
   pg.start(html, base + "index.html", W, H);
   // ?sync=0: a size read after a change waits for the next frame's layout
   if (params.get("sync") === "0") pg.eval("__syncLayout(false)");
@@ -328,20 +354,30 @@ async function rdLoad(name) {
   pg.runScripts();
   clock = performance.now();
   draw();
+  const work = performance.now() - t0;
   drain();
-  return performance.now() - t0;
+  await frameMade();
+  return { work, shown: performance.now() - t0, render: acc.render, layout: acc.layout, paint: acc.paint, gl: acc.gl };
 }
 
 // ------------------------------------------------------------- the browser
-function nativeLoad(name) {
-  return new Promise((ok) => {
-    const t0 = performance.now();
-    iframe.onload = () => ok(performance.now() - t0);
-    iframe.src = `cases/${name}/index.html`;
-  });
+let watch = null; // the iframe's page, timed (meter.js)
+window.__watchPage = (w) => { if (w === iframe.contentWindow) watch = watchPage(w); };
+async function nativeLoad(name) {
+  await frameMade();
+  watch = null;
+  const t0 = performance.now(), meter = loadMeter();
+  await new Promise((ok) => { iframe.onload = ok; iframe.src = `cases/${name}/index.html`; });
+  await frameMade(iframe.contentWindow);
+  return { work: meter.stop(), shown: performance.now() - t0 };
 }
 async function nativeRun(call) {
   const w = iframe.contentWindow;
+  w.__bench.probes = false;
+  if (!watch) watch = watchPage(w);
+  // (what the playground changed in its own page, or the picture check in
+  // this one, is laid out before the step, not in its time)
+  await frameMade(w);
   const t0 = performance.now();
   // the browser's frames while the step runs (its animation frames: a
   // main thread busy with the step skips them)
@@ -355,14 +391,15 @@ async function nativeRun(call) {
     w.requestAnimationFrame(count);
   };
   w.requestAnimationFrame(count);
+  watch.start();
   let line = null;
   try { line = await call(w.__bench); } catch (e) { line = { error: String(e) }; }
   fr.on = false;
-  await new Promise((ok) => w.requestAnimationFrame(() => w.requestAnimationFrame(() => ok())));
-  const drawn = performance.now() - t0;
+  await frameMade(w);
+  const work = watch.stop(), shown = performance.now() - t0;
   let probe = null;
   try { probe = w.__benchCase && w.__benchCase.probe ? JSON.parse(JSON.stringify(w.__benchCase.probe())) : null; } catch (e) { probe = { probeError: String(e) }; }
-  return { line, drawn, probe, frames: fr.n, gap: fr.gap };
+  return { line, work, shown, probe, frames: fr.n, gap: fr.gap };
 }
 
 // ------------------------------------------------------------- the picture
@@ -402,6 +439,15 @@ function rgbaOf(v) {
   return [+m[1], +m[2], +m[3], a];
 }
 const PLAIN_SKIP = /^(img|svg|canvas|video|iframe|input|select|textarea|button|option|progress|meter|object|embed|picture|path|use|image|hr)$/i;
+// One range for every look at the browser's text: a browser updates each
+// range that lives at every change of the document, so the hundreds a check
+// made, until they were collected, slowed the browser's next step (moving
+// 1 000 rows: 550 ms, not 22).
+let range1 = null;
+function oneRange(d) {
+  if (!range1 || range1.startContainer.ownerDocument !== d) range1 = d.createRange();
+  return range1;
+}
 // the colour the browser shows at (x, y), or null when it is not a plain
 // background there: every box stacked at the point (elementsFromPoint, top
 // first), the same 3 px around (no edge of any of them near), their
@@ -429,7 +475,7 @@ function flatColor(w, x, y, opacityOf) {
     // text of its own near the point
     for (const t of e.childNodes) {
       if (t.nodeType !== 3 || !t.data.trim()) continue;
-      const range = d.createRange();
+      const range = oneRange(d);
       range.selectNodeContents(t);
       for (const q of range.getClientRects()) if (x > q.left - 3 && x < q.right + 3 && y > q.top - 3 && y < q.bottom + 3) return null;
     }
@@ -454,7 +500,7 @@ function textRuns(w, max, opacityOf) {
     if (!p || /^(script|style|noscript|option|textarea|title)$/i.test(p.localName)) continue;
     const cs = w.getComputedStyle(p);
     if (cs.visibility !== "visible" || +cs.opacity < 0.3 || cs.color === "transparent" || (rgbaOf(cs.color) || [0, 0, 0, 1])[3] < 0.3) continue;
-    const range = d.createRange();
+    const range = oneRange(d);
     range.selectNodeContents(t);
     for (const q of range.getClientRects()) {
       if (q.width < 4 || q.height < 6 || q.left < 0 || q.top < 0 || q.right > W || q.bottom > H) continue;
@@ -700,8 +746,8 @@ function pictureText(p) {
 
 // ------------------------------------------------------------- speed chart
 // How many times faster or slower RangerDOM was than this browser, by the
-// time until drawn: a bar per step (or per case) from 1× on a log scale,
-// to the left (blue) when RangerDOM was faster, to the right (red) when it
+// work each did (meter.js; no waits): a bar per step (or per case) from 1×
+// on a log scale, to the left (blue) when RangerDOM was faster, to the right (red) when it
 // was slower, and the whole case's ratio as one headline number.
 function ratioText(nat, rd) {
   if (!(nat > 0) || !(rd > 0)) return "–";
@@ -722,7 +768,7 @@ function speedChart(el, title, items) {
   big.textContent = "RangerDOM " + ratioText(tn, tr);
   big.className = tr > tn * 1.05 ? "slow" : tr < tn * 0.95 ? "fast" : "";
   const sub = document.createElement("span");
-  sub.textContent = ` than this browser — ${title}: ${fmt(tr)} ms vs ${fmt(tn)} ms until drawn`;
+  sub.textContent = ` than this browser — ${title}: ${fmt(tr)} ms vs ${fmt(tn)} ms of work`;
   head.append(big, sub);
   el.appendChild(head);
   // the scale: powers of two on each side of 1×, enough for the largest
@@ -753,7 +799,7 @@ function speedChart(el, title, items) {
       if (q > 0) bar.style.left = "50%"; else bar.style.right = "50%";
       trk.appendChild(bar);
       val.textContent = ratioText(i.native, i.rd);
-      r.title = `${i.name}\nRangerDOM ${fmt(i.rd)} ms, browser ${fmt(i.native)} ms until drawn`;
+      r.title = `${i.name}\nRangerDOM ${fmt(i.rd)} ms, browser ${fmt(i.native)} ms of work`;
     } else if (i.note) val.textContent = i.note;
     r.append(lbl, trk, val);
     grid.appendChild(r);
@@ -762,7 +808,7 @@ function speedChart(el, title, items) {
 }
 function caseChart() {
   if (!state) return;
-  speedChart($("speed"), "this case", state.rows.map((r) => ({ name: r.name, native: r.native.drawn, rd: r.skipped ? 0 : r.rd.drawn, note: r.skipped ? "skipped" : "" })));
+  speedChart($("speed"), "this case", state.rows.map((r) => ({ name: r.name, native: r.skipped ? 0 : r.native.work, rd: r.skipped ? 0 : r.rd.work, note: r.skipped ? "skipped" : "" })));
 }
 
 // ------------------------------------------------------------- a case
@@ -779,7 +825,7 @@ function row(r) {
   const sameProbe = JSON.stringify(r.nativeProbe) === JSON.stringify(r.rdProbe);
   const same = sameProbe && (!r.picture || r.picture.ok);
   r.same = same;
-  const cells = [r.name, fmt(r.native.js), fmt(r.native.drawn), framesText(r.native), fmt(r.rd.js), fmt(r.rd.render), fmt(r.rd.layout), fmt(r.rd.paint), fmt(r.rd.gl), fmt(r.rd.drawn), framesText(r.rd)];
+  const cells = [r.name, fmt(r.native.work), fmt(r.native.shown), framesText(r.native), fmt(r.rd.work), fmt(r.rd.render), fmt(r.rd.layout), fmt(r.rd.paint), fmt(r.rd.gl), fmt(r.rd.shown), framesText(r.rd)];
   for (const c of cells) { const td = document.createElement("td"); td.textContent = c; tr.appendChild(td); }
   const td = document.createElement("td");
   if (r.skipped) {
@@ -832,11 +878,10 @@ async function open(name) {
   // setup: the case's own (fonts, libraries ready)
   const native = await nativeRun((b) => b.start());
   resetAcc();
-  const t0 = performance.now();
-  const rdLine = await rdRun("__bench.start()", 15000);
-  const rdDrawn = performance.now() - t0;
+  const first = { render: rLoad.render, layout: rLoad.layout, paint: rLoad.paint, gl: rLoad.gl };
+  const { line: rdLine, times: rdTimes } = await rdRun("__bench.start()", 15000);
   state = { steps: (native.line && native.line.steps) || (rdLine && rdLine.steps) || [], next: 0, rows: [] };
-  const r = { name: "load + setup", native: { js: native.line && native.line.setup, drawn: nLoad + native.drawn }, rd: { js: rdLine && rdLine.setup, render: acc.render, layout: acc.layout, paint: acc.paint, gl: acc.gl, drawn: rLoad + rdDrawn }, nativeProbe: native.probe, rdProbe: rdProbe() };
+  const r = { name: "load + setup", native: { js: native.line && native.line.setup, work: nLoad.work + native.work, shown: nLoad.shown + native.shown }, rd: Object.assign({ js: rdLine && rdLine.setup, work: rLoad.work + rdTimes.work, shown: rLoad.shown + rdTimes.shown }, Object.fromEntries(Object.keys(first).map((k) => [k, first[k] + rdTimes[k]]))), nativeProbe: native.probe, rdProbe: rdProbe() };
   r.picture = picOn() ? pictureCheck() : null;
   state.rows.push(r);
   row(r);
@@ -855,15 +900,13 @@ async function step() {
   const native = await nativeRun((b) => b.run(k));
   let r;
   if (state.over) {
-    r = { name: state.steps[k], native: { js: native.line && native.line.total, drawn: native.drawn, frames: native.frames, gap: native.gap }, rd: {}, nativeProbe: native.probe, rdProbe: undefined, skipped: true };
+    r = { name: state.steps[k], native: { js: native.line && native.line.total, work: native.work, shown: native.shown, frames: native.frames, gap: native.gap }, rd: {}, nativeProbe: native.probe, rdProbe: undefined, skipped: true };
   } else {
     resetAcc();
-    const t0 = performance.now();
-    const line = await rdRun(`__bench.run(${k})`, 20000);
-    const drawn = performance.now() - t0;
-    r = { name: state.steps[k], native: { js: native.line && native.line.total, drawn: native.drawn, frames: native.frames, gap: native.gap }, rd: { js: line && line.total, render: acc.render, layout: acc.layout, paint: acc.paint, gl: acc.gl, frames: acc.frames, gap: acc.gap, gaps: acc.gaps, drawn }, nativeProbe: native.probe, rdProbe: rdProbe() };
+    const { line, times } = await rdRun(`__bench.run(${k})`, 20000);
+    r = { name: state.steps[k], native: { js: native.line && native.line.total, work: native.work, shown: native.shown, frames: native.frames, gap: native.gap }, rd: Object.assign({ js: line && line.total }, times), nativeProbe: native.probe, rdProbe: rdProbe() };
     r.picture = picOn() ? pictureCheck() : null;
-    if (BUDGET > 0 && drawn > BUDGET) state.over = true;
+    if (BUDGET > 0 && times.work > BUDGET) state.over = true;
   }
   if (Engine.jit) r.jit = Engine.jitStats();
   state.rows.push(r);
@@ -941,12 +984,12 @@ async function everyCase() {
     await open(c.name);
     const r = await runAll();
     const sum = (f) => r.rows.reduce((a, x) => a + (f(x) || 0), 0);
-    out.push({ name: c.name, steps: r.rows.filter((x) => !x.skipped).length, skipped: r.rows.filter((x) => x.skipped).length, same: r.rows.filter((x) => x.same).length, native: sum((x) => x.native.drawn), rd: sum((x) => x.rd.drawn), nativeFrames: sum((x) => x.native.frames), rdFrames: sum((x) => x.rd.frames), nativeGap: Math.max(0, ...r.rows.map((x) => x.native.gap || 0)), rdGap: Math.max(0, ...r.rows.map((x) => x.rd.gap || 0)), errors: r.errors.length });
+    out.push({ name: c.name, steps: r.rows.filter((x) => !x.skipped).length, skipped: r.rows.filter((x) => x.skipped).length, same: r.rows.filter((x) => x.same).length, native: sum((x) => (x.skipped ? 0 : x.native.work)), rd: sum((x) => x.rd.work), nativeShown: sum((x) => (x.skipped ? 0 : x.native.shown)), rdShown: sum((x) => x.rd.shown), nativeFrames: sum((x) => x.native.frames), rdFrames: sum((x) => x.rd.frames), nativeGap: Math.max(0, ...r.rows.map((x) => x.native.gap || 0)), rdGap: Math.max(0, ...r.rows.map((x) => x.rd.gap || 0)), errors: r.errors.length });
   }
   const div = $("summary");
   div.hidden = false;
-  div.innerHTML = "<h3>Every case</h3><div id=\"speedAll\" class=\"speed\"></div><table><thead><tr><th>Case</th><th>Same result</th><th>Browser, until drawn (ms)</th><th>RangerDOM, until drawn (ms)</th><th>Frames · longest gap, browser</th><th>Frames · longest gap, RangerDOM</th><th>Errors</th></tr></thead><tbody>" +
-    out.map((o) => `<tr><td>${o.name}</td><td>${o.same}/${o.steps}${o.skipped ? ` (${o.skipped} skipped)` : ""}</td><td>${fmt(o.native)}</td><td>${fmt(o.rd)}</td><td>${o.nativeFrames} · ${fmt(o.nativeGap)}</td><td>${o.rdFrames} · ${fmt(o.rdGap)}</td><td>${o.errors}</td></tr>`).join("") + "</tbody></table>";
+  div.innerHTML = "<h3>Every case</h3><div id=\"speedAll\" class=\"speed\"></div><table><thead><tr><th>Case</th><th>Same result</th><th>Browser, work (ms)</th><th>RangerDOM, work (ms)</th><th>Browser, shown (ms)</th><th>RangerDOM, shown (ms)</th><th>Frames · longest gap, browser</th><th>Frames · longest gap, RangerDOM</th><th>Errors</th></tr></thead><tbody>" +
+    out.map((o) => `<tr><td>${o.name}</td><td>${o.same}/${o.steps}${o.skipped ? ` (${o.skipped} skipped)` : ""}</td><td>${fmt(o.native)}</td><td>${fmt(o.rd)}</td><td>${fmt(o.nativeShown)}</td><td>${fmt(o.rdShown)}</td><td>${o.nativeFrames} · ${fmt(o.nativeGap)}</td><td>${o.rdFrames} · ${fmt(o.rdGap)}</td><td>${o.errors}</td></tr>`).join("") + "</tbody></table>";
   speedChart($("speedAll"), "every case", out.map((o) => ({ name: o.name, native: o.native, rd: o.skipped ? 0 : o.rd, note: o.skipped ? "steps skipped" : "" })));
   window.__pgEvery = out;
   return out;
