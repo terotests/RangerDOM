@@ -21,6 +21,10 @@
 ; `messages` (what the page asked of the host, JSON: open a URL, fetch one,
 ; console lines, errors) and `dueIn` (when to tick next).
 ;
+; What a realm costs before it has a page can be paid ahead: `setup` runs
+; its scripts, `saved` gives the result as text and `restore` makes another
+; realm from it.
+;
 ; The realm itself reaches nothing: no network, no files, no windows. What
 ; the page asks for comes out as messages, and the host decides.
 ; ==============================================================================
@@ -36,6 +40,8 @@ class DomRealm {
     def failed:int 0
     def errors:[string]
     def started:boolean false
+    ; the realm's own scripts have run (setup, restore)
+    def prepared:boolean false
     ; the inline scripts runInline ran (their element ids): runScripts
     ; leaves them out
     def ranEarly:[string]
@@ -106,10 +112,62 @@ class DomRealm {
 
     ; The page, before its scripts run.
     fn start:void (html:string url:string width:double height:double) {
+        this.setup()
+        this.open(html url width height)
+    }
+
+    ; The realm's own scripts, before any page is in it: most of what a new
+    ; realm costs (webapi.js is 1 MB of text). A host may run it ahead of
+    ; time, or restore a realm where it has run; it runs once. A host that
+    ; answers __hostSync sets its function and turns on what it reads for
+    ; the page (`__webdom.rhtml(true)`, rcss, rsx) between setup and open.
+    fn setup:void () {
+        if prepared {
+            return
+        }
         this.exec((DomScripts.prelude()))
         this.exec((DomScripts.webapi()))
         this.exec((DomScripts.host()))
-        this.exec(("__page(" + (DomRealm.quote(html)) + ", " + (DomRealm.quote(url)) + ")"))
+        prepared = true
+    }
+
+    ; The realm after `setup` as text, for `restore`; "" once it has a page, so
+    ; that no page's state goes into another's realm.
+    fn saved:string () {
+        if (started || (prepared == false)) {
+            return ""
+        }
+        return (engine.snapshot())
+    }
+
+    ; This realm prepared from the text another one's `saved` gave, in a
+    ; fraction of the time `setup` takes. False, and the realm as new,
+    ; when the text is not one this build of the engine reads. The engine
+    ; is a new one: what the host sets on it (vm.regs, its __hostSync
+    ; function) is set after this.
+    fn restore:boolean (text:string) {
+        if (started || ((strlen text) == 0)) {
+            return false
+        }
+        engine = (Engine.from_snapshot(text))
+        if ((strlen engine.error) > 0) {
+            engine = (Engine.new_())
+            prepared = false
+            return false
+        }
+        prepared = true
+        return true
+    }
+
+    ; The page, after setup.
+    fn open:void (html:string url:string width:double height:double) {
+        ; (the page's clock, performance.now, starts with the page, not when
+        ; the realm was made ready)
+        this.exec("__resume()")
+        ; (the markup set as a global string, not quoted into a script: the
+        ; lexer took 170 ms of yle.fi's 540 KB)
+        engine.set_string("__rdHtml" html)
+        this.exec(("__page(__rdHtml, " + (DomRealm.quote(url)) + "); __rdHtml = undefined"))
         this.exec(("__layout({viewport: [" + (to_string width) + ", " + (to_string height) + "]})"))
         this.exec("__installDefaults()")
         started = true

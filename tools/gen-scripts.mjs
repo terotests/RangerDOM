@@ -16,11 +16,16 @@ const SCRIPTS = [
 // a literal holds about 4 KB; the pieces are joined once at run time, so a
 // target with immutable strings does not copy the text once per line
 const lit = (s) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n").replace(/\r/g, "\\r").replace(/\t/g, "\\t") + '"';
+// the scripts' text is ASCII in the realm: a character outside it as its
+// \\u escape (they stand in strings, regular expressions and comments only).
+// An engine's snapshot writes an ASCII text as it is, any other code point
+// by code point: webapi.js's 140 such characters made it 3.4 MB, not 2.4
+const ascii = (s) => s.replace(/[^\x00-\x7e]/g, (c) => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 let out = "; SPDX-License-Identifier: MIT\n";
 out += "; GENERATED from js/*.js by tools/gen-scripts.mjs — do not edit.\n\n";
 out += "class DomScripts {\n";
 for (const [name, file] of SCRIPTS) {
-  const src = fs.readFileSync(path.join(ROOT, file), "utf8");
+  const src = ascii(fs.readFileSync(path.join(ROOT, file), "utf8"));
   out += `    sfn ${name}:string () {\n        def p:[string]\n`;
   let chunk = "";
   for (const line of src.split(/(?<=\n)/)) {
