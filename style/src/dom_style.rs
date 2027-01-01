@@ -42,6 +42,7 @@
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
 use crate::css_parse::CssParse;
+use crate::html_parse::HtmlParse;
 use crate::dom_tree::{is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
@@ -501,6 +502,13 @@ impl DomStyle {
         // the request, whatever characters it has)
         if request.starts_with("\u{1}SC\u{1}") {
             return CssParse::sheet(&request[4..]);
+        }
+        // (a page's markup, webapi.js rhtml)
+        if request.starts_with("\u{1}SHTML\u{1}") {
+            if request.len() < 8 {
+                return "html1".to_string();
+            }
+            return HtmlParse::parse(&request[7..8], &request[8..]);
         }
         self.call1(request)
     }
