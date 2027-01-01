@@ -258,6 +258,20 @@ class RealmTest {
         this.check(("settle: it is at its end (" + op + ")") (op == "1"))
     }
 
+    ; Keyframes that name one end or the middle only (Tailwind's spin and
+    ; pulse) go from and to the style's own value, its initial one when it
+    ; sets none; and a page that puts its own JSON.stringify in place (as
+    ; core-js does) is not asked for a render's text.
+    fn partKeyframes:void () {
+        def r:DomRealm (this.realm("<html><head><style>@keyframes spin{to{transform:rotate(360deg)}} @keyframes pulse{50%{opacity:.5}} .s{animation:spin 1000ms linear infinite} .p{animation:pulse 2000ms linear infinite}</style></head><body><i id=a class=s></i><i id=b class=p></i></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/part-keyframes.js"))))
+        this.check(("keyframes of one end or the middle (" + got + ")") (got == "rotate(0deg),1,rotate(90deg),0.875,rotate(252deg),0.65"))
+        r.exec("globalThis.__asked = 0; JSON.stringify = function () { __asked++; return '0' }")
+        def asked (r.eval("__render(); String(__asked)"))
+        this.check(("a page's own JSON.stringify is not asked by a render (" + asked + ")") (asked == "0"))
+    }
+
     ; A Promise polyfill that schedules with queueMicrotask (core-js's) in
     ; the global Promise's place: queueMicrotask, mutation observers and
     ; fetch do not go through it (queueMicrotask did, and each called the
@@ -472,6 +486,7 @@ class RealmTest {
         this.promisePolyfill()
         this.endlessAnimations()
         this.settling()
+        this.partKeyframes()
         this.parser()
         this.shadow()
         this.keptStyles()
