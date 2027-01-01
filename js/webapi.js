@@ -973,7 +973,7 @@
   // (AG Grid's theme: 25) read every rule of all of them again for each,
   // and a selector list's text once for each selector in it
   function sheetReach(sheet) {
-    var rules = sheet._rules || [];
+    var rules = sheet._lz ? sheet._lz.reach : sheet._rules || [];
     if (sheet._reach && sheet._reachOf === rules) return sheet._reach;
     var reach = 1, struct = 0, hover = 0, focus = 0, within = 0, has = 0, counted = 0, sib = [], last = null, hasSubj = {}, hasAll = false;
     var hasKeys = { cls: {}, id: {}, tag: {}, sibOn: false, sib: { cls: {}, id: {}, tag: {} } };
@@ -1073,56 +1073,92 @@
   }
   function featureIndex() {
     if (fxCache.gen === sheetGen) return fxCache.fx;
-    var fx = {}, sibs = [], styleRead = false, attrRead = {};
+    var to = { fx: {}, sibs: [], attrRead: {} }, lzs = [], i, j;
     var sheets = [ua()].concat(cascadeSheets(doc));
-    function entry(f) { return fx[f] || (fx[f] = { desc: [], sib: [] }); }
-    for (var i = 0; i < sheets.length; i++) {
+    for (i = 0; i < sheets.length; i++) {
+      // (a sheet kept in the host: its features' entries made when one is
+      // asked for, fxOf)
+      var lz = sheets[i]._lz;
+      if (lz) {
+        lzs.push(lz);
+        for (j = 0; j < lz.attrs.length; j++) if (lz.attrs[j].charAt(0) !== '#') to.attrRead['a:' + lz.attrs[j]] = true;
+        var ls = lzSibs(lz);
+        for (j = 0; j < ls.length; j++) to.sibs.push(ls[j]);
+        continue;
+      }
       var rules = sheets[i]._rules || [];
-      for (var j = 0; j < rules.length; j++) {
-        var sel = rules[j].sel;
-        if (!sel || !sel.parts) continue;
-        var parts = sel.parts, key = sel.key;
-        // (a selector that reads the style attribute, anywhere in it: an
-        // inline style change can then change what matches)
-        // (and every attribute any compound reads, the subject's too:
-        // attrRead, for the attributes that only drawing reads)
-        for (var ks = 0; ks < parts.length; ks++) { var fst = []; featuresOf(parts[ks].c, fst, false); for (var ns = 0; ns < fst.length; ns++) if (fst[ns].f.charAt(0) === 'a') { attrRead[fst[ns].f] = true; if (fst[ns].f === 'a:style') styleRead = true; } }
-        // every compound left of a + or ~, loose (its pseudo-classes left
-        // out): an element put in or taken out that can match one changes
-        // what the following siblings that fit the subject's key match
-        for (var k0 = 1; k0 < parts.length; k0++) {
-          var cb = parts[k0 - 1].comb;
-          if (cb !== '+' && cb !== '~') continue;
-          var rest0 = '';
-          for (var q0 = k0 - 2; q0 >= 0; q0--) rest0 += parts[q0].comb;
-          sibs.push({ comp: parts[k0].c.filter(function (x) { return x.t !== 'pseudo'; }), keys: rest0 ? '*' : key, deep: /[ >]/.test(rest0) });
-        }
-        for (var k = 1; k < parts.length; k++) {
-          var feats = [];
-          featuresOf(parts[k].c, feats, false);
-          if (!feats.length) continue;
-          // how compound k reaches the subject: the combinator right of it
-          // first (parts[k - 1].comb), then the rest
-          var first = parts[k - 1].comb, rest = '';
-          for (var q = k - 2; q >= 0; q--) rest += parts[q].comb;
-          for (var n = 0; n < feats.length; n++) {
-            if (feats[n].has) continue;
-            var ft = feats[n], comp = ft.s ? parts[k].c.filter(function (x) { return x !== ft.s; }) : null;
-            var e = entry(ft.f);
-            if (first === '+' || first === '~') {
-              var deep = /[ >]/.test(rest);
-              e.sib.push({ comp: comp, adj: first === '+' && !rest, keys: rest ? '*' : key, deep: deep });
-            } else {
-              // (`.a .b + .c`: the subject is a descendant's sibling, so a
-              // descendant: any of them)
-              e.desc.push({ comp: comp, keys: /[+~]/.test(rest) ? '*' : key });
-            }
-          }
+      for (j = 0; j < rules.length; j++) featureRule(rules[j].sel, to);
+    }
+    fxCache = { gen: sheetGen, fx: to.fx, sibs: to.sibs, styleRead: to.attrRead['a:style'] === true, attrRead: to.attrRead, lzs: lzs };
+    return to.fx;
+  }
+  // the entry of feature f, or undefined (after featureIndex)
+  function fxOf(f) {
+    var e = fxCache.fx[f], lzs = fxCache.lzs;
+    for (var i = 0; i < lzs.length; i++) {
+      var l = lzFeature(lzs[i], f);
+      if (l) e = e ? { desc: e.desc.concat(l.desc), sib: e.sib.concat(l.sib) } : l;
+    }
+    return e;
+  }
+  function lzFeature(lz, f) {
+    var e = lz.fx[f];
+    // (true: it has the feature, not asked for yet)
+    if (e !== true) return e;
+    var nos = lzCall(lz, 'f', f).split(','), to = { fx: {}, sibs: [], attrRead: {} };
+    lzRules(lz, nos);
+    for (var i = 0; i < nos.length; i++) featureRule(lzRule(lz, +nos[i]).sel, to);
+    return lz.fx[f] = to.fx[f];
+  }
+  function lzSibs(lz) {
+    if (!lz.sibE) {
+      var to = { fx: {}, sibs: [], attrRead: {} };
+      lzRules(lz, lz.sibs);
+      for (var i = 0; i < lz.sibs.length; i++) featureRule(lzRule(lz, lz.sibs[i]).sel, to);
+      lz.sibE = to.sibs;
+    }
+    return lz.sibE;
+  }
+  function featureRule(sel, to) {
+    if (!sel || !sel.parts) return;
+    var parts = sel.parts, key = sel.key;
+    // (a selector that reads the style attribute, anywhere in it: an
+    // inline style change can then change what matches)
+    // (and every attribute any compound reads, the subject's too:
+    // attrRead, for the attributes that only drawing reads)
+    for (var ks = 0; ks < parts.length; ks++) { var fst = []; featuresOf(parts[ks].c, fst, false); for (var ns = 0; ns < fst.length; ns++) if (fst[ns].f.charAt(0) === 'a') { to.attrRead[fst[ns].f] = true; } }
+    // every compound left of a + or ~, loose (its pseudo-classes left
+    // out): an element put in or taken out that can match one changes
+    // what the following siblings that fit the subject's key match
+    for (var k0 = 1; k0 < parts.length; k0++) {
+      var cb = parts[k0 - 1].comb;
+      if (cb !== '+' && cb !== '~') continue;
+      var rest0 = '';
+      for (var q0 = k0 - 2; q0 >= 0; q0--) rest0 += parts[q0].comb;
+      to.sibs.push({ comp: parts[k0].c.filter(function (x) { return x.t !== 'pseudo'; }), keys: rest0 ? '*' : key, deep: /[ >]/.test(rest0) });
+    }
+    for (var k = 1; k < parts.length; k++) {
+      var feats = [];
+      featuresOf(parts[k].c, feats, false);
+      if (!feats.length) continue;
+      // how compound k reaches the subject: the combinator right of it
+      // first (parts[k - 1].comb), then the rest
+      var first = parts[k - 1].comb, rest = '';
+      for (var q = k - 2; q >= 0; q--) rest += parts[q].comb;
+      for (var n = 0; n < feats.length; n++) {
+        if (feats[n].has) continue;
+        var ft = feats[n], comp = ft.s ? parts[k].c.filter(function (x) { return x !== ft.s; }) : null;
+        var e = to.fx[ft.f] || (to.fx[ft.f] = { desc: [], sib: [] });
+        if (first === '+' || first === '~') {
+          var deep = /[ >]/.test(rest);
+          e.sib.push({ comp: comp, adj: first === '+' && !rest, keys: rest ? '*' : key, deep: deep });
+        } else {
+          // (`.a .b + .c`: the subject is a descendant's sibling, so a
+          // descendant: any of them)
+          e.desc.push({ comp: comp, keys: /[+~]/.test(rest) ? '*' : key });
         }
       }
     }
-    fxCache = { gen: sheetGen, fx: fx, sibs: sibs, styleRead: styleRead, attrRead: attrRead };
-    return fx;
   }
   // an attribute's value by its stored name (class, id, style: the same in
   // every namespace), without getAttribute's normalising
@@ -1219,10 +1255,13 @@
     var fx = featureIndex(), desc = [], sib = [];
     for (var i = 0; i < fs.length; i++) {
       if (fs[i] === 'state') {
-        for (var f in fx) if (f.slice(0, 2) === 'p:' && STATE_PC.test(f.slice(2))) { desc = desc.concat(fx[f].desc); sib = sib.concat(fx[f].sib); }
+        var sf = {}, f, fe;
+        for (f in fx) sf[f] = 1;
+        for (var z = 0; z < fxCache.lzs.length; z++) for (f in fxCache.lzs[z].fx) sf[f] = 1;
+        for (f in sf) if (f.slice(0, 2) === 'p:' && STATE_PC.test(f.slice(2)) && (fe = fxOf(f))) { desc = desc.concat(fe.desc); sib = sib.concat(fe.sib); }
         continue;
       }
-      var e = fx[fs[i]];
+      var e = fxOf(fs[i]);
       if (e) { desc = desc.concat(e.desc); sib = sib.concat(e.sib); }
     }
     var keys = null;
@@ -7757,8 +7796,27 @@
     constructor(cond, rules) { super(4, ''); this.conditionText = cond; this.media = { mediaText: cond, length: 1 }; this.cssRules = rules; }
   }
   class CSSStyleSheet {
-    constructor(owner) { var opts = owner && !(owner instanceof Node) ? owner : null; if (opts) owner = null; this._opts = opts; this.ownerNode = owner || null; this.cssRules = []; this._disabled = false; this.href = null; this.type = 'text/css'; this.title = null; this.media = { mediaText: '', length: 0 }; this._rules = []; this._order = sheetOrder++; if (opts) { if (opts.media) this.media = typeof opts.media === 'string' ? opts.media : opts.media.mediaText || ''; if (opts.disabled) this._disabled = true; } }
+    constructor(owner) { var opts = owner && !(owner instanceof Node) ? owner : null; if (opts) owner = null; this._opts = opts; this.ownerNode = owner || null; this._lz = null; this.cssRules = []; this._disabled = false; this.href = null; this.type = 'text/css'; this.title = null; this.media = { mediaText: '', length: 0 }; this._rules = []; this._order = sheetOrder++; if (opts) { if (opts.media) this.media = typeof opts.media === 'string' ? opts.media : opts.media.mediaText || ''; if (opts.disabled) this._disabled = true; } }
     get rules() { return this.cssRules; }
+    // (a sheet that stays in the host, lzSheet: its rules are made when
+    // something reads them all)
+    get cssRules() { if (this._lz && !this._lz.full) lzFull(this); return this._cr; }
+    set cssRules(v) { this._cr = v; }
+    // (text read into the sheet: kept in the host when it can be)
+    _load(text) {
+      var lz = rcssWhole && text.length >= LZ_ENOUGH ? lzRead(text) : null;
+      if (!lz) { this._lz = null; this.cssRules = parseSheetText(text, this).cssRules; this._rebuild(); return; }
+      if (lz.imports) this._imports = (this._imports || []).concat(lz.imports);
+      this._text = null; this._dirty = false; this._cr = []; this.__rules = null; this.__index = null; this.__pindex = null;
+      this._lz = lz;
+      if (lz.pseudo) this.__pseudo = true;
+      if (lz.backdrop) this.__backdrop = true;
+      if (!sheetQuiet) changed();
+    }
+    // the rules' count, and what stands for them as they are now (not
+    // made for it)
+    get _count() { return this._lz ? this._lz.n : this._rules.length; }
+    get _as() { this._clean(); return this._lz || this._index; }
     // (a sheet switched off or on restyles the page, CSSOM 6.1)
     get disabled() { return this._disabled; }
     set disabled(v) { v = !!v; if (v !== this._disabled) { this._disabled = v; changed(); } }
@@ -7773,22 +7831,26 @@
     deleteRule(index) { this.cssRules.splice(index, 1); this._later(); }
     addRule(sel, body, index) { return this.insertRule(sel + '{' + body + '}', index === undefined ? this.cssRules.length : index); }
     removeRule(i) { this.deleteRule(i); }
-    replaceSync(text) { var tmp = parseSheetText(String(text), this); this.cssRules = tmp.cssRules; this._rebuild(); }
+    replaceSync(text) { var tmp = parseSheetText(String(text), this); this._lz = null; this.cssRules = tmp.cssRules; this._rebuild(); }
     replace(text) { this.replaceSync(text); return Promise.resolve(this); }
     // (a CSS-in-JS library adds its rules one by one, each where its group
     // is: the rules are read and indexed again when they are next used, not
     // for each; a rebuild for each made a page's 2 000 rules take seconds)
-    _later() { this._dirty = true; if (!sheetQuiet) changed(); }
-    _flush() { if (this._dirty) { this._dirty = false; var q = sheetQuiet; sheetQuiet = true; try { this._rebuild(); } finally { sheetQuiet = q; } } }
+    _later() {
+      if (this._lz) { if (!this._lz.full) lzFull(this); this._lz = null; }
+      this._dirty = true; if (!sheetQuiet) changed();
+    }
+    _flush() { if (this._dirty) { this._dirty = false; var q = sheetQuiet; sheetQuiet = true; try { this._rebuild(); } finally { sheetQuiet = q; } } if (this._lz && !this._lz.full) lzFull(this); }
+    _clean() { if (this._dirty) this._flush(); }
     get _rules() { this._flush(); return this.__rules; }
     set _rules(v) { this.__rules = v; }
     get _index() { this._flush(); return this.__index; }
     set _index(v) { this.__index = v; }
     get _pindex() { this._flush(); return this.__pindex; }
     set _pindex(v) { this.__pindex = v; }
-    get _pseudo() { this._flush(); return this.__pseudo; }
+    get _pseudo() { this._clean(); return this.__pseudo; }
     set _pseudo(v) { this.__pseudo = v; }
-    get _backdrop() { this._flush(); return this.__backdrop; }
+    get _backdrop() { this._clean(); return this.__backdrop; }
     set _backdrop(v) { this.__backdrop = v; }
     _collect(top) {
       var self = this;
@@ -7798,9 +7860,15 @@
           if (r.type === 1) {
             var list;
             // (parsed by CssParse with the sheet, rcssSheet)
-            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; }
+            var src = null;
+            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; src = r._rsK || null; }
             else { try { list = parseSelectorList(r.selectorText); } catch (e) { continue; } }
-            for (var k = 0; k < list.length; k++) self._rules.push({ sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText });
+            for (var k = 0; k < list.length; k++) {
+              var ru = { sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText };
+              // (the host's own copy of the selector: rsxSheet)
+              if (src) { ru.src = src; ru.sn = r._rsN + k; }
+              self._rules.push(ru);
+            }
           } else if (r.type === 4) add(r.cssRules, media ? media + ' and ' + r.conditionText : r.conditionText);
           else if (r.type === 12 && r._ok) add(r.cssRules, media);
           else if (r._layer) add(r.cssRules, media);
@@ -7809,6 +7877,7 @@
     }
     _rebuild() {
       this._dirty = false;
+      if (this._lz) { var cr = this.cssRules; this._lz = null; this._cr = cr; }
       // (rules changed after the host gave the text: no longer shared, __addStyle)
       this._text = null;
       this._rules = [];
@@ -7828,16 +7897,24 @@
   var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
   function rcssSheet(css, sheet) {
     var t0 = Date.now(), ans;
-    try { ans = __hostSync('\u0001S\u0001C\u0001' + css); } catch (e) { return null; }
+    // (K: the host keeps the selectors, for its matching: rsxSheet. Also
+    // when rsx is off and may come on later in the page, rcssKeep)
+    try { ans = __hostSync('\u0001S\u0001' + (rcssKeeps() ? 'K' : 'C') + '\u0001' + css); } catch (e) { return null; }
     if (typeof ans !== 'string' || ans.charAt(0) !== '[') return null;
-    var rules = [], arr = JSON.parse(ans);
+    var rules = [], arr = JSON.parse(ans), last = arr.length ? arr[arr.length - 1] : null;
+    rcssSrc = null; rcssAt = 0;
+    if (last && last[0] === 7) { arr.pop(); rcssSrc = { key: last[1], asks: last[2], lost: rsxLostN }; }
     rcssBuild(arr, rules, sheet);
+    rcssSrc = null;
     rcssN.sheets++; rcssN.bytes += css.length; rcssN.ms += Date.now() - t0;
     return rules;
   }
   // the rules of CssParse's answer (css_parse.rs says what each is) as
   // parseRulesInto makes them; a style rule keeps its parsed selectors
   // (_rs) for _collect
+  // (rcssSrc: the host's key for the sheet, rcssAt: the next selector's
+  // number in it)
+  var rcssSrc = null, rcssAt = 0, rcssKeep = false;
   function rcssBuild(a, rules, sheet) {
     for (var i = 0; i < a.length; i++) {
       var x = a[i], t = x[0];
@@ -7846,6 +7923,7 @@
         for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
         var r = new CSSStyleRule(x[1], decls);
         r.parentStyleSheet = sheet; r._rs = x[3]; r._rsT = x[1];
+        if (rcssSrc && x[3]) { r._rsK = rcssSrc; r._rsN = rcssAt; rcssAt += x[3].length; }
         rules.push(r);
       } else if (t === 4) {
         var sub = [];
@@ -7868,16 +7946,151 @@
       } else if (t === 3) {
         var pr = new CSSRule(0, x[1]);
         pr.name = x[2]; pr.syntax = x[3]; pr.inherits = x[4]; pr.initialValue = x[5];
-        if (x[6] === 1) registerProp(x[2], x[4], x[5], false);
+        if (x[6] === 1 && !lzMaking) registerProp(x[2], x[4], x[5], false);
         rules.push(pr);
       } else if (t === 5) {
         var other = new CSSRule(x[1], x[2]);
         other.name = x[3];
         rules.push(other);
       } else if (t === 6) {
-        if (sheet) (sheet._imports || (sheet._imports = [])).push(x[1]);
+        if (sheet && !lzMaking) (sheet._imports || (sheet._imports = [])).push(x[1]);
       }
     }
+  }
+  function rcssKeeps() { return rsxOn || rxAuto || rcssKeep; }
+  // ---- a large sheet that stays in the host (KeptSheet, style/
+  // css_keep.rs): webapi.js gets a summary of it (L: how many rules, the
+  // attributes its selectors read, its media queries, its @-rules, what
+  // sheetReach reads), a rule when an element matches it (g), and all of
+  // them only when something reads them (a script its cssRules, webapi.js's
+  // own matching its index). reui.io's 30000 rules were 13 MB of JSON and
+  // as many objects at its start, of which the page's elements match few.
+  // Used when the host matches the page's rules, now or later
+  // (rcssKeeps); a host without it answers "-" or nothing. A rule is
+  // numbered by its order.
+  var LZ_ENOUGH = 20000, rcssWhole = true, lzMaking = false, lzN = { sheets: 0, rules: 0, asked: 0, full: 0 };
+  function lzRead(text) {
+    if (!rcssOn || rcssCheckOn || !rcssKeeps()) return null;
+    var t0 = Date.now(), o = lzAsk(text);
+    if (!o) return null;
+    var lz = { key: o.key, lost: rsxLostN, css: text, n: o.n, attrs: o.attrs, has: o.has, media: o.media, ask: o.ask, asks: o.asks, sibs: o.sibs, plain: o.plain, pseudo: o.pseudo, backdrop: o.backdrop, reach: null, others: [], imports: null, rules: [], full: null, hx: null, rec: null, fx: Object.create(null), sibE: null };
+    for (var fi = 0; fi < o.feats.length; fi++) lz.fx[o.feats[fi]] = true;
+    lz.reach = o.reach.map(function (x) { return new LzReach(lz, x); });
+    var im = { _imports: null };
+    rcssSrc = null;
+    rcssBuild(o.others, lz.others, im);
+    lz.imports = im._imports;
+    lzN.sheets++; rcssN.sheets++; rcssN.bytes += text.length; rcssN.ms += Date.now() - t0;
+    return lz;
+  }
+  function lzAsk(text) {
+    var ans;
+    try { ans = __hostSync('\u0001S\u0001L\u0001' + text); } catch (e) { return null; }
+    return typeof ans === 'string' && ans.charAt(0) === '{' ? JSON.parse(ans) : null;
+  }
+  // (the host does not have the sheet any more, or a new host never had:
+  // read again, the same text gives the same numbers)
+  function lzAgain(lz) {
+    var o = lzAsk(lz.css);
+    if (!o || o.n !== lz.n) throw new Error('the host lost a style sheet');
+    lz.key = o.key; lz.lost = rsxLostN;
+  }
+  function lzCall(lz, op, arg) {
+    for (var t = 0; ; t++) {
+      var ans = __hostSync('\u0001S\u0001' + op + '\u0001' + lz.key + '\u0001' + arg);
+      if (typeof ans === 'string' && ans !== '!') return ans;
+      if (t) throw new Error('the host lost a style sheet');
+      lzAgain(lz);
+    }
+  }
+  // the sheet's rules nos (numbers), made in one request
+  function lzRules(lz, nos) {
+    var need = [], i;
+    if (!lz.full) for (i = 0; i < nos.length; i++) if (lz.rules[nos[i]] === undefined) need.push(nos[i]);
+    if (!need.length) return;
+    lzN.asked++; lzN.rules += need.length;
+    var l = JSON.parse(lzCall(lz, 'g', need.join(',')));
+    for (i = 0; i < l.length; i++) {
+      var x = l[i], d = x[2], decls = [];
+      for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
+      lz.rules[x[0]] = { sel: x[3], decls: decls, media: x[4], text: x[1], order: x[0], _multi: x[5] === 1 };
+    }
+  }
+  function lzRule(lz, no) {
+    if (lz.rules[no] === undefined && lz.full) return lz.full[no];
+    lzRules(lz, [no]);
+    return lz.rules[no];
+  }
+  // all the rules made, as _load would have without the host keeping them
+  // (the sheet is the same one: nothing is styled again)
+  function lzFull(sheet) {
+    var lz = sheet._lz, rules, sv = lzMaking;
+    lzN.full++;
+    lz.full = [];
+    lzMaking = true;
+    try {
+      rules = parseSheetText(lz.css, sheet).cssRules;
+      sheet._cr = rules;
+      sheet.__rules = [];
+      sheet._collect(rules);
+      indexSheet(sheet);
+    } finally { lzMaking = sv; }
+    lz.full = sheet.__rules;
+  }
+  // (the oracle, __webdom.rcssWholeCheck: each <link>'s sheet read both
+  // ways, kept in the host and made whole, and what webapi.js asks of it
+  // compared: {rules, bad})
+  function lzCheck() {
+    var bad = [], tot = 0, q = sheetQuiet, kp = rcssKeep, en = LZ_ENOUGH, wh = rcssWhole;
+    function canon(x) { return JSON.stringify(x, function (k, v) { if (!v || typeof v !== 'object' || Array.isArray(v)) return v; var o = {}; Object.keys(v).sort().forEach(function (n) { o[n] = v[n]; }); return o; }); }
+    function diff(what, a, b) {
+      if (a === b || bad.length >= 20) return;
+      var k = 0;
+      while (k < a.length && a.charCodeAt(k) === b.charCodeAt(k)) k++;
+      bad.push({ what: what, at: k, host: a.slice(Math.max(0, k - 80), k + 120), js: b.slice(Math.max(0, k - 80), k + 120) });
+    }
+    function one(r) { return canon([r.sel, r.decls, r.media, r.text, r.order, !!r._multi]); }
+    function atRules(l, out) { l.forEach(function (r) { if (r.type === 1) return; if (r.cssRules) atRules(r.cssRules, out); else out.push(r.cssText); }); return out; }
+    sheetQuiet = 1; rcssKeep = true; LZ_ENOUGH = 0;
+    try {
+      for (var i = 0; i < linkSheets.length; i++) {
+        var css = linkSheets[i]._lz ? linkSheets[i]._lz.css : linkSheets[i]._text;
+        if (!css) continue;
+        var h = new CSSStyleSheet(null), j = new CSSStyleSheet(null), to = { fx: {}, sibs: [], attrRead: {} }, nos = [], k;
+        rcssWhole = true; h._load(css);
+        rcssWhole = false; j._load(css);
+        var lz = h._lz, rl = j._rules;
+        if (!lz) { bad.push({ what: 'not kept: sheet ' + i }); continue; }
+        tot += rl.length;
+        diff('rules of sheet ' + i, String(lz.n), String(rl.length));
+        if (lz.n !== rl.length) continue;
+        diff('sheetReach', canon(sheetReach(h)), canon(sheetReach(j)));
+        for (k = 0; k < rl.length; k++) { featureRule(rl[k].sel, to); nos.push(k); }
+        diff('sibs', canon(lzSibs(lz)), canon(to.sibs));
+        diff('features', Object.keys(lz.fx).sort().join(), Object.keys(to.fx).sort().join());
+        for (var f in to.fx) diff('feature ' + f, canon(lzFeature(lz, f)), canon(to.fx[f]));
+        diff('selAttrsOf', lz.attrs.slice().sort().join(), Object.keys(selAttrsOf({ list: [j] })).sort().join());
+        lzRules(lz, nos);
+        for (k = 0; k < rl.length; k++) diff('rule ' + k, one(lz.rules[k]), one(rl[k]));
+        diff('pseudo', [!!h._pseudo, !!h._backdrop].join(), [!!j._pseudo, !!j._backdrop].join());
+        diff('plain', String(!!lz.plain), String(plainRules(j.cssRules)));
+        diff('at-rules', canon(atRules(lz.others, [])), canon(atRules(j.cssRules, [])));
+        diff('imports', canon(h._imports || null), canon(j._imports || null));
+        diff('cssRules', rcssDump(h.cssRules, true), rcssDump(j.cssRules, true));
+      }
+    } finally { sheetQuiet = q; rcssKeep = kp; LZ_ENOUGH = en; rcssWhole = wh; }
+    return JSON.stringify({ rules: tot, bad: bad });
+  }
+  // what sheetReach reads of a rule (KeptSheet reached)
+  class LzReach {
+    constructor(lz, x) { this.lz = lz; this.text = x[0]; this.no = x[1]; this.keys = x[2]; }
+    get sel() { return this.no === undefined ? null : lzRule(this.lz, this.no).sel; }
+  }
+  // each media query's answer now
+  function lzBits(lz) {
+    var t = '';
+    for (var i = 0; i < lz.media.length; i++) t += mediaMatches(lz.media[i]) ? '1' : '0';
+    return t;
   }
   // (rcssCheck: the rules as text to compare; rust: the selectors are the
   // ones CssParse gave)
@@ -8239,7 +8452,7 @@
     function take(sh) {
       if (!sh) return true;
       if (sh.disabled) return true;
-      if (!plainRules(sh.cssRules)) return false;
+      if (sh._lz ? !sh._lz.plain : !plainRules(sh.cssRules)) return false;
       for (var k in sh._index) { if (k === '*') return false; keys[k] = 1; any = true; }
       // (a pseudo-element's rules by the keys of their elements: Radix
       // Select's `[data-radix-select-viewport]::-webkit-scrollbar`)
@@ -8277,6 +8490,7 @@
   // the index keys of a rule's subject (as indexSheet files it), null for
   // one with none
   function ruleKeys(r) {
+    if (r instanceof LzReach) return r.keys && r.keys.length ? r.keys : null;
     var k = r.sel && r.sel.key;
     if (!k) return null;
     if (k !== '*') return [k];
@@ -8302,12 +8516,11 @@
   function sheetOfStyle(el) {
     if (el._sheet && el._sheetText === el.textContent) return el._sheet;
     var s = el._sheet || new CSSStyleSheet(el);
-    s.cssRules = parseSheetText(el.textContent, s).cssRules;
     // (the change that gave it this text has been told: its coming, its
     // text, styleSheetChanged. Told again here, in the middle of a cascade
     // that asked for the sheets, every style found so far was thrown away.)
     sheetQuiet++;
-    try { s._rebuild(); } finally { sheetQuiet--; }
+    try { s._load(el.textContent); } finally { sheetQuiet--; }
     el._sheet = s;
     el._sheetText = el.textContent;
     return s;
@@ -8638,7 +8851,7 @@
   function ruleSetOf(list, have) {
     if (have && have.list.length === list.length) {
       var same = true;
-      for (var q = 0; q < list.length && same; q++) same = have.list[q] === list[q] && have.of[q] === list[q]._index;
+      for (var q = 0; q < list.length && same; q++) same = have.list[q] === list[q] && have.of[q] === list[q]._as;
       if (same) return have;
     }
     // (another scope's set of the same sheets: its index is this one's
@@ -8648,33 +8861,43 @@
       var o = sigSets[g];
       if (o.list.length !== list.length) continue;
       var eq = true;
-      for (var q2 = 0; q2 < list.length && eq; q2++) eq = o.list[q2] === list[q2] && o.of[q2] === list[q2]._index;
+      for (var q2 = 0; q2 < list.length && eq; q2++) eq = o.list[q2] === list[q2] && o.of[q2] === list[q2]._as;
       if (!eq) continue;
-      var sh = { list: o.list, of: o.of, idx: o.idx, pidx: o.pidx, _sc: o._sc, _sa: o._sa, _base: o };
+      var sh = new RuleSet(o.list, o.of, o);
       sigSets.push(sh); if (sigSets.length > 8) sigSets.shift();
       return sh;
     }
-    var rs = { list: list.slice(), of: [], idx: Object.create(null), pidx: Object.create(null), _sc: new Map(), _sa: null };
+    var of = [];
+    for (var s = 0; s < list.length; s++) of.push(list[s]._as);
+    var rs = new RuleSet(list.slice(), of, null);
     sigSets.push(rs); if (sigSets.length > 8) sigSets.shift();
-    var build = ++ruleSetBuild;
-    function merge(from, into, s, sheet) {
-      for (var k in from) {
-        var l = from[k], to = into[k] || (into[k] = []);
-        for (var i = 0; i < l.length; i++) {
-          var r = l[i];
-          // (a rule under several keys: one entry, taken once per element)
-          if (r._wb !== build || r._ws !== s) { r._wb = build; r._ws = s; r._w = { r: r, sheet: s, ua: !!sheet._ua, sh: sheet, multi: !!r._multi, cs: 0 }; }
-          to.push(r._w);
+    return rs;
+  }
+  class RuleSet {
+    constructor(list, of, base) { this.list = list; this.of = of; this._sc = base ? base._sc : new Map(); this._sa = base ? base._sa : null; this._base = base; this._idx = null; this._pidx = null; }
+    // (the index, made when webapi.js itself matches: with the rules
+    // matched by the host most pages never read it)
+    get idx() { if (this._base) return this._base.idx; if (!this._idx) this._make(); return this._idx; }
+    get pidx() { if (this._base) return this._base.pidx; if (!this._idx) this._make(); return this._pidx; }
+    _make() {
+      var idx = this._idx = Object.create(null), pidx = this._pidx = Object.create(null), list = this.list, build = ++ruleSetBuild;
+      function merge(from, into, s, sheet) {
+        for (var k in from) {
+          var l = from[k], to = into[k] || (into[k] = []);
+          for (var i = 0; i < l.length; i++) {
+            var r = l[i];
+            // (a rule under several keys: one entry, taken once per element)
+            if (r._wb !== build || r._ws !== s) { r._wb = build; r._ws = s; r._w = { r: r, sheet: s, ua: !!sheet._ua, sh: sheet, multi: !!r._multi, cs: 0 }; }
+            to.push(r._w);
+          }
         }
       }
+      for (var s = 0; s < list.length; s++) {
+        var sheet = list[s];
+        if (sheet._index) merge(sheet._index, idx, s, sheet);
+        if (sheet._pindex) for (var pn in sheet._pindex) merge(sheet._pindex[pn], pidx[pn] || (pidx[pn] = Object.create(null)), s, sheet);
+      }
     }
-    for (var s = 0; s < list.length; s++) {
-      var sheet = list[s];
-      rs.of.push(sheet._index);
-      if (sheet._index) merge(sheet._index, rs.idx, s, sheet);
-      if (sheet._pindex) for (var pn in sheet._pindex) merge(sheet._pindex[pn], rs.pidx[pn] || (rs.pidx[pn] = Object.create(null)), s, sheet);
-    }
-    return rs;
   }
   var docRuleSet = { gen: -1, d: null, rs: null };
   function scopeRuleSet(d, esr) {
@@ -8762,9 +8985,10 @@
         for (var q = 0; q < c.length; q++) { if (c[q].t === 'attr') names[c[q].n] = 1; else if (c[q].t === 'id') names['#' + String(c[q].v).toLowerCase()] = 1; else if (c[q].list) ofList(c[q].list); }
       }
     }
-    function ofIdx(idx) { for (var key in idx) { var l = idx[key]; for (var i = 0; i < l.length; i++) ofSel(l[i].r.sel); } }
-    ofIdx(rs.idx);
-    for (var pn in rs.pidx) ofIdx(rs.pidx[pn]);
+    for (var s = 0; s < rs.list.length; s++) {
+      var sh = rs.list[s], lz = sh._lz, l = lz ? lz.attrs : sh._rules;
+      for (var i = 0; i < l.length; i++) if (lz) names[l[i]] = 1; else ofSel(l[i].sel);
+    }
     return names;
   }
   // An element's signature in a rule set: a number that two elements share
@@ -8958,7 +9182,11 @@
   // the page again, from the start (a new document, a new host, more
   // attribute values to send)
   var rsxSel = new Map(), rsxSelSt = [], rsxSelSib = [], rsxHostN = 0;
-  function rsxStart() {
+  // (lost: the host answered that it does not have what it was told, so
+  // the sheets it read may be gone as well: their selectors are sent)
+  var rsxLostN = 0;
+  function rsxStart(lost) {
+    if (lost) rsxLostN++;
     rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession)];
     rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxSelSib = []; rsxStruct = false; rsxHostN++;
   }
@@ -8980,24 +9208,26 @@
       if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
       return;
     }
-    var nos = [], recs = [], base = 0, st = false, sib = false, ch = [];
+    var nos = [], recs = [], base = 0, st = false, sib = false, ch = [], lzm = [], lbs = [];
     for (var s = 0; s < rs.list.length; s++) {
       var rec = rsxSheet(rs.list[s]);
       if (!rec) continue;
       // (its media queries answered for another viewport)
-      if (rec.vw !== viewport.w || rec.vh !== viewport.h) for (var m = 0; m < rec.mr.length; m++) { var mi = rec.mr[m], mf = rsxFlagOf(rec.rl[mi], rec.sheet, rec.pes[mi]); if (mf !== rec.flags[mi]) ch.push(base + mi, mf); }
+      if (rec.lz) { var lb = lzBits(rec.lz); if (lb !== rec.bits) lzm.push('D\u0001' + base + '\u0001' + rec.lz.key + '\u0001' + lb); lbs[s] = lb; } else if (rec.vw !== viewport.w || rec.vh !== viewport.h) for (var m = 0; m < rec.mr.length; m++) { var mi = rec.mr[m], mf = rsxFlagOf(rec.rl[mi], rec.sheet, rec.pes[mi]); if (mf !== rec.flags[mi]) ch.push(base + mi, mf); }
       nos.push(rec.no); recs.push({ rec: rec, base: base, s: s });
-      base += rec.rl.length;
+      base += rec.n;
       if (rec.st) st = true;
       if (rec.sib) sib = true;
     }
     rs._rxRec = recs; rs._rxN = base; rs._rxW = []; rs._rxF = Object.create(null); rs._rxH = new Map(); rs._rxSt = st; rs._rxSib = sib;
+    rs._rxB = lbs;
     for (var ci = 0; ci < ch.length; ci += 2) rs._rxF[ch[ci]] = ch[ci + 1];
     rs._rxn = ++rsxSetN;
     rsxN.rules++;
     rs._rxVW = viewport.w; rs._rxVH = viewport.h;
     rsxOps.push('l\u0001' + rs._rxn + '\u0001' + nos.join(','));
     if (ch.length) rsxOps.push('F\u0001' + ch.join(','));
+    for (var di = 0; di < lzm.length; di++) rsxOps.push(lzm[di]);
     rs._rxS = rsxHostN; rs._rxD = rxOn;
     rsxUse(rs, st);
   }
@@ -9007,11 +9237,13 @@
   // the sheet's order, which the cascade orders rules of one specificity by.
   var rsxSheetN = 0;
   function rsxSheet(sheet) {
+    sheet._clean();
+    if (sheet._lz) return lzTell(sheet, sheet._lz);
     var index = sheet._index, pindex = sheet._pindex;
     if (!index && !pindex) return null;
     var key = index || pindex, rec = key._rxRec;
     if (rec && rec.host === rsxHostN && rec.decls === rxOn && rec.pindex === pindex && rec.ua === !!sheet._ua) return rec;
-    var by = [], rl = [], pes = [], sels = [], flags = [], dup = null, pn, i;
+    var by = [], rl = [], pes = [], sels = [], flags = [], dup = null, run = null, pn, i;
     function take(from, pe) {
       for (var k in from) {
         var l = from[k];
@@ -9028,12 +9260,20 @@
       rl.push(by[i]);
       if (dup) for (var dj = 0; dj < dup.length; dj++) if (dup[dj].order === i) rl.push(dup[dj]);
     }
-    rec = { host: rsxHostN, decls: rxOn, pindex: pindex, ua: !!sheet._ua, sheet: sheet, no: ++rsxSheetN, rl: rl, pes: pes, flags: flags, mr: [], vw: viewport.w, vh: viewport.h, st: false, sib: false };
+    rec = { host: rsxHostN, decls: rxOn, pindex: pindex, ua: !!sheet._ua, sheet: sheet, lz: null, no: ++rsxSheetN, n: rl.length, rl: rl, pes: pes, flags: flags, mr: [], vw: viewport.w, vh: viewport.h, st: false, sib: false };
     for (i = 0; i < rl.length; i++) {
       var r = rl[i], sl = r.sel, no = rsxSel.get(sl);
       r._rxi = i;
       // (each selector sent once a session, then named by its number)
-      if (no === undefined) {
+      if (no === undefined && r.src && r.src.lost === rsxLostN) {
+        // (one the host read itself, in a sheet it keeps: a run of them
+        // named by their places in it)
+        var asks = r.src.asks.charCodeAt(r.sn) - 48;
+        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push((asks & 1) !== 0); rsxSelSib.push((asks & 2) !== 0);
+        if (asks & 4) rsxHasNeeds(sl);
+        if (run && run.src === r.src && run.sn + run.n === r.sn && run.no + run.n === no) run.n++;
+        else { if (run) tellRun(); run = { src: r.src, no: no, sn: r.sn, n: 1 }; }
+      } else if (no === undefined) {
         var t = JSON.stringify(sl);
         no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t)); rsxSelSib.push(RSX_SIB.test(t));
         rsxOps.push('S\u0001' + no + '\u0001' + t);
@@ -9044,19 +9284,39 @@
       if (r.media) rec.mr.push(i);
       sels.push(no); pes.push(r._rxPe); flags.push(rsxFlagOf(r, sheet, r._rxPe));
     }
+    if (run) tellRun();
+    function tellRun() { rsxOps.push('n\u0001' + run.no + '\u0001' + run.src.key + '\u0001' + run.sn + '\u0001' + run.n); }
     function places(from, pre) {
-      var out = '';
+      // (joined once: a string grown key by key was copied at each of
+      // Tailwind's 30000)
+      var out = [];
       for (var k in from) {
-        var l = from[k], t = '';
-        for (var i = 0; i < l.length; i++) t += (i ? ',' : '') + l[i]._rxi;
-        out += (out ? '\u0003' : '') + pre + rsxClean(k) + '\u0002' + t;
+        var l = from[k], t = '' + l[0]._rxi;
+        for (var i = 1; i < l.length; i++) t += ',' + l[i]._rxi;
+        out.push(pre + rsxClean(k) + '\u0002' + t);
       }
-      return out;
+      return out.join('\u0003');
     }
     var ix = index ? places(index, '') : '', px = '';
     if (pindex) for (pn in pindex) { var pt = places(pindex[pn], pn + '\u0002'); if (pt) px += (px ? '\u0003' : '') + pt; }
     rsxOps.push('s\u0001' + rec.no + '\u0001' + sels.join(',') + '\u0001' + flags.join(',') + '\u0001' + (rec.ua ? '1' : '') + '\u0001' + (rxOn ? rxDecls(rl) : '') + '\u0001' + ix + '\u0001' + px);
     Object.defineProperty(key, '_rxRec', { value: rec, enumerable: false, configurable: true, writable: true });
+    return rec;
+  }
+  // a sheet the host keeps (t): its rules are there, webapi.js says which
+  // media queries hold and expands the shorthands that are its own to read
+  function lzTell(sheet, lz) {
+    var rec = lz.rec;
+    if (rec && rec.host === rsxHostN && rec.decls === rxOn && rec.ua === !!sheet._ua) return rec;
+    if (lz.lost !== rsxLostN) lzAgain(lz);
+    if (rxOn && lz.hx === null) {
+      var ds = [];
+      for (var i = 0; i < lz.ask.length; i += 2) ds.push({ decls: [{ name: lz.ask[i], value: lz.ask[i + 1], important: false }] });
+      lz.hx = rxDecls(ds);
+    }
+    rec = lz.rec = { host: rsxHostN, decls: rxOn, pindex: null, ua: !!sheet._ua, sheet: sheet, lz: lz, no: ++rsxSheetN, n: lz.n, bits: lzBits(lz), st: (lz.asks & 1) !== 0, sib: (lz.asks & 2) !== 0 };
+    for (var h = 0; h < lz.has.length; h++) rsxHasNeed(lz.has[h]);
+    rsxOps.push('t\u0001' + rec.no + '\u0001' + lz.key + '\u0001' + (rec.ua ? '1' : '') + '\u0001' + rec.bits + '\u0001' + (rxOn ? '1' : '') + '\u0001' + (rxOn ? lz.hx : ''));
     return rec;
   }
   // rule n of the rule set in use, as the cascade's candidates are (w)
@@ -9065,18 +9325,32 @@
     if (w) return w;
     var l = rsxRs._rxRec, a = 0, b = l.length - 1;
     while (a < b) { var m = (a + b + 1) >> 1; if (l[m].base <= n) a = m; else b = m - 1; }
-    var r = l[a].rec.rl[n - l[a].base], sh = rsxRs.list[l[a].s];
+    var lr = l[a].rec, r = lr.lz ? lzRule(lr.lz, n - l[a].base) : lr.rl[n - l[a].base], sh = rsxRs.list[l[a].s];
     return rsxW[n] = { r: r, sheet: l[a].s, ua: !!sh._ua, sh: sh, multi: !!r._multi, cs: 0 };
+  }
+  // the rules of an answer that a sheet kept in the host has, asked for in
+  // one request a sheet
+  function rsxWant(nos) {
+    var l = rsxRs._rxRec;
+    for (var a = 0; a < l.length; a++) {
+      var lz = l[a].rec.lz;
+      if (!lz || lz.full) continue;
+      var b = l[a].base, e = b + lz.n, w = null;
+      for (var i = 0; i < nos.length; i++) { var n = +nos[i]; if (n >= b && n < e && rsxW[n] === undefined && nos[i] !== '') (w || (w = [])).push(n - b); }
+      if (w) lzRules(lz, w);
+    }
   }
   // the classes :has() arguments' subjects need (relClassNeed): the host
   // is told which of them the page has (O), as matchPseudo skips the others
   var rsxHasCk = Object.create(null), rsxHasH = -1, rsxHasTold = Object.create(null), rsxHasN = 0, rsxHasToldN = -1;
+  function rsxHasHost() { if (rsxHasH !== rsxHostN) { rsxHasCk = Object.create(null); rsxHasTold = Object.create(null); rsxHasH = rsxHostN; rsxHasN = 0; rsxHasToldN = -1; } }
+  function rsxHasNeed(c) { rsxHasHost(); if (c !== null && !rsxHasCk[c]) { rsxHasCk[c] = true; rsxHasN++; } }
   function rsxHasNeeds(sl) {
-    if (rsxHasH !== rsxHostN) { rsxHasCk = Object.create(null); rsxHasTold = Object.create(null); rsxHasH = rsxHostN; rsxHasN = 0; rsxHasToldN = -1; }
+    rsxHasHost();
     (function walk(x) {
       if (!x || typeof x !== 'object') return;
       if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) walk(x[i]); return; }
-      if (x.t === 'pseudo' && x.n === 'has' && x.list) for (var j = 0; j < x.list.length; j++) { var c = relClassNeed(x.list[j]); if (c !== null && !rsxHasCk[c]) { rsxHasCk[c] = true; rsxHasN++; } }
+      if (x.t === 'pseudo' && x.n === 'has' && x.list) for (var j = 0; j < x.list.length; j++) rsxHasNeed(relClassNeed(x.list[j]));
       for (var k in x) if (k !== 't' && k !== 'n') walk(x[k]);
     })(sl);
   }
@@ -9104,6 +9378,11 @@
     var ch = [];
     for (var i = 0; i < rsxRs._rxRec.length; i++) {
       var rb = rsxRs._rxRec[i], rec = rb.rec;
+      if (rec.lz) {
+        var lb = lzBits(rec.lz);
+        if (lb !== rsxRs._rxB[rb.s]) { rsxRs._rxB[rb.s] = lb; rsxOps.push('D\u0001' + rb.base + '\u0001' + rec.lz.key + '\u0001' + lb); rsxHits = rsxRs._rxH = new Map(); }
+        continue;
+      }
       for (var j = 0; j < rec.mr.length; j++) {
         var k = rec.mr[j], n = rb.base + k, f = rsxFlagOf(rec.rl[k], rsxRs.list[rb.s], rec.pes[k]), f0 = rsxFlags[n];
         if (f !== (f0 === undefined ? rec.flags[k] : f0)) { rsxFlags[n] = f; ch.push(n, f); }
@@ -9128,7 +9407,7 @@
     // (a host that does not know this page: a new one, after a snapshot,
     // or one that let go of what it had)
     if (ans === '!') {
-      rsxStart(); rsxRules(rs); rsxHasTell(); rsxDescribe(el);
+      rsxStart(true); rsxRules(rs); rsxHasTell(); rsxDescribe(el);
       if (rs._rxSib) rsxKids(el, false);
       q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q); rsxOps = [];
@@ -9137,6 +9416,7 @@
     var got = rsxHits.get(ans);
     if (!got) {
       var ap = ans.split('|'), hs = ap[0], cs = ap[1], h = [], c = [], ms = [];
+      rsxWant((hs + ',' + (cs || '') + ',' + (ap[2] || '')).split(','));
       // (tried and not matched: an element alike may match those not plain)
       if (ap[2]) { var ml = ap[2].split(','); for (var mi = 0; mi < ml.length; mi++) { var mw = rsxRule(+ml[mi]), mp = mw.r.sel._plain; if (mp === undefined) mp = plainSel(mw.r.sel); if (!mp) ms.push(mw); } }
       if (hs) { var hl = hs.split(','); for (var i = 0; i < hl.length; i++) h.push(rsxRule(+hl[i])); }
@@ -9192,7 +9472,7 @@
     return out;
   }
   function rsxCompare(el, pe, got, rs) {
-    var mine = rsxJsHits(el, rs, pe), ids = function (l) { return l.map(function (w) { return (w.r._uid || (w.r._uid = ++ruleUid)) + ':' + w.sheet; }).sort().join(' '); };
+    var mine = rsxJsHits(el, rs, pe), ids = function (l) { return l.map(function (w) { return w.r.order + ':' + w.sheet; }).sort().join(' '); };
     var a = ids(got), b = ids(mine);
     if (a !== b && rsxBad.length < 50) rsxBad.push({ el: el.localName + (el.id ? '#' + el.id : '') + (el.className && typeof el.className === 'string' ? '.' + el.className.split(/\s+/).join('.') : ''), id: el.__id, pe: pe || '', rust: a, js: b, sels: mine.concat(got).map(function (w) { return w.r.sel && w.r.sel.text || ''; }) });
   }
@@ -9509,7 +9789,7 @@
     rsxOps = [];
     rxN.walks++;
     if (ans === '!') {
-      rsxStart(); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n); rxTellAx();
+      rsxStart(true); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n); rxTellAx();
       z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + z); rsxOps = [];
     }
@@ -9627,9 +9907,10 @@
   // (auto: on once the page has RX_ENOUGH elements the host could render.
   // The host is told every rule of the page's sheets, which a page of few
   // elements outside its shadow trees does not win back: tori.fi's item
-  // page has 133 such, x.com's start 623, and both were slower. Counted
-  // again after a change, and more seldom the longer there are too few)
-  var rxAuto = false, RX_ENOUGH = 700, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
+  // page has 133 such and was slower; x.com's start, 623, is faster with
+  // its large sheets kept in the host. Counted again after a change, and
+  // more seldom the longer there are too few)
+  var rxAuto = false, RX_ENOUGH = 400, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
   function rxMaybe() {
     var b = doc.body, st = b ? [b] : [], n = 0;
     if (!b || b._rv === rxCountRv) return;
@@ -9667,7 +9948,7 @@
     if (!rxOn || !rxUsed) return;
     // (a hole taken out of the page keeps what it was in alive: let go)
     if (rxEls.size) rxEls.forEach(function (e, k) { if (!e.isConnected || e.ownerDocument !== doc) rxEls.delete(k); });
-    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(); changed(); }
+    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(true); changed(); }
   }
   // (how many times an element's rules were looked for: a test's,
   // __webdom.matchCount)
@@ -10135,7 +10416,7 @@
           else if (r.cssRules && r.cssRules.length) walk(r.cssRules);
         }
       };
-      if (doc) { var sheets = cascadeSheets(doc); for (var si = 0; si < sheets.length; si++) walk(sheets[si].cssRules || sheets[si]._rules || []); }
+      if (doc) { var sheets = cascadeSheets(doc); for (var si = 0; si < sheets.length; si++) walk(sheets[si]._lz ? sheets[si]._lz.others : sheets[si].cssRules || sheets[si]._rules || []); }
       keyframesCache = { gen: sheetGen, map: map, parsed: {} };
     }
     if (keyframesCache.parsed[name] !== undefined) return keyframesCache.parsed[name];
@@ -16739,18 +17020,17 @@
         ls._owners = all;
         changed();
         setTimeout(function () { dispatch(owner, new Event('load')); }, 0);
-        return String(ls._rules.length);
+        return String(ls._count);
       }
     }
     var s = new CSSStyleSheet(owner);
     if (owners.length > 1) s._owners = owners;
     s.href = owner ? owner.href : href ? String(href) : null;
-    s.cssRules = parseSheetText(text, s).cssRules;
-    s._rebuild();
+    s._load(text);
     s._text = text;
     linkSheets.push(s);
     if (owner) setTimeout(function () { dispatch(owner, new Event('load')); }, 0);
-    return String(s._rules.length);
+    return String(s._count);
   };
   G.__loaded = function () {
     doc.readyState = 'interactive';
@@ -16903,6 +17183,12 @@
     // a sheet's text read by the host (CssParse): on when the host answers;
     // rcssCheck(true) reads each sheet in webapi.js too, rcssCheck() gives
     // where the two differed and the counts
+    // rcssWhole(false): a large sheet's rules all made at once, none left in
+    // the host (lzRead); lzStat: how many sheets, rules, requests, sheets made
+    rcssWhole: function (on) { if (on !== undefined) rcssWhole = !!on; return rcssWhole; },
+    lzStat: function () { return lzN; },
+    rcssWholeCheck: function () { return lzCheck(); },
+    rcssKeep: function (on) { if (on !== undefined) rcssKeep = !!on; return rcssKeep; },
     rcss: function (on) {
       if (on === undefined) return rcssOn;
       var ok = false;

@@ -23,11 +23,16 @@
 //!   [5, type, text, name]  any other @-rule with a block (font-face 5,
 //!                          keyframes 7, 0)
 //!   [6, url]               an @import's address
+//!   [7, key, asks]         last, when DomStyle keeps the selectors (read)
 //!
 //! Each step is webapi.js's own, in the same order, so both give the same
 //! rules (`__webdom.rcssCheck`). Strings are JavaScript's there and UTF-8
 //! here: white space is JavaScript's (`\s`, trim), and a length compared
 //! is of ASCII characters only.
+
+use crate::css_keep::KeptSheet;
+use crate::dom_style::{selAsks, selFrom, KeyIndex, Sel};
+use std::rc::Rc;
 
 /// JavaScript's white space (`\s`, String.prototype.trim)
 pub fn js_ws(c: char) -> bool {
@@ -565,7 +570,7 @@ pub fn split_comma(v: &str) -> Vec<String> {
 }
 
 /// webapi.js splitValue: at white space outside parentheses
-fn split_value(v: &str) -> Vec<String> {
+pub fn split_value(v: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut depth: i64 = 0;
     let mut cur = String::new();
@@ -2241,7 +2246,7 @@ fn cmp_spec(a: &Vec<i64>, b: &Vec<i64>) -> i64 {
 }
 
 /// webapi.js keyOf
-fn key_of(c: &Vec<SelItem>) -> String {
+pub fn key_of(c: &Vec<SelItem>) -> String {
     for s in c.iter() {
         if s.t == "id" {
             return format!("#{}", s.v);
@@ -2675,16 +2680,33 @@ struct Nested {
     body: String,
 }
 
+/// CssParse::read's answer
+pub struct SheetRead {
+    pub json: String,
+    pub sels: Vec<Rc<Sel>>,
+}
+
 /// A style sheet read into the JSON above (CssParse::sheet).
 pub struct CssParse {
     out: String,
+    /// the selectors as DomStyle matches them, in the order of the answer
+    /// (read, with a key: keep), and what each asks (selAsks), a digit each
+    keep: bool,
+    sels: Vec<Rc<Sel>>,
+    asks: String,
+    /// (keep_sheet: the rules go to ks, no JSON of the style rules is made)
+    only: bool,
+    ks: KeptSheet,
+    keys: KeyIndex,
+    /// the place in its list of the selector flat is at
+    nth: usize,
     /// (each open array: nothing in it yet)
     first: Vec<bool>,
 }
 
 impl CssParse {
     pub fn new() -> CssParse {
-        CssParse { out: String::new(), first: Vec::new() }
+        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), only: false, ks: KeptSheet::new(), keys: KeyIndex::new(), nth: 0, first: Vec::new() }
     }
 
     /// the sheet's text as webapi.js parseSheetText reads it, as JSON
@@ -2695,6 +2717,59 @@ impl CssParse {
         p.rules_into(&text);
         p.close();
         p.out
+    }
+
+    /// sheet, and the selectors of it for DomStyle to keep; the answer
+    /// ends with [7, key, what each selector asks]
+    pub fn read(css: &str, key: &str) -> SheetRead {
+        let mut p = CssParse::new();
+        p.keep = true;
+        let text = strip_comments(css);
+        p.open();
+        p.rules_into(&text);
+        p.item();
+        let end = format!("[7,\"{}\",\"{}\"]", key, p.asks);
+        p.out.push_str(&end);
+        p.close();
+        SheetRead { json: p.out, sels: p.sels }
+    }
+
+    /// a sheet that stays here (css_keep.rs)
+    pub fn keep_sheet(css: &str) -> KeptSheet {
+        let mut p = CssParse::new();
+        p.only = true;
+        let text = strip_comments(css);
+        p.open();
+        p.rules_into(&text);
+        let mut ks = p.ks;
+        ks.keys = Rc::new(p.keys);
+        ks
+    }
+
+    /// selector k of the list text is, as JSON (flat)
+    pub fn selJson(text: &str, k: usize) -> String {
+        let mut p = CssParse::new();
+        match parse_selector_list(text) {
+            Some(list) => {
+                if k < list.len() {
+                    p.flat(&list[k], &list[k].spec);
+                }
+            }
+            None => {}
+        }
+        if p.out.is_empty() {
+            return "null".to_string();
+        }
+        p.out
+    }
+
+    /// an item that is no style rule, written at the end of the answer
+    /// from at: for the sheet kept here
+    fn other(&mut self, at: usize, rule: bool) {
+        if self.only {
+            let j = self.out[at..].to_string();
+            self.ks.other(if j.starts_with(',') { &j[1..] } else { &j }, rule);
+        }
     }
 
     fn open(&mut self) {
@@ -2751,6 +2826,16 @@ impl CssParse {
                     return;
                 }
             }
+        }
+        if self.keep {
+            self.sels.push(Rc::new(selFrom(s, spec, true)));
+            self.asks.push_str(&selAsks(s, true).to_string());
+        }
+        if self.only {
+            let sl = Rc::new(selFrom(s, spec, true));
+            let nth = self.nth;
+            self.ks.sel(s, sl, nth, &mut self.keys);
+            return;
         }
         self.complex(s, spec, true);
     }
@@ -2878,8 +2963,10 @@ impl CssParse {
                 if starts_ci(&prelude, "@import") && ws_len(&bytes(&prelude), 7) > 0 {
                     let u = import_url(&prelude);
                     if !u.is_empty() {
+                        let at = self.out.len();
                         self.item();
                         self.out.push_str(&format!("[6,{}]", json_str(&u)));
+                        self.other(at, false);
                     }
                 }
                 i = j + 1;
@@ -2903,29 +2990,41 @@ impl CssParse {
                 self.item();
                 self.out.push_str(&format!("[4,{},", json_str(&cond)));
                 self.open();
+                let was = self.ks.enterMedia(&cond);
                 self.rules_into(&body);
+                self.ks.leaveMedia(&was);
                 self.close();
                 self.out.push_str(",0]");
             } else if at == "supports" {
                 self.item();
-                self.out.push_str(&format!("[12,{},{},", json_str(&cond), if supports_condition(&cond) { 1 } else { 0 }));
+                let ok = supports_condition(&cond);
+                self.out.push_str(&format!("[12,{},{},", json_str(&cond), if ok { 1 } else { 0 }));
                 self.open();
+                self.ks.enter(ok);
                 self.rules_into(&body);
+                self.ks.leave(ok);
                 self.close();
                 self.out.push_str("]");
             } else if at == "layer" || at == "container" || at == "scope" || at == "document" || at == "-moz-document" {
                 self.item();
                 self.out.push_str(&format!("[2,{},{},", if at == "layer" { 18 } else { 0 }, if at == "layer" || at == "scope" { 1 } else { 0 }));
                 self.open();
+                let ok = at == "layer" || at == "scope";
+                self.ks.enter(ok);
                 self.rules_into(&body);
+                self.ks.leave(ok);
                 self.close();
                 self.out.push_str("]");
             } else if at == "property" && cond.starts_with("--") {
+                let at = self.out.len();
                 self.property(&prelude, &body, &cond);
+                self.other(at, true);
             } else {
                 let ty = if at == "font-face" { 5 } else if at == "keyframes" || at == "-webkit-keyframes" { 7 } else { 0 };
+                let at0 = self.out.len();
                 self.item();
                 self.out.push_str(&format!("[5,{},{},{}]", ty, json_str(&format!("{}{{{}}}", prelude, body)), json_str(&cond)));
+                self.other(at0, true);
             }
         }
     }
@@ -3083,6 +3182,11 @@ impl CssParse {
                 return;
             }
         }
+        if self.only {
+            self.kept_rule(prelude, decls);
+            self.nested_rules(prelude, nested);
+            return;
+        }
         self.item();
         self.out.push_str("[1,");
         self.q(prelude);
@@ -3117,6 +3221,28 @@ impl CssParse {
                 self.out.push_str("0]");
             }
         }
+        self.nested_rules(prelude, nested);
+    }
+
+    /// a style rule of a sheet that stays here
+    fn kept_rule(&mut self, prelude: &str, decls: &Vec<String>) {
+        match parse_selector_list(prelude) {
+            Some(list) => {
+                let ds = parse_declarations(&decls.join(";"));
+                self.ks.rule(prelude, &ds);
+                let mut j = 0;
+                for s in list.iter() {
+                    self.nth = j;
+                    self.flat(s, &s.spec);
+                    j += 1;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// the rules nested in a style rule
+    fn nested_rules(&mut self, prelude: &str, nested: &Vec<Nested>) {
         for nr in nested.iter() {
             let np = &nr.prelude;
             if np.starts_with('@') {
@@ -3130,7 +3256,9 @@ impl CssParse {
                 self.item();
                 self.out.push_str(&format!("[4,{},", json_str(&cond)));
                 self.open();
+                let was = self.ks.enterMedia(&cond);
                 self.rules_into(&format!("{}{{{}}}", prelude, nr.body));
+                self.ks.leaveMedia(&was);
                 self.close();
                 self.out.push_str(",1]");
                 continue;
