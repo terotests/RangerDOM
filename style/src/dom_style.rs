@@ -276,6 +276,8 @@ pub struct RxEl {
     pub pcs: usize,
     /// a hole for its transitions: the style it was drawn with before
     pub base: usize,
+    /// a hole whose style cannot be told here (a shadow host)
+    pub opaque: bool,
     pub ep: i64,
     pub why: String,
     /// 0 not walked, 1 a node, 2 nothing (display none), 3 a hole
@@ -326,6 +328,7 @@ impl RxEl {
             cs: 0,
             pcs: 0,
             base: 0,
+            opaque: false,
             ep: 0,
             why: String::new(),
             state: 0,
@@ -1104,6 +1107,13 @@ impl DomStyle {
                 let kind = &c[0..1];
                 let n = num(&c[1..]);
                 let code = if kind == "e" { 0 } else if kind == "t" { 1 } else { 2 };
+                if code == 2 {
+                    // (H: a shadow host, whose own tree's :host rules style
+                    // it too: its style is not known here)
+                    let ks = self.slotOf(n);
+                    self.rxEl(ks);
+                    self.rx[ks].opaque = kind == "H";
+                }
                 kids.push(n * 4 + code);
             }
         }
@@ -1621,7 +1631,7 @@ impl DomStyle {
                         r.state != 3 || r.pcs != cs || r.ep != self.rxEp || r.walked != r.touch || !r.got
                     };
                     if stale {
-                        let hc = if self.els[ks].known { self.rxStyle(ks, kid, cs) } else { 0 };
+                        let hc = if self.els[ks].known && !self.rx[ks].opaque { self.rxStyle(ks, kid, cs) } else { 0 };
                         let r = &mut self.rx[ks];
                         r.cs = hc;
                         r.pcs = cs;
@@ -2441,6 +2451,16 @@ impl DomStyle {
                     }
                 }
                 if let Some(n) = self.rx[ks].node.clone() {
+                    // (a shadow host: an inline holding a block is split
+                    // around it by webapi.js's render of this box)
+                    if self.rx[ks].opaque && !self.rxHoleFits(at, &n) {
+                        if self.missWhy.is_empty() {
+                            self.missWhy = "shadow host".to_string();
+                        }
+                        self.rx[ks].holeBad = true;
+                        self.rx[at].dirty = true;
+                        all = false;
+                    }
                     kidNodes.push(n);
                 }
                 continue;

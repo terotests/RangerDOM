@@ -9447,7 +9447,7 @@
         if (kids) kids += ',';
         // (the holes by number, for the host's list of them: only those, as
         // anything kept here stays in the page's heap and its snapshot)
-        if (rxHole(k)) { kids += 'h' + k.__id; rsxDescribe(k); rxEls.set(k.__id, k); }
+        if (rxHole(k)) { kids += (k._sr ? 'H' : 'h') + k.__id; rsxDescribe(k); rxEls.set(k.__id, k); }
         else { kids += 'e' + k.__id; if (!many) (walk || (walk = [])).push(k); }
       }
     }
