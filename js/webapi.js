@@ -9624,6 +9624,29 @@
     }
     return rxDiff(a.c || [], b.c || [], path + ' ' + who);
   }
+  // (auto: on once the page has RX_ENOUGH elements the host could render.
+  // The host is told every rule of the page's sheets, which a page of few
+  // elements outside its shadow trees does not win back: tori.fi's item
+  // page has 133 such, x.com's start 623, and both were slower. Counted
+  // again after a change, and more seldom the longer there are too few)
+  var rxAuto = false, RX_ENOUGH = 700, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
+  function rxMaybe() {
+    var b = doc.body, st = b ? [b] : [], n = 0;
+    if (!b || b._rv === rxCountRv) return;
+    if (rxCountWait > 0) { rxCountWait--; return; }
+    rxCountRv = b._rv;
+    while (st.length && n < RX_ENOUGH) {
+      var q = st.pop();
+      n++;
+      if (q._sr) continue;
+      var c = q._c;
+      for (var i = 0; i < c.length; i++) if (c[i].nodeType === 1 && c[i].localName !== 'script' && c[i].localName !== 'style' && c[i].namespaceURI === HTML_NS) st.push(c[i]);
+    }
+    if (n < RX_ENOUGH) { rxCountWait = rxCountSkip; rxCountSkip = Math.min(16, rxCountSkip * 2 + 1); return; }
+    rxAuto = false;
+    G.__webdom.rsx(true);
+    G.__webdom.rx(true);
+  }
   function rxNote(why) { rxN.fb++; var w = String(why); rxN.why[w] = (rxN.why[w] || 0) + 1; }
   // rsxPrep, and the tables and the declarations the host styles by
   function rxPrepAll(rs) {
@@ -14750,6 +14773,7 @@
   function render(delta) {
     if (!doc || !doc.documentElement) return JSON.stringify({ v: generation, root: null });
     flushTree();
+    if (rxAuto && !rxOn) rxMaybe();
     rxFrame();
     ctr = {}; qDepth = 0;
     marks = []; deltaOff = 0;
@@ -16870,6 +16894,8 @@
       changed();
       return rxOn;
     },
+    // rsx and rx on when the page grows large enough for them (rxMaybe)
+    rxAuto: function (on) { if (on !== undefined) rxAuto = !!on; return rxAuto; },
     // (the selectors DomStyle leaves to webapi.js for el)
     rxLeft: function (el) { var q = rsxOn ? rsxQuery(el, scopeRuleSet(doc, null), '') : null; return q ? q.check.map(function (w) { return w.r.sel.text || JSON.stringify(w.r.sel).slice(0, 120); }) : null; },
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },

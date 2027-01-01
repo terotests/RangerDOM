@@ -201,6 +201,7 @@ pub struct DomTree {
     pub nAnimationName: usize,
     pub nTransition: usize,
     pub nTransitionDuration: usize,
+    pub nTransitionProperty: usize,
     pub nMask: usize,
     pub nWebkitMask: usize,
     pub nListPos: usize,
@@ -278,6 +279,7 @@ impl DomTree {
             nAnimationName: 0,
             nTransition: 0,
             nTransitionDuration: 0,
+            nTransitionProperty: 0,
             nMask: 0,
             nWebkitMask: 0,
             nListPos: 0,
@@ -348,6 +350,7 @@ impl DomTree {
         self.nAnimationName = self.name("animation-name");
         self.nTransition = self.name("transition");
         self.nTransitionDuration = self.name("transition-duration");
+        self.nTransitionProperty = self.name("transition-property");
         self.nMask = self.name("mask-image");
         self.nWebkitMask = self.name("-webkit-mask-image");
         self.nListPos = self.name("list-style-position");
@@ -1235,6 +1238,84 @@ impl DomTree {
                     return true;
                 }
             }
+        }
+        false
+    }
+
+    /// whether a transition may start from style `a` to style `b`
+    /// (webapi.js startTransitions): a property b's list names, for longer
+    /// than 0, changed, and not to one of the values that change at once.
+    /// Only a sure no is false; webapi.js runs the others.
+    pub fn transitStarts(&self, a: usize, b: usize) -> bool {
+        let from = self.styles[a].clone();
+        let to = self.styles[b].clone();
+        if self.text(from.get(self.nDisplay)) == "none" || self.text(to.get(self.nDisplay)) == "none" {
+            return false;
+        }
+        let tp = self.text(to.get(self.nTransitionProperty));
+        let td = self.text(to.get(self.nTransitionDuration));
+        if td.is_empty() {
+            return true;
+        }
+        if tp.is_empty() && to.get(self.nTransition) >= 0 && self.text(to.get(self.nTransition)) != "none" {
+            return true;
+        }
+        let props = split_comma(&(if tp.is_empty() { "all".to_string() } else { tp }).to_lowercase());
+        let times = split_comma(&td);
+        if times.is_empty() {
+            return true;
+        }
+        // (the later of two that name a property is its own; one named
+        // goes before `all`)
+        let mut names: Vec<String> = Vec::new();
+        let mut runs: Vec<bool> = Vec::new();
+        let mut i = 0;
+        while i < props.len() {
+            names.push(props[i].trim().to_string());
+            let mut some = false;
+            for c in times[i % times.len()].bytes() {
+                if c >= 49 && c <= 57 {
+                    some = true;
+                }
+            }
+            runs.push(some);
+            i += 1;
+        }
+        let mut k = 0;
+        while k < 2 {
+            let order = if k == 0 { to.order.clone() } else { from.order.clone() };
+            for &n in order.iter() {
+                let mut x = from.get(n);
+                let mut y = to.get(n);
+                if x < 0 && n < self.initial.len() {
+                    x = self.initial[n];
+                }
+                if y < 0 && n < self.initial.len() {
+                    y = self.initial[n];
+                }
+                if x == y || x < 0 || y < 0 {
+                    continue;
+                }
+                let name = self.names[n].clone();
+                let mut own = false;
+                let mut all = false;
+                let mut named = false;
+                let mut j = 0;
+                while j < names.len() {
+                    if names[j] == "all" {
+                        all = runs[j];
+                    } else if names[j] != "none" && transition_names(&names[j], &name) {
+                        named = true;
+                        own = runs[j];
+                    }
+                    j += 1;
+                }
+                let go = if named { own } else { all };
+                if go && !at_once(&name) {
+                    return true;
+                }
+            }
+            k += 1;
         }
         false
     }
@@ -3367,4 +3448,53 @@ fn all_num(s: &str) -> bool {
         i += 1;
     }
     true
+}
+
+/// whether `p` in a transition list is the property n (webapi.js
+/// shorthandParts: a shorthand's longhands)
+fn transition_names(p: &str, n: &str) -> bool {
+    if p == n {
+        return true;
+    }
+    let side = n == "top" || n == "right" || n == "bottom" || n == "left";
+    if p == "margin" || p == "padding" || p == "flex" || p == "overflow" || p == "outline" || p == "grid" || p == "grid-template" || p == "border" || p == "list-style" || p == "border-top" || p == "border-right" || p == "border-bottom" || p == "border-left" {
+        return n.len() > p.len() && n.starts_with(p) && n.as_bytes()[p.len()] == 45;
+    }
+    if p == "inset" {
+        return side;
+    }
+    if p == "border-width" {
+        return n.starts_with("border-") && n.ends_with("-width");
+    }
+    if p == "border-style" {
+        return n.starts_with("border-") && n.ends_with("-style");
+    }
+    if p == "border-color" {
+        return n.starts_with("border-") && n.ends_with("-color");
+    }
+    if p == "border-radius" {
+        return n.starts_with("border-") && n.ends_with("-radius");
+    }
+    if p == "font" {
+        return n.starts_with("font-") || n == "line-height";
+    }
+    if p == "gap" || p == "grid-gap" {
+        return n == "row-gap" || n == "column-gap";
+    }
+    if p == "grid-row-gap" {
+        return n == "row-gap";
+    }
+    if p == "grid-column-gap" {
+        return n == "column-gap";
+    }
+    if p == "flex-flow" || p == "place-items" || p == "place-content" || p == "place-self" {
+        return n.starts_with("flex-") || n.starts_with("align-") || n.starts_with("justify-");
+    }
+    false
+}
+
+/// a property whose values change at once (keywords only, and the
+/// transition's own)
+fn at_once(n: &str) -> bool {
+    n == "display" || n == "position" || n == "transition" || n.starts_with("transition-") || n == "cursor" || n == "pointer-events" || n == "user-select" || n == "overflow-x" || n == "overflow-y" || n == "white-space" || n == "float" || n == "clear" || n == "box-sizing" || n == "text-align" || n == "flex-direction" || n == "flex-wrap" || n == "align-items" || n == "align-self" || n == "align-content" || n == "justify-content" || n == "justify-items" || n == "justify-self" || n == "text-transform" || n == "font-style" || n == "list-style-type" || n == "list-style-position"
 }
