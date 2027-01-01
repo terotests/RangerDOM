@@ -30,6 +30,8 @@
 //   __layout(json)        the boxes the host laid out: {"id": [x, y, w, h]}
 //                         and {"viewport": [w, h]}
 //   __input(json)         an event from the user, see hostInput
+//   __calm(quiet, spent)  how far to move the clock for the page's next work
+//                         when nobody watches it, or that the page is done
 //   __suspend()           before a snapshot of a page that is to go on
 //                         later: its clock is noted
 //   __resume(keep)        the realm was started from a snapshot taken
@@ -5854,6 +5856,7 @@
     takeRecords() { var r = this._records; this._records = []; return r; }
   }
   function queueMutation(target, type, x) {
+    if (calm) calmNote(target, type, x);
     if (!observers.length) return;
     for (var i = 0; i < observers.length; i++) {
       var o = observers[i];
@@ -10622,6 +10625,8 @@
     // timers a host whose tick was long ran a whole animation inside one
     // tick and drew only its end)
     requestAnimationFrame(function animFrame() {
+      // (frames of endless animations alone are not a change, __calm)
+      var still = calm && !animEnds ? generation : -1;
       animTick = false;
       animEnds = false;
       var list = animating;
@@ -10634,6 +10639,7 @@
         for (var p = e; p; p = p.parentNode) p._rv = textStamp;
         if (computedCache.gen === styleGen) animRestyle(e);
       }
+      if (still >= 0) calm.gen += generation - still;
     });
   }
   function animEvent(el, type, a, elapsed) {
@@ -16817,7 +16823,8 @@
     delete resources[id];
     if (done) done(status, text, type || '');
   }
-  G.__resource = __resource;
+  // (an answer is news to the page, __calm)
+  G.__resource = function (id, status, text, type) { if (calm) calm.at = __clock; return __resource(id, status, text, type); };
   var STATUS_TEXT = { 200: 'OK', 404: 'Not Found' };
   class Headers {
     constructor(init) {
@@ -17120,6 +17127,113 @@
     if (!animTick || animEnds || frameCallbacks.length !== 1 || typeof __timers === 'undefined') return false;
     for (var i = 0; i < __timers.length; i++) if (!__timers[i].frame && !__timers[i].endless && __timers[i].due - __clock <= ms) return false;
     return true;
+  };
+  // ---- settling (__calm) ---------------------------------------------------
+  //
+  // For a host that waits for a page to be done and has nobody watching (a
+  // headless picture): how far to move the clock for the page's next work,
+  // or that it is done. After Blood Browser's "settled"
+  // (github.com/context-dot-dev/blood-browser, docs/actions.md): the time
+  // until the next timer is not waited for but jumped over, and a place
+  // that keeps changing for ever no longer counts as a change.
+  //
+  // calm: null until the host asks the first time. at: __clock of the last
+  // change that counts, gen: `generation` then looked at, places: what was
+  // written since (node, part)*, moved: whether something that counts
+  // changed in this step, other: the Stir of changes that name no place
+  // (a canvas, a scroll, a style sheet)
+  var calm = null;
+  // a place (an attribute, the children or the text of a node) that has
+  // been changing for MOTION_MS of page time, in MOTION_TURNS turns or more,
+  // moves for ever: a spinner, a ticker, a typewriter
+  var MOTION_MS = 2000, MOTION_TURNS = 8;
+  // a frame of a page nobody watches, and a step of an animation of CSS's
+  var CALM_FRAME = 50, CALM_ANIM = 250;
+  // page time in one step once something changed: the host lays the page
+  // out then, for what the page reads of its boxes
+  var CALM_STEP = 250;
+  // in all: page time skipped, and time spent at it. And time in one step.
+  var CALM_SKIP_MAX = 10000, CALM_WALL_MAX = 10000, CALM_WALL_STEP = 2000;
+  function calmNote(n, type, x) {
+    // (writing what was there is no change)
+    if (type === 'attributes') { if (n.getAttribute(x.attributeName) === x.oldValue) return; }
+    else if (type === 'characterData') { if (n._data === x.oldValue) return; }
+    calm.places.push(n, type === 'attributes' ? x.attributeName : type === 'childList' ? '<' : '#');
+  }
+  function calmStir(s, t, kids) {
+    if (!s) s = { since: t, last: -1, turns: 0, kids: 0, grew: false, born: nextNodeId };
+    if (s.last !== t) { s.turns++; s.grew = false; }
+    s.last = t;
+    if (kids > s.kids) { s.grew = true; s.kids = kids; }
+    return s;
+  }
+  // (more children than it ever had is not motion: a list that fills up)
+  function calmMoving(s, t) { return !!s && s.turns >= MOTION_TURNS && t - s.since >= MOTION_MS && !(s.grew && s.last === t); }
+  function calmMotion(n, part, t) {
+    if (calmMoving(n._stir[part], t)) return true;
+    // a node the motion made itself: the next slide of a ticker
+    for (var id = n.__id, p = n.parentNode, k = 0; p && k < 32; id = p.__id, p = p.parentNode, k++) {
+      var s = p._stir && p._stir['<'];
+      if (s && id >= s.born && calmMoving(s, t)) return true;
+    }
+    return false;
+  }
+  // the children of n as text, when they are only text: the same written
+  // again (a clock's, a poll's) is no change. null for others
+  function calmText(n) {
+    for (var s = '', c = n._c, i = 0; i < c.length; i++) { if (c[i].nodeType !== 3 || i > 7) return null; s += c[i]._data; }
+    return s;
+  }
+  // what was written since the last look: calm.at moves on when it counts
+  function calmTurn() {
+    var ps = calm.places, t = __clock, real = false, i;
+    calm.places = [];
+    var other = !ps.length && generation !== calm.gen;
+    calm.gen = generation;
+    for (i = 0; i < ps.length; i += 2) {
+      var st = ps[i]._stir || (ps[i]._stir = {});
+      if (ps[i + 1] === '<') {
+        var tx = calmText(ps[i]);
+        if (tx !== null && st['='] === tx) { ps[i] = null; continue; }
+        st['='] = tx;
+      }
+      st[ps[i + 1]] = calmStir(st[ps[i + 1]], t, ps[i + 1] === '<' ? ps[i]._c.length : 0);
+    }
+    for (i = 0; i < ps.length && !real; i += 2) real = ps[i] !== null && ps[i].isConnected && !calmMotion(ps[i], ps[i + 1], t);
+    if (other) { calm.other = calmStir(calm.other, t, 0); real = !calmMoving(calm.other, t); }
+    if (real) { calm.at = t; calm.moved = true; }
+  }
+  // The page is done when nothing that counts has changed for `quiet` ms of
+  // page time, or can within it. spent: the page time this step has skipped
+  // (0 at its start, -1 to only ask whether the page is done). Answers the
+  // ms to move the clock by (__tick) before asking again, -1 when the page
+  // is done, -2 when the host has to go on first: it is asked for something
+  // (fetch, open), or to lay the page out.
+  G.__calm = function (quiet, spent) {
+    var t = __clock, i;
+    if (calm === null) calm = { at: t, gen: generation, places: [], moved: false, other: null, skipped: 0, wall: 0, stepAt: 0, stepWall: 0 };
+    if (spent === 0) { calm.stepAt = Date.now(); calm.stepWall = 0; calm.moved = false; }
+    calmTurn();
+    if (spent > 0) {
+      // (Date has moved on by what was skipped too)
+      var w = Math.max(0, Date.now() - calm.stepAt - spent);
+      calm.wall += w - calm.stepWall;
+      calm.stepWall = w;
+    }
+    for (i = 0; i < __out.length; i++) if (__out[i].tag === 'fetch' || __out[i].tag === 'open') return -2;
+    if (calm.skipped >= CALM_SKIP_MAX || calm.wall >= CALM_WALL_MAX) return -1;
+    var due = Infinity;
+    for (i = 0; i < __timers.length; i++) if (!__timers[i].frame && !__timers[i].endless) due = Math.min(due, __timers[i].due - t);
+    // (an animation that ends, or a transition, runs to its end; frames of
+    // endless ones alone are not waited for)
+    if (animTick && animEnds) { calm.at = t; due = Math.min(due, CALM_ANIM); }
+    if (frameCallbacks.length > (animTick ? 1 : 0)) due = Math.min(due, CALM_FRAME);
+    if (t + due > calm.at + quiet) return -1;
+    if (spent < 0 || calm.stepWall >= CALM_WALL_STEP || (calm.moved && spent >= CALM_STEP)) return -2;
+    // (timers of 0 ms set again and again: the clock has to get on)
+    due = Math.max(4, due);
+    calm.skipped += due;
+    return due;
   };
   G.__layout = function (json) {
     var m = typeof json === 'string' ? JSON.parse(json) : json;
