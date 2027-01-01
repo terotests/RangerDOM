@@ -43,6 +43,10 @@
   // the engine's own Promise for everything in here: a page's polyfill may
   // replace the global one, and schedule through what this file provides
   var Promise = G.Promise;
+  // and its own JSON: core-js writes a JSON.stringify in script over an
+  // engine's without JSON.rawJSON, and each node's text went through it
+  // (yle.fi: over half of every render)
+  var JSON = { parse: G.JSON.parse, stringify: G.JSON.stringify };
 
   var HTML_NS = 'http://www.w3.org/1999/xhtml';
   var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -10537,8 +10541,20 @@
       return 3 * y1 * t * (1 - t) * (1 - t) + 3 * y2 * t * t * (1 - t) + t * t * t;
     };
   }
+  // (each kept: the boxes that share an animation ask for the same one
+  // every frame)
+  var easings = new Map();
   function easingFn(t) {
-    t = String(t || 'ease').trim().toLowerCase();
+    t = String(t || 'ease');
+    var f = easings.get(t);
+    if (!f) {
+      if (easings.size > 200) easings.clear();
+      easings.set(t, f = easingOf(t));
+    }
+    return f;
+  }
+  function easingOf(t) {
+    t = t.trim().toLowerCase();
     var m;
     if (t === 'linear') return function (x) { return x; };
     if (t === 'ease') return bezier(0.25, 0.1, 0.25, 1);
@@ -10569,9 +10585,20 @@
       return fn + '(' + args.split(',').map(function (a) { var u = (a.trim().match(/[a-z%]+$/i) || [''])[0]; return (one === '1' ? '1' : '0' + (fn.toLowerCase() === 'matrix' ? '' : u)); }).join(', ') + ')';
     }).replace(/matrix\(0, 0, 0, 0, 0, 0\)/g, 'matrix(1, 0, 0, 1, 0, 0)');
   }
+  // (the two ends taken apart once, and the value at the last t kept:
+  // yle.fi's 160 placeholders go between the same two colours in step)
+  var lerps = new Map();
   function interpolateValue(prop, a, b, t) {
     if (a === b || a === undefined || b === undefined) return t < 0.5 ? a : b;
-    a = String(a); b = String(b);
+    var key = prop + '\u0001' + a + '\u0001' + b, l = lerps.get(key);
+    if (!l) {
+      if (lerps.size > 500) lerps.clear();
+      lerps.set(key, l = { f: lerpOf(prop, String(a), String(b)), t: NaN, v: '' });
+    }
+    if (l.t !== t) { l.v = l.f(t); l.t = t; }
+    return l.v;
+  }
+  function lerpOf(prop, a, b) {
     // (one form for both: `translate(0,-50px)` as written, `translate(0, 0px)`)
     if (a.indexOf(',') >= 0 || b.indexOf(',') >= 0) { a = a.replace(/\s*,\s*/g, ', '); b = b.replace(/\s*,\s*/g, ', '); }
     if (prop === 'transform' || prop === 'translate' || prop === 'rotate' || prop === 'scale') {
@@ -10583,17 +10610,24 @@
     var take = function (list) { return function (m, x) { var c = x.split(',').map(parseFloat); if (c.length === 3) c.push(1); list.push(c); return '\u0001'; }; };
     var ra = rgbaForm(a).replace(/rgba\(([^)]*)\)/g, take(colA)), rb = rgbaForm(b).replace(/rgba\(([^)]*)\)/g, take(colB));
     var sa = ra.replace(NUM_RE, '#'), sb = rb.replace(NUM_RE, '#');
-    if (sa !== sb || colA.length !== colB.length) return t < 0.5 ? a : b;
-    var na = ra.match(NUM_RE) || [], nb = rb.match(NUM_RE) || [], k = 0, ci = 0;
-    var out = sa.replace(/#/g, function () { var x = parseFloat(na[k]), y = parseFloat(nb[k++]); return String(+(x + (y - x) * t).toFixed(4)); });
-    return out.replace(/\u0001/g, function () {
+    if (sa !== sb || colA.length !== colB.length) return function (t) { return t < 0.5 ? a : b; };
+    var na = (ra.match(NUM_RE) || []).map(parseFloat), nb = (rb.match(NUM_RE) || []).map(parseFloat), text = sa.split(/([#\u0001])/);
+    return function (t) {
+      var out = '', k = 0, ci = 0;
+      for (var i = 0; i < text.length; i++) {
+        if (text[i] === '#') { out += String(+(na[k] + (nb[k] - na[k]) * t).toFixed(4)); k++; }
+        else if (text[i] === '\u0001') { out += mix(colA[ci], colB[ci], t); ci++; }
+        else out += text[i];
+      }
+      return out;
+    };
+    function mix(x, y, t) {
       // (premultiplied, CSS Color 4 12.3: transparent to red stays red
       // as it fades in, not a dark red)
-      var x = colA[ci], y = colB[ci++];
       var alr = Math.max(0, Math.min(1, x[3] + (y[3] - x[3]) * t)), al = +alr.toFixed(4);
       var ch = [0, 1, 2].map(function (q) { var v = alr > 0 ? (x[q] * x[3] + (y[q] * y[3] - x[q] * x[3]) * t) / alr : x[q] + (y[q] - x[q]) * t; return Math.round(Math.max(0, Math.min(255, v))); });
       return al === 1 ? 'rgb(' + ch.join(', ') + ')' : 'rgba(' + ch.join(', ') + ', ' + al + ')';
-    });
+    }
   }
   // CSS animations' clock: the host's timer clock (prelude.js __clock)
   // where there is one, so a page's timers and its CSS animations see the
@@ -11054,14 +11088,19 @@
   }
   // a keyframe's own properties computed over el's style without
   // animations (only what applyFrames reads), when each is a plain value of
-  // a longhand: no var(), percentage, keyword or font size (null otherwise,
-  // the whole style is computed then). A spring's keyframes are many, each
+  // a longhand, its var()s put in: no percentage, keyword or font size (null
+  // otherwise, the whole style is computed then). A spring's keyframes are many, each
   // met once: a whole style for each was 0.4 ms an element a frame.
   function frameValues(base, parent, decls) {
     var out = null, ctx = null;
     for (var n in decls) {
       var v = decls[n];
-      if (typeof v !== 'string' || base[n] === undefined || n === 'font-size' || n === 'font' || n.slice(0, 2) === '--' || v.indexOf('var(') >= 0 || v.indexOf('%') >= 0 || /^\s*(inherit|initial|unset|revert|revert-layer|currentcolor)\s*$/i.test(v) || /\d(ch|ex|cap|ic|lh|rlh)\b|currentcolor/i.test(v)) return null;
+      if (typeof v === 'string' && v.indexOf('var(') >= 0 && base._vars) {
+        varInvalid = false;
+        v = resolveVars(v, base._vars, 0);
+        if (varInvalid) return null;
+      }
+      if (typeof v !== 'string' || (base[n] === undefined && !PATCHED[n]) || n === 'font-size' || n === 'font' || n.slice(0, 2) === '--' || v.indexOf('var(') >= 0 || v.indexOf('%') >= 0 || /^\s*(inherit|initial|unset|revert|revert-layer|currentcolor)\s*$/i.test(v) || /\d(ch|ex|cap|ic|lh|rlh)\b|currentcolor/i.test(v)) return null;
       if (!out) { out = {}; ctx = { em: base._fontPx, rem: rootFontPx(), vw: viewport.w / 100, vh: viewport.h / 100 }; }
       out[n] = computeValue(n, v, ctx, parent, base);
     }
@@ -11084,7 +11123,10 @@
     for (var pk in props) {
       if (pk.slice(0, 2) === '--') continue;
       if (frameKeys) frameKeys[pk] = 1;
-      c[pk] = interpolateValue(pk, A.decls[pk] !== undefined || !from ? ca[pk] : c[pk], B.decls[pk] !== undefined || !to ? cb[pk] : c[pk], local);
+      // (its initial value when the style sets none: Tailwind's spin names
+      // its end only, and turned nothing until half way)
+      var under = c[pk] !== undefined ? c[pk] : INITIAL[pk];
+      c[pk] = interpolateValue(pk, A.decls[pk] !== undefined ? ca[pk] : under, B.decls[pk] !== undefined ? cb[pk] : under, local);
     }
   }
   // c is the style `base` with only `keys` changed (renderNode then takes
