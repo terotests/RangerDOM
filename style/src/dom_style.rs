@@ -55,6 +55,7 @@
 
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{Complex, CssParse, SelItem};
+use crate::dom_nodes::NodeTable;
 use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
 use ranger::cell::RefCell;
@@ -479,6 +480,8 @@ pub struct RuleSet {
 }
 
 pub struct DomStyle {
+    /// the document's elements for searches (T)
+    pub table: NodeTable,
     /// the elements by slot (0 none), and webapi.js's number for each
     pub els: Vec<El>,
     pub slot: HashMap<i64, usize>,
@@ -576,6 +579,7 @@ impl DomStyle {
     pub fn new() -> DomStyle {
         let mut s = DomStyle {
             els: Vec::new(),
+            table: NodeTable::new(),
             slot: HashMap::new(),
             xhtml: false,
             sels: HashMap::new(),
@@ -690,6 +694,10 @@ impl DomStyle {
             }
             let ks = self.whole.get(f[3]).unwrap().clone();
             return if f[2] == "g" { ks.rulesJson(f[4]) } else { ks.featured(f[4]) };
+        }
+        // (the document's elements, changes and a search: dom_nodes.rs)
+        if request.starts_with("\u{1}S\u{1}T\u{1}") {
+            return self.table.call(&request[5..]);
         }
         // (a page's markup, webapi.js rhtml)
         if request.starts_with("\u{1}SHTML\u{1}") {
