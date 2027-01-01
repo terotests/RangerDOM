@@ -1957,10 +1957,14 @@ impl DomStyle {
                     continue;
                 }
                 let key = format!("{}\u{1}{}", kid, t);
-                let tn = match self.textNodes.get(&kid) {
-                    Some(p) if p.0 == key => Some(p.1.clone()),
-                    _ => None,
-                };
+                // (no guard in the match: Ranger's C++ read the value
+                // before it knew there was one)
+                let mut tn: Option<Rc<RefCell<JsonValue>>> = None;
+                if let Some(p) = self.textNodes.get(&kid) {
+                    if p.0 == key {
+                        tn = Some(p.1.clone());
+                    }
+                }
                 let node = if tn.is_some() {
                     tn.unwrap()
                 } else {
