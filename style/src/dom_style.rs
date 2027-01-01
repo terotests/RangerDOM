@@ -32,7 +32,14 @@
 //!                          answered "!")
 //!   E  old new             a new session number: the page tells each
 //!                          element again, the rule sets and selectors stay
+//!   t  n key ua bits decls exp
+//!                          as s, of a sheet kept here whole (css_keep.rs)
+//!                          by its key: bits says 1 or 0 for each of its
+//!                          media queries, exp the declarations webapi.js
+//!                          expands, decls 1 with declarations (RX)
 //!   F  i,f,i,f…            flags changed (a media query answered anew)
+//!   D  i key bits          the same for the kept sheet key, whose rules
+//!                          are in the set in use from i on
 //!   Q  id pe session       which rules match element id (or its ::pe);
 //!                          "!" when `session` is not R's (a new host)
 //!   T                      what it did: {"queries", "elements", "rules",
@@ -46,6 +53,7 @@
 //! The rules come as webapi.js parsed them (parseComplex), so both match
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
+use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{Complex, CssParse, SelItem};
 use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
@@ -378,7 +386,7 @@ pub struct SheetRec {
     pub rules: Vec<Rc<Sel>>,
     pub flags: Vec<i64>,
     pub decls: Vec<Rc<RuleDecl>>,
-    pub keys: KeyIndex,
+    pub keys: Rc<KeyIndex>,
     pub sib: bool,
     pub has: bool,
 }
@@ -391,27 +399,58 @@ pub struct KeyIndex {
     pub lists: Vec<Vec<usize>>,
     /// the pseudo-elements that have rules
     pub pes: Vec<String>,
+    /// the keys, in the order they came
+    pub names: Vec<String>,
 }
 
 impl KeyIndex {
-    fn new() -> KeyIndex {
-        KeyIndex { at: HashMap::new(), lists: Vec::new(), pes: Vec::new() }
+    pub fn new() -> KeyIndex {
+        KeyIndex { at: HashMap::new(), lists: Vec::new(), pes: Vec::new(), names: Vec::new() }
     }
 
-    fn add(&mut self, key: &str, l: &Vec<usize>, base: usize) {
+    /// the place in lists of key's list, a new one when it has none
+    fn place(&mut self, key: &str) -> usize {
         let k = match self.at.get(key) {
             Some(&q) => q as i64,
             None => -1,
         };
-        let mut i = k;
-        if k < 0 {
-            i = self.lists.len() as i64;
-            self.at.insert(key.to_string(), i as usize);
-            self.lists.push(Vec::new());
+        if k >= 0 {
+            return k as usize;
         }
+        self.at.insert(key.to_string(), self.lists.len());
+        self.names.push(key.to_string());
+        self.lists.push(Vec::new());
+        self.lists.len() - 1
+    }
+
+    /// rule no under key
+    pub fn push(&mut self, key: &str, no: usize) {
+        let i = self.place(key);
+        self.lists[i].push(no);
+    }
+
+    /// the same, when it is not there already as the last one
+    pub fn pushOnce(&mut self, key: &str, no: usize) {
+        let i = self.place(key);
+        let n = self.lists[i].len();
+        if n == 0 || self.lists[i][n - 1] != no {
+            self.lists[i].push(no);
+        }
+    }
+
+    /// pseudo-element pe has rules
+    pub fn pe(&mut self, pe: &str) {
+        let p = pe.to_string();
+        if !self.pes.contains(&p) {
+            self.pes.push(p);
+        }
+    }
+
+    fn add(&mut self, key: &str, l: &Vec<usize>, base: usize) {
+        let i = self.place(key);
         // (pushed in place: a list taken out first is a copy in C++)
         for &r in l.iter() {
-            self.lists[i as usize].push(r + base);
+            self.lists[i].push(r + base);
         }
     }
 }
@@ -448,6 +487,8 @@ pub struct DomStyle {
     pub kept: HashMap<String, Rc<Vec<Rc<Sel>>>>,
     pub keptN: i64,
     pub keptSels: usize,
+    /// the sheets that stay here whole (css_keep.rs), by their key
+    pub whole: HashMap<String, Rc<KeptSheet>>,
     /// told something since: every ancestor filter is made again
     pub gen: i64,
     /// the rule set in use (webapi.js's number cur), and all it sent
@@ -538,6 +579,7 @@ impl DomStyle {
             kept: HashMap::new(),
             keptN: 0,
             keptSels: 0,
+            whole: HashMap::new(),
             gen: 1,
             rs: Rc::new(RefCell::new(RuleSet::new())),
             sibMiss: Rc::new(RefCell::new(Vec::new())),
@@ -635,6 +677,17 @@ impl DomStyle {
         if request.starts_with("\u{1}S\u{1}K\u{1}") {
             return self.keepSheet(&request[5..]);
         }
+        if request.starts_with("\u{1}S\u{1}L\u{1}") {
+            return self.keepWhole(&request[5..]);
+        }
+        if request.starts_with("\u{1}S\u{1}g\u{1}") || request.starts_with("\u{1}S\u{1}f\u{1}") {
+            let f: Vec<&str> = request.split('\u{1}').collect();
+            if f.len() < 5 || !self.whole.contains_key(f[3]) {
+                return "!".to_string();
+            }
+            let ks = self.whole.get(f[3]).unwrap().clone();
+            return if f[2] == "g" { ks.rulesJson(f[4]) } else { ks.featured(f[4]) };
+        }
         // (a page's markup, webapi.js rhtml)
         if request.starts_with("\u{1}SHTML\u{1}") {
             if request.len() < 8 {
@@ -660,6 +713,142 @@ impl DomStyle {
         }
         self.kept.insert(key, Rc::new(r.sels));
         r.json
+    }
+
+    /// L: a sheet read that stays here; what webapi.js needs of it
+    fn keepWhole(&mut self, css: &str) -> String {
+        self.keptN += 1;
+        let key = format!("{}:{}", self.keptN, css.len());
+        let ks = CssParse::keep_sheet(css);
+        self.keptSels += ks.sels.len();
+        if self.keptSels > MAX_KEPT {
+            self.kept = HashMap::new();
+            self.whole = HashMap::new();
+            self.keptSels = ks.sels.len();
+        }
+        let out = ks.summary(&key);
+        self.whole.insert(key, Rc::new(ks));
+        out
+    }
+
+    /// t: sheet f[1]'s rules are those of the one kept as f[2]. f[3] the
+    /// UA's, f[4] per media query whether it holds, f[5] with declarations,
+    /// f[6] those webapi.js expands (KeptSheet askedL), as s has them
+    fn wholeRules(&mut self, f: &Vec<&str>) {
+        if !self.whole.contains_key(f[2]) {
+            self.session = -1;
+            return;
+        }
+        let ks = self.whole.get(f[2]).unwrap().clone();
+        let ua = f[3] == "1";
+        let bits: Vec<u8> = f[4].as_bytes().to_vec();
+        let n = ks.sels.len();
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: ks.keys.clone(), sib: false, has: false };
+        let asked: Vec<&str> = f[6].split('\u{4}').collect();
+        let mut i = 0;
+        while i < n {
+            let sl = ks.sels[i].clone();
+            if selSib(&sl) {
+                r.sib = true;
+            }
+            if selHas(&sl) {
+                r.has = true;
+            }
+            r.flags.push(ks.flag(i, &bits));
+            if f[5] == "1" {
+                let mut rd = RuleDecl { ua: ua, s0: sl.spec[0], s1: sl.spec[1], s2: sl.spec[2], names: Vec::new(), vals: Vec::new(), imp: Vec::new(), del: Vec::new() };
+                let st = ks.style[i];
+                let mut q = 0;
+                while q < ks.decls[st].len() {
+                    let nm = ks.decls[st][q].0.clone();
+                    let v = ks.decls[st][q].1.clone();
+                    let imp = ks.decls[st][q].2;
+                    q += 1;
+                    let kind = expand_kind(&nm, &v);
+                    if kind == 3 {
+                        let a = match ks.asked.get(&format!("{}\u{1}{}", nm, v)) {
+                            Some(&x) => x,
+                            None => asked.len(),
+                        };
+                        if a < asked.len() {
+                            self.declsInto(asked[a], imp, &mut rd);
+                        }
+                        continue;
+                    }
+                    if kind == 0 {
+                        let nid = self.tree.name(&nm);
+                        let vid = self.tree.value(&v);
+                        rd.names.push(nid);
+                        rd.vals.push(vid);
+                        rd.imp.push(imp);
+                        rd.del.push(false);
+                        continue;
+                    }
+                    for (ln, lv) in expand_sides(&nm, &v, kind).iter() {
+                        let nid = self.tree.name(ln);
+                        let vid = self.tree.value(lv);
+                        rd.names.push(nid);
+                        rd.vals.push(vid);
+                        rd.imp.push(imp);
+                        rd.del.push(false);
+                    }
+                    // (the shorthand's own name goes)
+                    let nid = self.tree.name(&nm);
+                    let vid = self.tree.value("");
+                    rd.names.push(nid);
+                    rd.vals.push(vid);
+                    rd.imp.push(imp);
+                    rd.del.push(true);
+                }
+                r.decls.push(Rc::new(rd));
+            }
+            r.rules.push(sl);
+            i += 1;
+        }
+        if self.sheets.len() >= 512 {
+            self.sheets = HashMap::new();
+        }
+        self.sheets.insert(num(f[1]), Rc::new(r));
+    }
+
+    /// declarations as webapi.js rxDecls writes them (imp: important, when
+    /// the text does not say)
+    fn declsInto(&mut self, dt: &str, imp: bool, rd: &mut RuleDecl) {
+        if dt.is_empty() {
+            return;
+        }
+        for d in dt.split('\u{3}') {
+            let p: Vec<&str> = d.split('\u{2}').collect();
+            if p.len() < 4 {
+                continue;
+            }
+            let nid = self.tree.name(p[0]);
+            let vid = self.tree.value(p[1]);
+            rd.names.push(nid);
+            rd.vals.push(vid);
+            rd.imp.push(imp || p[2] == "1");
+            rd.del.push(p[3] == "1");
+        }
+    }
+
+    /// D: the media queries of the kept sheet f[2], whose rules are in the
+    /// rule set in use from f[1] on, answered again (f[3])
+    fn wholeMedia(&mut self, f: &Vec<&str>) {
+        if !self.whole.contains_key(f[2]) {
+            self.session = -1;
+            return;
+        }
+        let ks = self.whole.get(f[2]).unwrap().clone();
+        let base = num(f[1]) as usize;
+        let bits: Vec<u8> = f[3].as_bytes().to_vec();
+        let mut i = 0;
+        while i < ks.sels.len() {
+            if ks.media[i] >= 0 && base + i < self.rs.borrow().flags.len() {
+                self.rs.borrow_mut().flags[base + i] = ks.flag(i, &bits);
+            }
+            i += 1;
+        }
+        self.rxEpoch += 1;
     }
 
     /// n: selectors f[1].. are those of a kept sheet, f[4] of them from
@@ -746,6 +935,16 @@ impl DomStyle {
                 "s" => {
                     if f.len() >= 8 {
                         self.sheetRules(&f);
+                    }
+                }
+                "t" => {
+                    if f.len() >= 7 {
+                        self.wholeRules(&f);
+                    }
+                }
+                "D" => {
+                    if f.len() >= 4 {
+                        self.wholeMedia(&f);
                     }
                 }
                 "l" => {
@@ -986,7 +1185,8 @@ impl DomStyle {
 
     /// s: one sheet's rules
     fn sheetRules(&mut self, f: &Vec<&str>) {
-        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), sib: false, has: false };
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: Rc::new(KeyIndex::new()), sib: false, has: false };
+        let mut keys = KeyIndex::new();
         let ua = f[4] == "1";
         if !f[2].is_empty() {
             for t in f[2].split(',') {
@@ -1016,20 +1216,7 @@ impl DomStyle {
                 }
                 let sl = r.rules[i].clone();
                 let mut rd = RuleDecl { ua: ua, s0: sl.spec[0], s1: sl.spec[1], s2: sl.spec[2], names: Vec::new(), vals: Vec::new(), imp: Vec::new(), del: Vec::new() };
-                if !dt.is_empty() {
-                    for d in dt.split('\u{3}') {
-                        let p: Vec<&str> = d.split('\u{2}').collect();
-                        if p.len() < 4 {
-                            continue;
-                        }
-                        let nid = self.tree.name(p[0]);
-                        let vid = self.tree.value(p[1]);
-                        rd.names.push(nid);
-                        rd.vals.push(vid);
-                        rd.imp.push(p[2] == "1");
-                        rd.del.push(p[3] == "1");
-                    }
-                }
+                self.declsInto(dt, false, &mut rd);
                 r.decls.push(Rc::new(rd));
                 i += 1;
             }
@@ -1039,7 +1226,7 @@ impl DomStyle {
                 let p: Vec<&str> = e.split('\u{2}').collect();
                 if p.len() > 1 {
                     let l = placesOf(p[1]);
-                    r.keys.add(p[0], &l, 0);
+                    keys.add(p[0], &l, 0);
                 }
             }
         }
@@ -1048,14 +1235,12 @@ impl DomStyle {
                 let p: Vec<&str> = e.split('\u{2}').collect();
                 if p.len() > 2 {
                     let l = placesOf(p[2]);
-                    r.keys.add(&format!("{}\u{1}{}", p[0], p[1]), &l, 0);
-                    let pe = p[0].to_string();
-                    if !r.keys.pes.contains(&pe) {
-                        r.keys.pes.push(pe);
-                    }
+                    keys.add(&format!("{}\u{1}{}", p[0], p[1]), &l, 0);
+                    keys.pe(p[0]);
                 }
             }
         }
+        r.keys = Rc::new(keys);
         if self.sheets.len() >= 512 {
             self.sheets = HashMap::new();
         }
