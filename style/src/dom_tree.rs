@@ -871,6 +871,91 @@ impl DomTree {
         self.intern(c)
     }
 
+    /// webapi.js expandShorthand of a `background` whose var()s are
+    /// substituted: its longhands in names, vals
+    fn backgroundParts(&self, v: &str, names: &mut Vec<String>, vals: &mut Vec<String>) -> bool {
+        let mut bg: Vec<String> = Vec::new();
+        for t in split_value(v).iter() {
+            if t.contains('(') || !t.contains('/') {
+                bg.push(t.clone());
+                continue;
+            }
+            let mut j = 0;
+            for u in t.split('/') {
+                if j > 0 {
+                    bg.push("/".to_string());
+                }
+                if !u.is_empty() {
+                    bg.push(u.to_string());
+                }
+                j += 1;
+            }
+        }
+        let mut color = "transparent".to_string();
+        let mut image = "none".to_string();
+        let mut rep = String::new();
+        let mut pos = String::new();
+        let mut size = "auto".to_string();
+        let mut att = "scroll".to_string();
+        let mut i = 0;
+        while i < bg.len() {
+            let t = bg[i].clone();
+            let low = t.to_lowercase();
+            if low == "repeat" || low == "repeat-x" || low == "repeat-y" || low == "no-repeat" || low == "space" || low == "round" {
+                if !rep.is_empty() {
+                    rep.push(' ');
+                }
+                rep.push_str(&low);
+            } else if low == "scroll" || low == "fixed" || low == "local" {
+                att = low;
+            } else if t == "/" && i + 1 < bg.len() {
+                i += 1;
+                size = bg[i].clone();
+                if i + 1 < bg.len() && (bg[i + 1].to_lowercase() == "auto" || bg_measure(&bg[i + 1], false)) {
+                    i += 1;
+                    size = format!("{} {}", size, bg[i]);
+                }
+            } else if low == "left" || low == "right" || low == "top" || low == "bottom" || low == "center" || bg_measure(&t, true) {
+                if !pos.is_empty() {
+                    pos.push(' ');
+                }
+                pos.push_str(&low);
+            } else if !t.starts_with("var(") && self.colorWord(&t, &low) {
+                color = t;
+            } else if t.starts_with("url") || t.starts_with("linear-gradient") || t.starts_with("radial-gradient") || t.starts_with("repeating-") || t.starts_with("conic-gradient") {
+                image = t;
+            }
+            i += 1;
+        }
+        if rep.is_empty() {
+            rep = "repeat".to_string();
+        }
+        if pos.is_empty() {
+            pos = "0% 0%".to_string();
+        }
+        let ns = ["background-color", "background-image", "background-repeat", "background-position", "background-size", "background-attachment"];
+        for n in ns.iter() {
+            names.push(n.to_string());
+        }
+        vals.push(color);
+        vals.push(image);
+        vals.push(rep);
+        vals.push(pos);
+        vals.push(size);
+        vals.push(att);
+        true
+    }
+
+    /// webapi.js isColorWord
+    fn colorWord(&self, t: &str, low: &str) -> bool {
+        for p in ["#", "rgb", "hsl", "hwb", "lab", "lch", "oklab", "oklch", "color(", "var("].iter() {
+            if t.starts_with(*p) {
+                return true;
+            }
+        }
+        t == "transparent" || t == "currentcolor" || t == "currentColor" || self.named.contains_key(low)
+    }
+
     fn fail(&mut self, why: &str) {
         if !self.bad {
             self.bad = true;
@@ -1000,7 +1085,8 @@ impl DomTree {
                     let name = self.names[n].clone();
                     let mut ln: Vec<String> = Vec::new();
                     let mut lv: Vec<String> = Vec::new();
-                    if !expand_shorthand(&name, &v, &mut ln, &mut lv) {
+                    let known = if name == "background" { self.backgroundParts(&v, &mut ln, &mut lv) } else { expand_shorthand(&name, &v, &mut ln, &mut lv) };
+                    if !known {
                         self.fail(&format!("var() in {}", name));
                         return 0;
                     }
@@ -2801,18 +2887,50 @@ fn is_length(t: &str) -> bool {
     u.is_empty() || " px em rem % vh vw vmin vmax pt pc in cm mm q ch ex ".contains(&format!(" {} ", u))
 }
 
+/// /^[\d.]+[a-z%]*$/i; of a position, /^-?[\d.]+([a-z]+|%)?$/i
+fn bg_measure(t: &str, pos: bool) -> bool {
+    let bs: Vec<u8> = t.as_bytes().to_vec();
+    let mut i: usize = 0;
+    if pos && i < bs.len() && bs[i] == 45 {
+        i += 1;
+    }
+    let d0 = i;
+    while i < bs.len() && ((bs[i] >= 48 && bs[i] <= 57) || bs[i] == 46) {
+        i += 1;
+    }
+    if i == d0 {
+        return false;
+    }
+    if pos && i + 1 == bs.len() && bs[i] == 37 {
+        return true;
+    }
+    while i < bs.len() {
+        let c = bs[i];
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (!pos && c == 37)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// webapi.js expandShorthand of a shorthand whose var() is substituted:
 /// its longhands in names, vals; false for one left to webapi.js
 fn expand_shorthand(n: &str, v: &str, names: &mut Vec<String>, vals: &mut Vec<String>) -> bool {
     let p = split_value(v);
     if p.is_empty() {
         // (nothing substituted: no part has a value)
-        return n != "flex" && !n.starts_with("border") || n.ends_with("-width") || n.ends_with("-style") || n.ends_with("-color");
+        return n != "flex" && !n.starts_with("border") || n == "border-radius" || n.ends_with("-width") || n.ends_with("-style") || n.ends_with("-color");
     }
     let sides = ["top", "right", "bottom", "left"];
     if n == "margin" || n == "padding" || n == "inset" || n == "border-width" || n == "border-style" || n == "border-color" || n == "border-radius" {
+        // (an ellipse's first radii only, as webapi.js has it)
         if n == "border-radius" && v.contains('/') {
-            return false;
+            let h = v.split('/').next().unwrap().to_string();
+            if h.contains('/') {
+                return false;
+            }
+            return expand_shorthand(n, &h, names, vals);
         }
         if p.len() > 4 {
             return false;
