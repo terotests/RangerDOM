@@ -68,12 +68,13 @@
   // registered custom properties (@property, CSS.registerProperty): name ->
   // { inh, init }; the first registration of a name stands, the API's over
   // a rule's
-  var regProps = null, regNoInherit = false;
+  var regProps = null, regNoInherit = false, regGen = 0;
   function registerProp(name, inh, init, api) {
     var had = regProps && regProps[name], iv = init === undefined || init === null ? undefined : String(init).trim();
     if (had && had.api && !api) return false;
     if (had && had.inh === !!inh && had.init === iv) { had.api = had.api || !!api; return false; }
     (regProps || (regProps = {}))[name] = { inh: !!inh, init: iv, api: !!api };
+    regGen++;
     regNoInherit = false;
     for (var k in regProps) if (!regProps[k].inh) regNoInherit = true;
     changed();
@@ -7640,13 +7641,13 @@
   // reads it as parseSheetText below does and answers the rules as JSON
   // (their declarations and parsed selectors too), so the engine does not
   // walk the text. Any engine the page runs on gives __hostSync; a request
-  // `U+0001 S C U+0001 text` is CssParse's. Off until __webdom.rcss(true)
+  // `U+0001 S U+0001 C U+0001 text` is CssParse's. Off until __webdom.rcss(true)
   // finds a host that answers; rcssCheck(true) reads each sheet both ways
   // and keeps where they differ.
   var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
   function rcssSheet(css, sheet) {
     var t0 = Date.now(), ans;
-    try { ans = __hostSync('\u0001SC\u0001' + css); } catch (e) { return null; }
+    try { ans = __hostSync('\u0001S\u0001C\u0001' + css); } catch (e) { return null; }
     if (typeof ans !== 'string' || ans.charAt(0) !== '[') return null;
     var rules = [], arr = JSON.parse(ans);
     rcssBuild(arr, rules, sheet);
@@ -8787,6 +8788,7 @@
               var t = JSON.stringify(sl);
               no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t));
               rsxOps.push('S\u0001' + no + '\u0001' + t);
+              if (t.indexOf('"n":"has"') >= 0) rsxHasNeeds(sl);
             }
             if (rsxSelSt[no]) st = true;
             sels.push(no); flags.push(rsxFlagOf(w, pe)); pes.push(pe);
@@ -8807,6 +8809,24 @@
     if (rxOn) rsxOps.push(rxDecls(rs));
     rs._rxS = rsxHostN;
     rsxUse(rs, st);
+  }
+  // the classes :has() arguments' subjects need (relClassNeed): the host
+  // is told which of them the page has (O), as matchPseudo skips the others
+  var rsxHasCk = Object.create(null), rsxHasH = -1, rsxHasTold = Object.create(null), rsxHasN = 0, rsxHasToldN = -1;
+  function rsxHasNeeds(sl) {
+    if (rsxHasH !== rsxHostN) { rsxHasCk = Object.create(null); rsxHasTold = Object.create(null); rsxHasH = rsxHostN; rsxHasN = 0; rsxHasToldN = -1; }
+    (function walk(x) {
+      if (!x || typeof x !== 'object') return;
+      if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) walk(x[i]); return; }
+      if (x.t === 'pseudo' && x.n === 'has' && x.list) for (var j = 0; j < x.list.length; j++) { var c = relClassNeed(x.list[j]); if (c !== null && !rsxHasCk[c]) { rsxHasCk[c] = true; rsxHasN++; } }
+      for (var k in x) if (k !== 't' && k !== 'n') walk(x[k]);
+    })(sl);
+  }
+  function rsxHasTell() {
+    if (rsxHasH !== rsxHostN || !rsxHasN) return;
+    var dc = docClasses(), out = [];
+    for (var c in rsxHasCk) if (!rsxHasTold[c] && dc[c]) { rsxHasTold[c] = true; out.push(c); }
+    if (out.length) rsxOps.push('O\u0001' + out.join(' '));
   }
   var rsxSetN = 0, rsxPe = null;
   function rsxUse(rs, st) {
@@ -8925,7 +8945,7 @@
   // the host keeps is the page's: a new host (a restored snapshot) is told
   // again (V). Off by default; a host that has no DomTree answers "-" and
   // webapi.js renders.
-  var rxOn = false, rxSuspend = 0, rxTablesH = -1, rxCs = new Map(), rxCsH = -1, rxPsN = 0, rxEls = new Map();
+  var rxOn = false, rxSuspend = 0, rxTablesH = -1, rxRegH = -1, rxRegG = -1, rxCs = new Map(), rxCsH = -1, rxPsN = 0, rxEls = new Map();
   // (rxHoleDelta: a host whose DomStyle puts in the nodes it keeps by
   // number takes the holes as deltas, __webdom.rxHoleDelta)
   var rxHoleDelta = false;
@@ -8967,33 +8987,57 @@
   function rxTables() {
     var named = {};
     for (var c in NAMED_COLORS) if (NAMED_COLORS[c]) named[c] = NAMED_COLORS[c];
-    return 'I\u0001' + JSON.stringify({ inh: Object.keys(INHERITED), init: INITIAL, named: named });
+    // (the shorthands whose parts are known only once var() is substituted)
+    var sh = [];
+    for (var sn in SHORTHANDS) { var sl = expandShorthand(sn, 'var(--x)'); if (sl && sl[sn] !== undefined) sh.push(sn); }
+    var bl = expandShorthand('background', 'var(--x)');
+    if (bl && bl.background !== undefined) sh.push('background');
+    return 'I\u0001' + JSON.stringify({ inh: Object.keys(INHERITED), init: INITIAL, named: named, sh: sh });
   }
-  // a webapi.js style the host takes (C), by its number; null: one the host
-  // cannot style under (custom properties)
+  // a webapi.js style the host takes (C), by its number
   function rxPs(ps) {
     if (!ps) return 0;
     if (ps._rxH === rsxHostN) return ps._rxN;
-    if (ps._vars) for (var vk in ps._vars) return null;
     var p = {}, cc = [];
     for (var k in ps) if (k.charAt(0) !== '_' && typeof ps[k] === 'string') p[k] = ps[k];
     if (ps._cc) for (var ck in ps._cc) cc.push(ck);
-    var n = ++rxPsN;
-    rsxOps.push('C\u0001' + n + '\u0001' + JSON.stringify({ p: p, f: ps._fontPx, k: ps._fsKw !== false, c: cc }));
+    var n = ++rxPsN, o = { p: p, f: ps._fontPx, k: ps._fsKw !== false, c: cc };
+    // (its custom properties, A: once a host, by varsId; null an
+    // invalid one)
+    var vs = ps._vars, any = false;
+    if (vs) for (var vk in vs) { any = true; break; }
+    if (any) {
+      o.v = varsId(vs);
+      if (vs._rxVH !== rsxHostN) {
+        var w = {};
+        for (var vn in vs) w[vn] = vs[vn] === undefined ? null : vs[vn];
+        rsxOps.push('A\u0001' + o.v + '\u0001' + JSON.stringify(w));
+        Object.defineProperty(vs, '_rxVH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
+      }
+    }
+    rsxOps.push('C\u0001' + n + '\u0001' + JSON.stringify(o));
     Object.defineProperty(ps, '_rxH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
     Object.defineProperty(ps, '_rxN', { value: n, enumerable: false, configurable: true, writable: true });
     return n;
   }
   // a host style as a webapi.js one (computeStyle1's shape), the same
   // object for the same number while the host is the same
-  var rxNoVars = {};
+  // (custom properties, by the host's number for them: the same object
+  // for the same number while the host is the same)
+  var rxNoVars = {}, rxVars = new Map();
   function rxCsOf(n, json) {
-    if (rxCsH !== rsxHostN) { rxCs = new Map(); rxCsH = rsxHostN; }
+    if (rxCsH !== rsxHostN) { rxCs = new Map(); rxVars = new Map(); rxCsH = rsxHostN; }
     var o = rxCs.get(n);
     if (o) return o;
     if (json === undefined) return null;
     var j = JSON.parse(json);
-    o = { _vars: rxNoVars };
+    var vs = rxNoVars;
+    if (j.v) {
+      if (j.w) { vs = {}; for (var wn in j.w) vs[wn] = j.w[wn] === null ? undefined : j.w[wn]; rxVars.set(j.v, vs); }
+      else vs = rxVars.get(j.v);
+      if (!vs) return null;
+    }
+    o = { _vars: vs };
     for (var k in j.p) o[k] = j.p[k];
     o._fontPx = j.f; o._fsKw = j.k;
     if (j.c.length) { var cc = {}; for (var i = 0; i < j.c.length; i++) cc[j.c[i]] = true; Object.defineProperty(o, '_cc', { value: cc, enumerable: false, configurable: true, writable: true }); }
@@ -9110,12 +9154,9 @@
     // the box, each child alone was a request of its own)
     var vp = virtOn ? n.parentNode : null;
     if (vp && vp._c.length >= 32) return null;
-    // (a parent with custom properties: nothing sent, nothing kept)
-    if (parentStyle && parentStyle._vars && parentStyle._rxH !== rsxHostN) for (var vk in parentStyle._vars) { rxNote('parent custom properties'); return null; }
     var rs = scopeRuleSet(doc, null);
     rxPrepAll(rs);
     var psN = rxPs(parentStyle);
-    if (psN === null) { rxNote('parent custom properties'); return null; }
     rxBases();
     rxTell(n);
     var root = doc.documentElement, rpx = root ? computedOf(root)._fontPx : 16;
@@ -9227,7 +9268,15 @@
   // rsxPrep, and the tables and the declarations the host styles by
   function rxPrepAll(rs) {
     rsxPrep(rs);
-    if (rxTablesH !== rsxHostN) { rsxOps.push(rxTables()); rxTablesH = rsxHostN; }
+    if (rxTablesH !== rsxHostN) { rsxOps.push(rxTables()); rxTablesH = rsxHostN; rxRegH = -1; }
+    // (the registered custom properties, M, again when they changed)
+    if (regProps && (rxRegH !== rsxHostN || rxRegG !== regGen)) {
+      var rl = [];
+      for (var rk in regProps) rl.push([rk, regProps[rk].inh, regProps[rk].init === undefined ? null : regProps[rk].init]);
+      rsxOps.push('M\u0001' + JSON.stringify(rl));
+      rxRegH = rsxHostN; rxRegG = regGen;
+    }
+    rsxHasTell();
   }
   // (a restored page, or a host that let go of what it had: told again,
   // and nothing named by an earlier host's number)
@@ -16483,7 +16532,7 @@
     rcss: function (on) {
       if (on === undefined) return rcssOn;
       var ok = false;
-      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001SC\u0001') === '[]'; } catch (e) { ok = false; } }
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001C\u0001') === '[]'; } catch (e) { ok = false; } }
       rcssOn = ok;
       return rcssOn;
     },

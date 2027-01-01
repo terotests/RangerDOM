@@ -36,11 +36,22 @@ pub struct Cs {
     pub ia: bool,
     /// the session webapi.js was last given this style in
     pub sent: i64,
+    /// its custom properties (DomTree's number for them, 0 none)
+    pub vars: usize,
+}
+
+/// custom properties (computeStyle's _vars): the element's own over its
+/// parent's (a chain, as webapi.js's prototype one; GitHub's Primer has
+/// some 2000 on :root); a value -1 is guaranteed-invalid (undefined)
+pub struct Vars {
+    pub parent: usize,
+    pub keys: Vec<usize>,
+    pub map: HashMap<usize, i64>,
 }
 
 impl Cs {
     pub fn new() -> Cs {
-        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1 }
+        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1, vars: 0 }
     }
     /// the value of name (-1 none)
     pub fn get(&self, n: usize) -> i64 {
@@ -52,6 +63,10 @@ impl Cs {
             return v;
         }
         -1
+    }
+    /// a copy (marked unsent)
+    pub fn copy(&self) -> Cs {
+        Cs { order: self.order.clone(), vals: self.vals.clone(), fontPx: self.fontPx, fsKw: self.fsKw, cc: self.cc.clone(), ia: self.ia, sent: -1, vars: self.vars }
     }
     pub fn has(&self, n: usize) -> bool {
         n < self.vals.len() && self.vals[n] != -2
@@ -118,6 +133,23 @@ pub struct DomTree {
     /// the styles by number (0 none), and by what they hold
     pub styles: Vec<Rc<Cs>>,
     pub styleId: HashMap<String, usize>,
+    /// custom properties by number (0 none), made once for the same
+    /// parent's and the same own ones; webapi.js's numbers for the ones it
+    /// sent (W); the session each was last sent in
+    pub varSets: Vec<Rc<Vars>>,
+    pub varMemo: HashMap<String, usize>,
+    pub extVars: HashMap<i64, usize>,
+    pub varSent: Vec<i64>,
+    /// the shorthands webapi.js expands only once var() is substituted
+    pub shorthand: Vec<bool>,
+    /// registered custom properties (@property): name, inherits, initial
+    /// value (-1 none); whether one does not inherit
+    pub regNames: Vec<usize>,
+    pub regInh: Vec<bool>,
+    pub regInit: Vec<i64>,
+    pub regNoInherit: bool,
+    /// resolveVars met a var() of an unset property with no fallback
+    pub varInvalid: bool,
     /// a value DomTree cannot compute was met (the element is a hole)
     pub bad: bool,
     pub why: String,
@@ -168,6 +200,16 @@ impl DomTree {
             hasTables: false,
             styles: Vec::new(),
             styleId: HashMap::new(),
+            varSets: Vec::new(),
+            varMemo: HashMap::new(),
+            extVars: HashMap::new(),
+            varSent: Vec::new(),
+            shorthand: Vec::new(),
+            varInvalid: false,
+            regNames: Vec::new(),
+            regInh: Vec::new(),
+            regInit: Vec::new(),
+            regNoInherit: false,
             bad: false,
             why: String::new(),
             nDisplay: 0,
@@ -217,6 +259,16 @@ impl DomTree {
         self.styles = Vec::new();
         self.styles.push(Rc::new(Cs::new()));
         self.styleId = HashMap::new();
+        self.varSets = Vec::new();
+        self.varSets.push(Rc::new(Vars { parent: 0, keys: Vec::new(), map: HashMap::new() }));
+        self.varMemo = HashMap::new();
+        self.extVars = HashMap::new();
+        self.varSent = vec![-1];
+        self.shorthand = Vec::new();
+        self.regNames = Vec::new();
+        self.regInh = Vec::new();
+        self.regInit = Vec::new();
+        self.regNoInherit = false;
         self.nDisplay = self.name("display");
         self.nPosition = self.name("position");
         self.nColor = self.name("color");
@@ -259,6 +311,7 @@ impl DomTree {
         self.inherited.push(false);
         self.initial.push(-1);
         self.kind.push(-1);
+        self.shorthand.push(false);
         k
     }
     /// DomTree's number for a value
@@ -317,6 +370,15 @@ impl DomTree {
             self.kind[k] = JsonValue::intOf(&kinds.borrow().items[q].clone(), 0);
             q += 1;
         }
+        let sh = v.borrow().get("sh");
+        let shn = sh.borrow().count();
+        let mut si = 0;
+        while si < shn {
+            let nm = sh.borrow().item(si).borrow().text();
+            let k = self.name(&nm);
+            self.shorthand[k] = true;
+            si += 1;
+        }
         let named = v.borrow().get("named");
         let nk = named.borrow().keys.clone();
         let mut r = 0;
@@ -341,6 +403,8 @@ impl DomTree {
         key.push_str(&js_num(c.fontPx));
         key.push(if c.fsKw { 'k' } else { '-' });
         key.push(if c.ia { 'a' } else { '-' });
+        key.push_str(&c.vars.to_string());
+        key.push('v');
         for &n in c.cc.iter() {
             key.push_str(&n.to_string());
             key.push(',');
@@ -357,7 +421,7 @@ impl DomTree {
 
     /// a style as webapi.js takes it (rxCs): {"p": {name: value}, "f":
     /// font px, "k": its size from the keywords, "c": [currentcolor names]}
-    pub fn styleJson(&self, id: usize) -> String {
+    pub fn styleJson(&mut self, id: usize, session: i64) -> String {
         let c = self.styles[id].clone();
         let mut out = String::from("{\"p\":{");
         let mut first = true;
@@ -387,8 +451,287 @@ impl DomTree {
             out.push_str(&JsonValue::quote(&self.names[c.cc[i]]));
             i += 1;
         }
-        out.push_str("]}");
+        out.push(']');
+        // (its custom properties by number: what they are only the first
+        // time in a session, "w")
+        if c.vars != 0 {
+            out.push_str(",\"v\":");
+            out.push_str(&c.vars.to_string());
+            if self.varSent[c.vars] != session {
+                self.varSent[c.vars] = session;
+                out.push_str(",\"w\":");
+                out.push_str(&self.varsJson(c.vars));
+            }
+        }
+        out.push('}');
         out
+    }
+
+    /// custom property n in vars: its value (-1 guaranteed-invalid), -2
+    /// not there
+    pub fn varOf(&self, vars: usize, n: usize) -> i64 {
+        let mut k = vars;
+        while k != 0 {
+            let vs = self.varSets[k].clone();
+            if let Some(&v) = vs.map.get(&n) {
+                return v;
+            }
+            k = vs.parent;
+        }
+        -2
+    }
+
+    /// vars as one object: {name: value}, null guaranteed-invalid
+    pub fn varsJson(&self, vars: usize) -> String {
+        let mut seen: HashMap<usize, bool> = HashMap::new();
+        let mut out = String::from("{");
+        let mut first = true;
+        let mut k = vars;
+        while k != 0 {
+            let vs = self.varSets[k].clone();
+            for &n in vs.keys.iter() {
+                if seen.contains_key(&n) {
+                    continue;
+                }
+                seen.insert(n, true);
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&JsonValue::quote(&self.names[n]));
+                out.push(':');
+                let v = match vs.map.get(&n) {
+                    Some(&x) => x,
+                    None => -1,
+                };
+                if v < 0 {
+                    out.push_str("null");
+                } else {
+                    out.push_str(&JsonValue::quote(&self.values[v as usize]));
+                }
+            }
+            k = vs.parent;
+        }
+        out.push('}');
+        out
+    }
+
+    /// webapi.js's custom properties (W) by its number n
+    pub fn varsFrom(&mut self, n: i64, json: &str) {
+        let p = JsonParser::parse(json.to_string());
+        let v = p.borrow_mut().value();
+        if !p.borrow().ok {
+            return;
+        }
+        let mut vs = Vars { parent: 0, keys: Vec::new(), map: HashMap::new() };
+        let keys = v.borrow().keys.clone();
+        let mut i = 0;
+        while i < keys.len() {
+            let k = self.name(&keys[i]);
+            let it = v.borrow().items[i].clone();
+            let mut vid: i64 = -1;
+            if it.borrow().kind == 3 {
+                let tv = it.borrow().str.clone();
+                vid = self.value(&tv);
+            }
+            if !vs.map.contains_key(&k) {
+                vs.keys.push(k);
+            }
+            vs.map.insert(k, vid);
+            i += 1;
+        }
+        let id = self.varSets.len();
+        self.varSets.push(Rc::new(vs));
+        self.varSent.push(-1);
+        self.extVars.insert(n, id);
+    }
+
+    /// the registered custom properties (M): [[name, inherits, initial
+    /// or null]...]
+    pub fn setRegistered(&mut self, json: &str) {
+        let p = JsonParser::parse(json.to_string());
+        let v = p.borrow_mut().value();
+        if !p.borrow().ok {
+            return;
+        }
+        self.regNames = Vec::new();
+        self.regInh = Vec::new();
+        self.regInit = Vec::new();
+        self.regNoInherit = false;
+        let n = v.borrow().count();
+        let mut i = 0;
+        while i < n {
+            let it = v.borrow().item(i);
+            let nm = it.borrow().item(0).borrow().text();
+            let k = self.name(&nm);
+            let inh = it.borrow().item(1).borrow().text() == "true";
+            let iv = it.borrow().item(2);
+            let mut init: i64 = -1;
+            if iv.borrow().kind == 3 {
+                let t = iv.borrow().str.clone();
+                init = self.value(&t);
+            }
+            self.regNames.push(k);
+            self.regInh.push(inh);
+            self.regInit.push(init);
+            if !inh {
+                self.regNoInherit = true;
+            }
+            i += 1;
+        }
+        // (the properties made are of the registrations there were)
+        self.varMemo = HashMap::new();
+    }
+
+    /// the custom properties of an element of declarations spec under
+    /// parent style pc (computeStyle1's vars)
+    pub fn varsFor(&mut self, spec: &Cs, pc: &Cs, hasP: bool) -> usize {
+        let pv = if hasP { pc.vars } else { 0 };
+        let mut own = false;
+        for &n in spec.order.iter() {
+            if self.names[n].starts_with("--") {
+                own = true;
+                break;
+            }
+        }
+        // (a registered property that does not inherit starts again at its
+        // initial value: the parent's only when it has those)
+        if self.regNoInherit && hasP && !own {
+            let mut r = 0;
+            while r < self.regNames.len() {
+                if !self.regInh[r] {
+                    let mut x = self.varOf(pv, self.regNames[r]);
+                    if x < 0 {
+                        x = -1;
+                    }
+                    if x != self.regInit[r] {
+                        own = true;
+                        break;
+                    }
+                }
+                r += 1;
+            }
+        }
+        if !own && (hasP || self.regNames.is_empty()) {
+            return pv;
+        }
+        let mut key = pv.to_string();
+        for &n in spec.order.iter() {
+            if self.names[n].starts_with("--") {
+                key.push(';');
+                key.push_str(&n.to_string());
+                key.push(':');
+                key.push_str(&spec.vals[n].to_string());
+            }
+        }
+        if let Some(&k) = self.varMemo.get(&key) {
+            return k;
+        }
+        let id = self.varSets.len();
+        let mut vs = Vars { parent: pv, keys: Vec::new(), map: HashMap::new() };
+        let mut r = 0;
+        while r < self.regNames.len() {
+            if !hasP || !self.regInh[r] {
+                let k = self.regNames[r];
+                if !vs.map.contains_key(&k) {
+                    vs.keys.push(k);
+                }
+                vs.map.insert(k, self.regInit[r]);
+            }
+            r += 1;
+        }
+        for &n in spec.order.iter() {
+            if self.names[n].starts_with("--") {
+                if !vs.map.contains_key(&n) {
+                    vs.keys.push(n);
+                }
+                vs.map.insert(n, spec.get(n));
+            }
+        }
+        self.varSets.push(Rc::new(vs));
+        self.varSent.push(-1);
+        // (custom properties may use each other; one that refers to an
+        // unset property with no fallback is guaranteed-invalid. Only the
+        // element's own: the parent's were resolved there)
+        for &n in spec.order.iter() {
+            if !self.names[n].starts_with("--") {
+                continue;
+            }
+            let cur = self.varOf(id, n);
+            if cur < 0 || !self.values[cur as usize].contains("var(") {
+                continue;
+            }
+            self.varInvalid = false;
+            let t = self.values[cur as usize].clone();
+            let rv = self.resolveVars(&t, id, 0);
+            let nv = if self.varInvalid { -1 } else { self.value(&rv) };
+            let mut vs2 = Vars { parent: pv, keys: Vec::new(), map: HashMap::new() };
+            {
+                let old = self.varSets[id].clone();
+                vs2.keys = old.keys.clone();
+                for &q in old.keys.iter() {
+                    let x = match old.map.get(&q) {
+                        Some(&y) => y,
+                        None => -1,
+                    };
+                    vs2.map.insert(q, x);
+                }
+            }
+            vs2.map.insert(n, nv);
+            self.varSets[id] = Rc::new(vs2);
+        }
+        self.varMemo.insert(key, id);
+        id
+    }
+
+    /// webapi.js resolveVars: each var() in v substituted (its fallback,
+    /// or nothing and varInvalid, when the property is not set)
+    pub fn resolveVars(&mut self, v: &str, vars: usize, depth: i64) -> String {
+        if depth > 20 || !v.contains("var(") {
+            return v.to_string();
+        }
+        let bs: Vec<u8> = v.as_bytes().to_vec();
+        let mut out = String::new();
+        let mut i: usize = 0;
+        loop {
+            let k = find_at(v, "var(", i);
+            if k < 0 {
+                out.push_str(&v[i..]);
+                break;
+            }
+            let ku = k as usize;
+            out.push_str(&v[i..ku]);
+            let close = find_close(&bs, ku + 3);
+            if close < 0 {
+                out.push_str(&v[ku..]);
+                break;
+            }
+            let cu = close as usize;
+            let inner = v[ku + 4..cu].to_string();
+            let comma = find_at(&inner, ",", 0);
+            let name = (if comma < 0 { inner.clone() } else { inner[0..comma as usize].to_string() }).trim().to_string();
+            let hasFb = comma >= 0;
+            let fb = if hasFb { inner[comma as usize + 1..].trim().to_string() } else { String::new() };
+            let mut val = String::new();
+            let mut set = false;
+            if let Some(&nid) = self.nameId.get(&name) {
+                let x = self.varOf(vars, nid);
+                if x >= 0 && self.values[x as usize] != "initial" {
+                    val = self.values[x as usize].clone();
+                    set = true;
+                }
+            }
+            if !set {
+                if !hasFb {
+                    self.varInvalid = true;
+                }
+                val = fb;
+            }
+            let r = self.resolveVars(&val, vars, depth + 1);
+            out.push_str(&r);
+            i = cu + 1;
+        }
+        out.trim().to_string()
     }
 
     /// webapi.js's style object (P) as one of DomTree's
@@ -426,6 +769,13 @@ impl DomTree {
             c.cc.push(k);
             j += 1;
         }
+        let vn = v.borrow().get("v");
+        if vn.borrow().kind == 2 {
+            let w = parse_float(&vn.borrow().numText) as i64;
+            if let Some(&k) = self.extVars.get(&w) {
+                c.vars = k;
+            }
+        }
         self.intern(c)
     }
 
@@ -446,6 +796,8 @@ impl DomTree {
         let pc = self.styles[parent].clone();
         let hasP = parent != 0;
         let mut out = Cs::new();
+        out.vars = self.varsFor(spec, &pc, hasP);
+        let vars = out.vars;
         // inherited from the parent first
         if hasP {
             let inh = self.inhOrder.clone();
@@ -461,7 +813,8 @@ impl DomTree {
         let rootPx0 = if root { 16.0 } else { rootPx };
         let fsRaw = spec.get(self.nFontSize);
         if spec.has(self.nFontSize) && fsRaw >= 0 {
-            let mut fs = self.text(fsRaw);
+            let fs0 = self.text(fsRaw);
+            let mut fs = self.resolveVars(&fs0, vars, 0);
             if fs == "inherit" {
                 fs = if hasP { self.text(pc.get(self.nFontSize)) } else { "16px".to_string() };
             }
@@ -506,10 +859,19 @@ impl DomTree {
                 continue;
             }
             let vid = spec.get(n);
-            if vid < 0 {
+            if vid < 0 || self.names[n].starts_with("--") {
                 continue;
             }
-            let v = self.text(vid);
+            let mut v = self.text(vid);
+            if v.contains("var(") {
+                v = self.resolveVars(&v, vars, 0);
+                // (a shorthand's parts are known once it is substituted:
+                // webapi.js's expandShorthand)
+                if self.shorthand[n] {
+                    self.fail("var() shorthand");
+                    return 0;
+                }
+            }
             let kw = v.to_lowercase();
             if kw == "inherit" {
                 let cc = hasP && contains_name(&pc.cc, n);
@@ -1130,6 +1492,68 @@ impl DomTree {
 }
 
 // ---- values
+
+/// where what is in v from byte at (-1 none)
+pub fn find_at(v: &str, what: &str, at: usize) -> i64 {
+    let bs = v.as_bytes();
+    let ws = what.as_bytes();
+    if ws.len() > bs.len() {
+        return -1;
+    }
+    let mut i = at;
+    while i + ws.len() <= bs.len() {
+        let mut j = 0;
+        while j < ws.len() && bs[i + j] == ws[j] {
+            j += 1;
+        }
+        if j == ws.len() {
+            return i as i64;
+        }
+        i += 1;
+    }
+    -1
+}
+
+/// webapi.js findClose for ( ): the ) that closes the ( at or after i,
+/// quotes and escapes skipped (-1 none)
+pub fn find_close(bs: &Vec<u8>, i: usize) -> i64 {
+    let mut depth: i64 = 0;
+    let mut q: u8 = 0;
+    let mut k = i;
+    while k < bs.len() {
+        let ch = bs[k];
+        if q != 0 {
+            if ch == 92 {
+                k += 2;
+                continue;
+            }
+            if ch == q {
+                q = 0;
+            }
+            k += 1;
+            continue;
+        }
+        if ch == 34 || ch == 39 {
+            q = ch;
+            k += 1;
+            continue;
+        }
+        if ch == 92 {
+            k += 2;
+            continue;
+        }
+        if ch == 40 {
+            depth += 1;
+        } else if ch == 41 {
+            depth -= 1;
+            if depth == 0 {
+                return k as i64;
+            }
+        }
+        k += 1;
+    }
+    -1
+}
 
 fn contains_name(l: &Vec<usize>, n: usize) -> bool {
     for &x in l.iter() {
