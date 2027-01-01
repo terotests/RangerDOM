@@ -23,11 +23,15 @@
 //!   [5, type, text, name]  any other @-rule with a block (font-face 5,
 //!                          keyframes 7, 0)
 //!   [6, url]               an @import's address
+//!   [7, key, asks]         last, when DomStyle keeps the selectors (read)
 //!
 //! Each step is webapi.js's own, in the same order, so both give the same
 //! rules (`__webdom.rcssCheck`). Strings are JavaScript's there and UTF-8
 //! here: white space is JavaScript's (`\s`, trim), and a length compared
 //! is of ASCII characters only.
+
+use crate::dom_style::{selAsks, selFrom, Sel};
+use std::rc::Rc;
 
 /// JavaScript's white space (`\s`, String.prototype.trim)
 pub fn js_ws(c: char) -> bool {
@@ -2675,16 +2679,27 @@ struct Nested {
     body: String,
 }
 
+/// CssParse::read's answer
+pub struct SheetRead {
+    pub json: String,
+    pub sels: Vec<Rc<Sel>>,
+}
+
 /// A style sheet read into the JSON above (CssParse::sheet).
 pub struct CssParse {
     out: String,
+    /// the selectors as DomStyle matches them, in the order of the answer
+    /// (read, with a key: keep), and what each asks (selAsks), a digit each
+    keep: bool,
+    sels: Vec<Rc<Sel>>,
+    asks: String,
     /// (each open array: nothing in it yet)
     first: Vec<bool>,
 }
 
 impl CssParse {
     pub fn new() -> CssParse {
-        CssParse { out: String::new(), first: Vec::new() }
+        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), first: Vec::new() }
     }
 
     /// the sheet's text as webapi.js parseSheetText reads it, as JSON
@@ -2695,6 +2710,21 @@ impl CssParse {
         p.rules_into(&text);
         p.close();
         p.out
+    }
+
+    /// sheet, and the selectors of it for DomStyle to keep; the answer
+    /// ends with [7, key, what each selector asks]
+    pub fn read(css: &str, key: &str) -> SheetRead {
+        let mut p = CssParse::new();
+        p.keep = true;
+        let text = strip_comments(css);
+        p.open();
+        p.rules_into(&text);
+        p.item();
+        let end = format!("[7,\"{}\",\"{}\"]", key, p.asks);
+        p.out.push_str(&end);
+        p.close();
+        SheetRead { json: p.out, sels: p.sels }
     }
 
     fn open(&mut self) {
@@ -2751,6 +2781,10 @@ impl CssParse {
                     return;
                 }
             }
+        }
+        if self.keep {
+            self.sels.push(Rc::new(selFrom(s, spec, true)));
+            self.asks.push_str(&selAsks(s, true).to_string());
         }
         self.complex(s, spec, true);
     }

@@ -7798,9 +7798,15 @@
           if (r.type === 1) {
             var list;
             // (parsed by CssParse with the sheet, rcssSheet)
-            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; }
+            var src = null;
+            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; src = r._rsK || null; }
             else { try { list = parseSelectorList(r.selectorText); } catch (e) { continue; } }
-            for (var k = 0; k < list.length; k++) self._rules.push({ sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText });
+            for (var k = 0; k < list.length; k++) {
+              var ru = { sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText };
+              // (the host's own copy of the selector: rsxSheet)
+              if (src) { ru.src = src; ru.sn = r._rsN + k; }
+              self._rules.push(ru);
+            }
           } else if (r.type === 4) add(r.cssRules, media ? media + ' and ' + r.conditionText : r.conditionText);
           else if (r.type === 12 && r._ok) add(r.cssRules, media);
           else if (r._layer) add(r.cssRules, media);
@@ -7828,16 +7834,24 @@
   var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
   function rcssSheet(css, sheet) {
     var t0 = Date.now(), ans;
-    try { ans = __hostSync('\u0001S\u0001C\u0001' + css); } catch (e) { return null; }
+    // (K: the host keeps the selectors, for its matching: rsxSheet. Also
+    // when rsx is off and may come on later in the page, rcssKeep)
+    try { ans = __hostSync('\u0001S\u0001' + (rsxOn || rcssKeep ? 'K' : 'C') + '\u0001' + css); } catch (e) { return null; }
     if (typeof ans !== 'string' || ans.charAt(0) !== '[') return null;
-    var rules = [], arr = JSON.parse(ans);
+    var rules = [], arr = JSON.parse(ans), last = arr.length ? arr[arr.length - 1] : null;
+    rcssSrc = null; rcssAt = 0;
+    if (last && last[0] === 7) { arr.pop(); rcssSrc = { key: last[1], asks: last[2], lost: rsxLostN }; }
     rcssBuild(arr, rules, sheet);
+    rcssSrc = null;
     rcssN.sheets++; rcssN.bytes += css.length; rcssN.ms += Date.now() - t0;
     return rules;
   }
   // the rules of CssParse's answer (css_parse.rs says what each is) as
   // parseRulesInto makes them; a style rule keeps its parsed selectors
   // (_rs) for _collect
+  // (rcssSrc: the host's key for the sheet, rcssAt: the next selector's
+  // number in it)
+  var rcssSrc = null, rcssAt = 0, rcssKeep = false;
   function rcssBuild(a, rules, sheet) {
     for (var i = 0; i < a.length; i++) {
       var x = a[i], t = x[0];
@@ -7846,6 +7860,7 @@
         for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
         var r = new CSSStyleRule(x[1], decls);
         r.parentStyleSheet = sheet; r._rs = x[3]; r._rsT = x[1];
+        if (rcssSrc && x[3]) { r._rsK = rcssSrc; r._rsN = rcssAt; rcssAt += x[3].length; }
         rules.push(r);
       } else if (t === 4) {
         var sub = [];
@@ -8958,7 +8973,11 @@
   // the page again, from the start (a new document, a new host, more
   // attribute values to send)
   var rsxSel = new Map(), rsxSelSt = [], rsxSelSib = [], rsxHostN = 0;
-  function rsxStart() {
+  // (lost: the host answered that it does not have what it was told, so
+  // the sheets it read may be gone as well: their selectors are sent)
+  var rsxLostN = 0;
+  function rsxStart(lost) {
+    if (lost) rsxLostN++;
     rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession)];
     rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxSelSib = []; rsxStruct = false; rsxHostN++;
   }
@@ -9011,7 +9030,7 @@
     if (!index && !pindex) return null;
     var key = index || pindex, rec = key._rxRec;
     if (rec && rec.host === rsxHostN && rec.decls === rxOn && rec.pindex === pindex && rec.ua === !!sheet._ua) return rec;
-    var by = [], rl = [], pes = [], sels = [], flags = [], dup = null, pn, i;
+    var by = [], rl = [], pes = [], sels = [], flags = [], dup = null, run = null, pn, i;
     function take(from, pe) {
       for (var k in from) {
         var l = from[k];
@@ -9033,7 +9052,15 @@
       var r = rl[i], sl = r.sel, no = rsxSel.get(sl);
       r._rxi = i;
       // (each selector sent once a session, then named by its number)
-      if (no === undefined) {
+      if (no === undefined && r.src && r.src.lost === rsxLostN) {
+        // (one the host read itself, in a sheet it keeps: a run of them
+        // named by their places in it)
+        var asks = r.src.asks.charCodeAt(r.sn) - 48;
+        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push((asks & 1) !== 0); rsxSelSib.push((asks & 2) !== 0);
+        if (asks & 4) rsxHasNeeds(sl);
+        if (run && run.src === r.src && run.sn + run.n === r.sn && run.no + run.n === no) run.n++;
+        else { if (run) tellRun(); run = { src: r.src, no: no, sn: r.sn, n: 1 }; }
+      } else if (no === undefined) {
         var t = JSON.stringify(sl);
         no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t)); rsxSelSib.push(RSX_SIB.test(t));
         rsxOps.push('S\u0001' + no + '\u0001' + t);
@@ -9044,6 +9071,8 @@
       if (r.media) rec.mr.push(i);
       sels.push(no); pes.push(r._rxPe); flags.push(rsxFlagOf(r, sheet, r._rxPe));
     }
+    if (run) tellRun();
+    function tellRun() { rsxOps.push('n\u0001' + run.no + '\u0001' + run.src.key + '\u0001' + run.sn + '\u0001' + run.n); }
     function places(from, pre) {
       var out = '';
       for (var k in from) {
@@ -9128,7 +9157,7 @@
     // (a host that does not know this page: a new one, after a snapshot,
     // or one that let go of what it had)
     if (ans === '!') {
-      rsxStart(); rsxRules(rs); rsxHasTell(); rsxDescribe(el);
+      rsxStart(true); rsxRules(rs); rsxHasTell(); rsxDescribe(el);
       if (rs._rxSib) rsxKids(el, false);
       q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q); rsxOps = [];
@@ -9509,7 +9538,7 @@
     rsxOps = [];
     rxN.walks++;
     if (ans === '!') {
-      rsxStart(); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n); rxTellAx();
+      rsxStart(true); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n); rxTellAx();
       z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + z); rsxOps = [];
     }
@@ -9644,7 +9673,7 @@
     if (!rxOn || !rxUsed) return;
     // (a hole taken out of the page keeps what it was in alive: let go)
     if (rxEls.size) rxEls.forEach(function (e, k) { if (!e.isConnected || e.ownerDocument !== doc) rxEls.delete(k); });
-    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(); changed(); }
+    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(true); changed(); }
   }
   // (how many times an element's rules were looked for: a test's,
   // __webdom.matchCount)
@@ -16877,6 +16906,7 @@
     // a sheet's text read by the host (CssParse): on when the host answers;
     // rcssCheck(true) reads each sheet in webapi.js too, rcssCheck() gives
     // where the two differed and the counts
+    rcssKeep: function (on) { if (on !== undefined) rcssKeep = !!on; return rcssKeep; },
     rcss: function (on) {
       if (on === undefined) return rcssOn;
       var ok = false;
