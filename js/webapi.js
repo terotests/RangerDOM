@@ -9829,6 +9829,7 @@
   function rxTellAx() {
     var l = rxAxLate;
     rxAxLate = [];
+    if (!axOn) return;
     for (var i = 0; i < l.length; i++) {
       var ax = axOf(l[i]);
       // (sent when it is not what the host has: none at first)
@@ -10089,7 +10090,14 @@
             cand = rq.check;
           } else setCandidates(rs, el, cand, pe);
         }
-      } else setCandidates(rs, el, cand, pe);
+      } else {
+        // (a shadow host or a child of one, in the page's own tree: the
+        // page's rules as for any other, found by DomStyle; asking the
+        // index here made every rule object of a sheet kept in the host)
+        var rql = rsxOn && !esr && d === doc ? rsxQuery(el, rs, pe) : null;
+        if (rql) { for (var rl = 0; rl < rql.hits.length; rl++) hits.push(rql.hits[rl]); cand = rql.check; }
+        else setCandidates(rs, el, cand, pe);
+      }
     }
     var anc = !light || !cand.length ? null : ancOf(el);
     // (the rules left of elements alike once their ancestors are known:
@@ -12373,6 +12381,10 @@
     return m;
   }
   function axAm(n, am, k) { if (am === undefined) return axAttr(n, k); if (am === null) return null; var v = am[k]; return v === undefined ? null : v; }
+  // whether the render tree carries them: names come from the text and the
+  // styles under each element, a third of a large page's first render, and a
+  // host with no accessibility tree reads none (__webdom.ax)
+  var axOn = true;
   function axOf(n) {
     if (attrOf(n, 'aria-hidden') === 'true') return { h: 1 };
     var role = axRoleOf(n), o = null;
@@ -12685,7 +12697,7 @@
     // in them is dropped above)
     if (cs.display === 'table-cell' && n._colCut) { if (!a) a = {}; a.colspan = String(n._colCut); }
     if (a) o.a = a;
-    var ax = axOf(n);
+    var ax = axOn ? axOf(n) : null;
     if (ax) o.ax = ax;
     if (n._ia) o.ia = 1;
     if (n.scrollTop || n.scrollLeft) o.sc = [n.scrollLeft, n.scrollTop];
@@ -15968,17 +15980,24 @@
     get encoding() { return 'utf-8'; }
     encode(s) {
       s = s === undefined ? '' : String(s);
-      var out = [];
-      for (var i = 0; i < s.length; i++) {
-        var c = s.charCodeAt(i);
+      // (ASCII up to the first other character straight into the array's
+      // own memory: pushing each byte to a list and copying that took 1.3 s
+      // of reui.io's 1.5 MB RSC payload)
+      var n = s.length, u = new Uint8Array(n), i = 0, c = 0;
+      for (; i < n; i++) { c = s.charCodeAt(i); if (c > 127) break; u[i] = c; }
+      if (i === n) return u;
+      var at = i, big = new Uint8Array(at + 3 * (n - at));
+      big.set(u.subarray(0, at));
+      for (; i < n; i++) {
+        c = s.charCodeAt(i);
         if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { var d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } else c = 0xfffd; }
         else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
-        if (c < 0x80) out.push(c);
-        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        if (c < 0x80) big[at++] = c;
+        else if (c < 0x800) { big[at++] = 0xc0 | (c >> 6); big[at++] = 0x80 | (c & 63); }
+        else if (c < 0x10000) { big[at++] = 0xe0 | (c >> 12); big[at++] = 0x80 | ((c >> 6) & 63); big[at++] = 0x80 | (c & 63); }
+        else { big[at++] = 0xf0 | (c >> 18); big[at++] = 0x80 | ((c >> 12) & 63); big[at++] = 0x80 | ((c >> 6) & 63); big[at++] = 0x80 | (c & 63); }
       }
-      return new Uint8Array(out);
+      return big.slice(0, at);
     }
     encodeInto(s, dest) { var b = this.encode(s); var n = Math.min(b.length, dest.length); for (var i = 0; i < n; i++) dest[i] = b[i]; return { read: s.length, written: n }; }
   }
@@ -17257,6 +17276,8 @@
       changed();
       return rxOn;
     },
+    // roles, names and states in the render tree (on unless the host says)
+    ax: function (on) { if (on !== undefined && axOn !== !!on) { axOn = !!on; rxBaseHN = -2; changed(); } return axOn; },
     // rsx and rx on when the page grows large enough for them (rxMaybe)
     rxAuto: function (on) { if (on !== undefined) rxAuto = !!on; return rxAuto; },
     // (the selectors DomStyle leaves to webapi.js for el)

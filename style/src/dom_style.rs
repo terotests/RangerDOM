@@ -139,6 +139,9 @@ pub struct Part {
     /// how this compound relates to the next one (its left): ' ', '>',
     /// '+', '~'; "" for the last
     pub comb: String,
+    /// the bits of its own names (type, id, classes), as in an element's
+    /// bits: most elements are told apart by them without the strings
+    pub own: Vec<i64>,
 }
 
 pub struct Sel {
@@ -3079,18 +3082,41 @@ impl DomStyle {
     fn matchSel(&mut self, at: usize, sel: &Sel) -> bool {
         // (the names its ancestors must have, WebKit's and Blink's
         // ancestor filter: most rules end here)
-        if sel.need[0] != 0 || sel.need[1] != 0 || sel.need[2] != 0 || sel.need[3] != 0 {
-            self.ancestors(at);
-            let a = &self.els[at].anc;
-            let mut i = 0;
-            while i < 4 {
-                if a[i] & sel.need[i] != sel.need[i] {
-                    return false;
-                }
-                i += 1;
-            }
+        // (made even when sel itself needs none: the selectors in its :is()
+        // and :not() read it)
+        self.ancestors(at);
+        if !self.hasAncs(at, sel) {
+            return false;
         }
         self.matchFrom(at, sel, 0)
+    }
+
+    /// whether the filter of at's ancestors, when it is made, has the names
+    /// sel's ancestors must have
+    fn hasAncs(&self, at: usize, sel: &Sel) -> bool {
+        if self.els[at].ancGen != self.gen {
+            return true;
+        }
+        let mut i = 0;
+        while i < 4 {
+            if self.els[at].anc[i] & sel.need[i] != sel.need[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    /// whether slot at's own names have the bits of compound k's
+    fn hasOwn(&self, at: usize, sel: &Sel, k: usize) -> bool {
+        let mut i = 0;
+        while i < 4 {
+            if self.els[at].bits[i] & sel.parts[k].own[i] != sel.parts[k].own[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// the filter of the names (types, ids, classes) of at's ancestors,
@@ -3121,7 +3147,7 @@ impl DomStyle {
         if at == 0 || !self.els[at].known {
             return false;
         }
-        if !self.matchCompound(at, &sel.parts[k].items) {
+        if !self.hasOwn(at, sel, k) || !self.matchCompound(at, &sel.parts[k].items) {
             return false;
         }
         if k + 1 >= sel.parts.len() {
@@ -3297,7 +3323,12 @@ impl DomStyle {
                     None => return false,
                 }
             } else if s.kind == K_CLASS {
-                if !e.classes.iter().any(|c| *c == s.v) {
+                // (by index: what an iterator hands out is a copy in C++)
+                let mut i = 0;
+                while i < e.classes.len() && e.classes[i] != s.v {
+                    i += 1;
+                }
+                if i >= e.classes.len() {
                     return false;
                 }
             } else if s.kind == K_ATTR {
@@ -3419,7 +3450,7 @@ impl DomStyle {
         let pc = s.pc;
         if pc == P_NOT {
             for sel in s.list.iter() {
-                if self.matchFrom(at, sel, 0) {
+                if self.hasAncs(at, sel) && self.matchFrom(at, sel, 0) {
                     return false;
                 }
             }
@@ -3427,7 +3458,7 @@ impl DomStyle {
         }
         if pc == P_IS {
             for sel in s.list.iter() {
-                if self.matchFrom(at, sel, 0) {
+                if self.hasAncs(at, sel) && self.matchFrom(at, sel, 0) {
                     return true;
                 }
             }
@@ -3703,7 +3734,22 @@ fn selPart(sel: &mut Sel, all: Vec<Item>, comb: String) {
     for it in last {
         items.push(it);
     }
-    sel.parts.push(Part { items, comb });
+    let mut own = vec![0, 0, 0, 0];
+    for x in items.iter() {
+        itemBits(&mut own, x);
+    }
+    sel.parts.push(Part { items, comb, own });
+}
+
+/// the bits of the name x needs (none for an attribute or pseudo-class)
+fn itemBits(f: &mut Vec<i64>, x: &Item) {
+    if x.kind == K_CLASS {
+        bloom(f, "c:", &x.v);
+    } else if x.kind == K_ID {
+        bloom(f, "i:", &x.v);
+    } else if x.kind == K_TAG && x.v != "*" {
+        bloom(f, "t:", &x.v);
+    }
 }
 
 /// the names sel's ancestors must have
@@ -3714,13 +3760,7 @@ fn selNeed(sel: &mut Sel) {
         if cb == " " || cb == ">" {
             let mut need = sel.need.clone();
             for x in sel.parts[k].items.iter() {
-                if x.kind == K_CLASS {
-                    bloom(&mut need, "c:", &x.v);
-                } else if x.kind == K_ID {
-                    bloom(&mut need, "i:", &x.v);
-                } else if x.kind == K_TAG && x.v != "*" {
-                    bloom(&mut need, "t:", &x.v);
-                }
+                itemBits(&mut need, x);
             }
             sel.need = need;
         }
