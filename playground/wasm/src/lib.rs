@@ -307,6 +307,20 @@ impl Playground {
         self.exec_keyed("rangerdom:prelude.js", PRELUDE);
         self.exec_keyed("rangerdom:webapi.js", WEBAPI);
         self.exec_keyed("rangerdom:host.js", HOST);
+        // style sheets read by RangerDOM's CSS parser in Rust (CssParse,
+        // through DomStyle), not by webapi.js; PG_NORCSS=1 off, PG_RCSSCHECK
+        // parses each sheet both ways and keeps where they differ
+        #[cfg(not(target_arch = "wasm32"))]
+        let rcss = std::env::var("PG_NORCSS").is_err();
+        #[cfg(target_arch = "wasm32")]
+        let rcss = true;
+        if rcss {
+            self.exec("__webdom.rcss(true)");
+            #[cfg(not(target_arch = "wasm32"))]
+            if std::env::var("PG_RCSSCHECK").is_ok() {
+                self.exec("__webdom.rcssCheck(true)");
+            }
+        }
         self.exec(&format!("__page({}, {})", quote(html), quote(url)));
         self.exec(&format!("__layout({{viewport: [{}, {}]}})", w, h));
         self.exec("__installDefaults()");

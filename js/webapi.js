@@ -7615,7 +7615,9 @@
           var r = rules[i];
           if (r.type === 1) {
             var list;
-            try { list = parseSelectorList(r.selectorText); } catch (e) { continue; }
+            // (parsed by CssParse with the sheet, rcssSheet)
+            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; }
+            else { try { list = parseSelectorList(r.selectorText); } catch (e) { continue; } }
             for (var k = 0; k < list.length; k++) self._rules.push({ sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText });
           } else if (r.type === 4) add(r.cssRules, media ? media + ' and ' + r.conditionText : r.conditionText);
           else if (r.type === 12 && r._ok) add(r.cssRules, media);
@@ -7634,7 +7636,105 @@
     }
   }
 
+  // ---- a sheet's text read by the host: CssParse (style/ css_parse.rs)
+  // reads it as parseSheetText below does and answers the rules as JSON
+  // (their declarations and parsed selectors too), so the engine does not
+  // walk the text. Any engine the page runs on gives __hostSync; a request
+  // `U+0001 S C U+0001 text` is CssParse's. Off until __webdom.rcss(true)
+  // finds a host that answers; rcssCheck(true) reads each sheet both ways
+  // and keeps where they differ.
+  var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
+  function rcssSheet(css, sheet) {
+    var t0 = Date.now(), ans;
+    try { ans = __hostSync('\u0001SC\u0001' + css); } catch (e) { return null; }
+    if (typeof ans !== 'string' || ans.charAt(0) !== '[') return null;
+    var rules = [], arr = JSON.parse(ans);
+    rcssBuild(arr, rules, sheet);
+    rcssN.sheets++; rcssN.bytes += css.length; rcssN.ms += Date.now() - t0;
+    return rules;
+  }
+  // the rules of CssParse's answer (css_parse.rs says what each is) as
+  // parseRulesInto makes them; a style rule keeps its parsed selectors
+  // (_rs) for _collect
+  function rcssBuild(a, rules, sheet) {
+    for (var i = 0; i < a.length; i++) {
+      var x = a[i], t = x[0];
+      if (t === 1) {
+        var d = x[2], decls = [];
+        for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
+        var r = new CSSStyleRule(x[1], decls);
+        r.parentStyleSheet = sheet; r._rs = x[3]; r._rsT = x[1];
+        rules.push(r);
+      } else if (t === 4) {
+        var sub = [];
+        rcssBuild(x[2], sub, sheet);
+        var mr = new CSSMediaRule(x[1], sub);
+        if (!x[3]) mr.parentStyleSheet = sheet;
+        rules.push(mr);
+      } else if (t === 12) {
+        var sub2 = [];
+        rcssBuild(x[3], sub2, sheet);
+        var sr = new CSSRule(12, '');
+        sr.cssRules = sub2; sr.conditionText = x[1]; sr._ok = x[2] === 1;
+        rules.push(sr);
+      } else if (t === 2) {
+        var sub3 = [];
+        rcssBuild(x[3], sub3, sheet);
+        var lr = new CSSRule(x[1], '');
+        lr.cssRules = sub3; lr._layer = x[2] === 1;
+        rules.push(lr);
+      } else if (t === 3) {
+        var pr = new CSSRule(0, x[1]);
+        pr.name = x[2]; pr.syntax = x[3]; pr.inherits = x[4]; pr.initialValue = x[5];
+        if (x[6] === 1) registerProp(x[2], x[4], x[5], false);
+        rules.push(pr);
+      } else if (t === 5) {
+        var other = new CSSRule(x[1], x[2]);
+        other.name = x[3];
+        rules.push(other);
+      } else if (t === 6) {
+        if (sheet) (sheet._imports || (sheet._imports = [])).push(x[1]);
+      }
+    }
+  }
+  // (rcssCheck: the rules as text to compare; rust: the selectors are the
+  // ones CssParse gave)
+  function rcssDump(rules, rust) {
+    function one(r) {
+      var o = [r.type, r.cssText, r.parentStyleSheet ? 1 : 0];
+      if (r.type === 1) {
+        o.push(r.selectorText, r._decls.map(function (x) { return [x.name, x.value, !!x.important]; }));
+        var l;
+        if (rust) l = r._rs;
+        else { try { l = parseSelectorList(r.selectorText).map(flatTop); } catch (e) { l = 0; } }
+        o.push(l);
+      } else {
+        o.push(r.conditionText, r._ok, r._layer, r.name, r.syntax, r.inherits, r.initialValue);
+        if (r.cssRules) o.push(r.cssRules.map(one));
+      }
+      return o;
+    }
+    return JSON.stringify(rules.map(one));
+  }
+  function rcssCompare(css, rust, sheet) {
+    var js = { _imports: null }, jr = [];
+    var q = sheetQuiet; sheetQuiet = true;
+    try { parseRulesInto(stripComments(css).replace(/<!\[CDATA\[|\]\]>|<!--|-->/g, ' '), jr, js); } finally { sheetQuiet = q; }
+    rcssN.checked++;
+    var a = rcssDump(rust, true) + '|' + JSON.stringify(sheet && sheet._imports || null), b = rcssDump(jr, false) + '|' + JSON.stringify(js._imports);
+    if (a === b || rcssBad.length >= 20) return;
+    var k = 0;
+    while (k < a.length && a.charCodeAt(k) === b.charCodeAt(k)) k++;
+    rcssBad.push({ at: k, rust: a.slice(Math.max(0, k - 200), k + 200), js: b.slice(Math.max(0, k - 200), k + 200), css: css.length > 400 ? css.slice(0, 400) : css });
+  }
   function parseSheetText(css, sheet) {
+    if (rcssOn) {
+      var rr = rcssSheet(String(css), sheet);
+      if (rr) {
+        if (rcssCheckOn) rcssCompare(String(css), rr, sheet);
+        return { cssRules: rr };
+      }
+    }
     var out = { cssRules: [] };
     // (CDO and CDC, `<!--` `-->`, are nothing at a sheet's top level, and
     // an XHTML page's `<![CDATA[` `]]>` around its sheet is markup the XML
@@ -16377,6 +16477,17 @@
     rxLeft: function (el) { var q = rsxOn ? rsxQuery(el, scopeRuleSet(doc, null), '') : null; return q ? q.check.map(function (w) { return w.r.sel.text || JSON.stringify(w.r.sel).slice(0, 120); }) : null; },
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },
     rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
+    // a sheet's text read by the host (CssParse): on when the host answers;
+    // rcssCheck(true) reads each sheet in webapi.js too, rcssCheck() gives
+    // where the two differed and the counts
+    rcss: function (on) {
+      if (on === undefined) return rcssOn;
+      var ok = false;
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001SC\u0001') === '[]'; } catch (e) { ok = false; } }
+      rcssOn = ok;
+      return rcssOn;
+    },
+    rcssCheck: function (on) { if (on !== undefined) { rcssCheckOn = !!on; rcssBad = []; return rcssCheckOn; } return JSON.stringify({ bad: rcssBad, n: rcssN }); },
     rsxCheck: function (on) { if (on !== undefined) { rsxCheckOn = !!on; rsxBad = []; if (on) changed(); return rsxCheckOn; } return JSON.stringify({ bad: rsxBad, n: rsxN }); },
     restyleAll: function () { changed(); }, matchCount: function () { return matchCount; }, reach: function () { return doc ? selectorReach() : 0; }, overlay: function (on) { overlayOn = !!on; changed(); }, computedOf: computedOf, cascade: cascade, parseSelectorList: parseSelectorList, normalizeColor: normalizeColor, resolveURL: resolveURL, nodeById: nodeById, lengthPx: lengthPx,
     // an <svg>'s markup as the render tree gives it ("svg"): a host that

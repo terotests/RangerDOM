@@ -698,6 +698,73 @@ function pictureText(p) {
   return t;
 }
 
+// ------------------------------------------------------------- speed chart
+// How many times faster or slower RangerDOM was than this browser, by the
+// time until drawn: a bar per step (or per case) from 1× on a log scale,
+// to the left (blue) when RangerDOM was faster, to the right (red) when it
+// was slower, and the whole case's ratio as one headline number.
+function ratioText(nat, rd) {
+  if (!(nat > 0) || !(rd > 0)) return "–";
+  const q = rd / nat;
+  const x = q >= 1 ? q : 1 / q;
+  const n = x < 10 ? x.toFixed(1) : Math.round(x).toString();
+  return Math.abs(q - 1) < 0.05 ? "same speed" : `${n}× ${q > 1 ? "slower" : "faster"}`;
+}
+function speedChart(el, title, items) {
+  el.textContent = "";
+  const ok = items.filter((i) => i.native > 0 && i.rd > 0);
+  if (!ok.length) { el.hidden = true; return; }
+  el.hidden = false;
+  const tn = ok.reduce((a, i) => a + i.native, 0), tr = ok.reduce((a, i) => a + i.rd, 0);
+  const head = document.createElement("div");
+  head.className = "speed-head";
+  const big = document.createElement("strong");
+  big.textContent = "RangerDOM " + ratioText(tn, tr);
+  big.className = tr > tn * 1.05 ? "slow" : tr < tn * 0.95 ? "fast" : "";
+  const sub = document.createElement("span");
+  sub.textContent = ` than this browser — ${title}: ${fmt(tr)} ms vs ${fmt(tn)} ms until drawn`;
+  head.append(big, sub);
+  el.appendChild(head);
+  // the scale: powers of two on each side of 1×, enough for the largest
+  let lim = 4;
+  for (const i of ok) { const q = Math.abs(Math.log2(i.rd / i.native)); while (q > Math.log2(lim) && lim < 1024) lim *= 2; }
+  const L = Math.log2(lim);
+  const grid = document.createElement("div");
+  grid.className = "speed-rows";
+  const axis = (txt, cls) => { const d = document.createElement("div"); d.className = cls; d.textContent = txt; return d; };
+  const top = document.createElement("div");
+  top.className = "speed-row speed-axis";
+  top.append(axis("", "lbl"), (() => { const t = document.createElement("div"); t.className = "trk"; t.append(axis(`← ${lim}× faster`, "a-l"), axis("1×", "a-c"), axis(`${lim}× slower →`, "a-r")); return t; })(), axis("", "val"));
+  grid.appendChild(top);
+  for (const i of items) {
+    const r = document.createElement("div");
+    r.className = "speed-row";
+    const lbl = axis(i.name, "lbl");
+    lbl.title = i.name;
+    const trk = document.createElement("div");
+    trk.className = "trk";
+    const val = axis("–", "val");
+    if (i.native > 0 && i.rd > 0) {
+      const q = Math.log2(i.rd / i.native);
+      const w = Math.min(1, Math.abs(q) / L) * 50;
+      const bar = document.createElement("div");
+      bar.className = "sbar " + (q > 0 ? "slow" : "fast");
+      bar.style.width = Math.max(w, 0.4) + "%";
+      if (q > 0) bar.style.left = "50%"; else bar.style.right = "50%";
+      trk.appendChild(bar);
+      val.textContent = ratioText(i.native, i.rd);
+      r.title = `${i.name}\nRangerDOM ${fmt(i.rd)} ms, browser ${fmt(i.native)} ms until drawn`;
+    } else if (i.note) val.textContent = i.note;
+    r.append(lbl, trk, val);
+    grid.appendChild(r);
+  }
+  el.appendChild(grid);
+}
+function caseChart() {
+  if (!state) return;
+  speedChart($("speed"), "this case", state.rows.map((r) => ({ name: r.name, native: r.native.drawn, rd: r.skipped ? 0 : r.rd.drawn, note: r.skipped ? "skipped" : "" })));
+}
+
 // ------------------------------------------------------------- a case
 let cases = [];
 let current = null;
@@ -721,6 +788,7 @@ function row(r) {
     td.title = `RangerDOM: not run, an earlier step took over ${BUDGET} ms (?budget=0 runs every step)`;
     tr.appendChild(td);
     $("steps").tBodies[0].appendChild(tr);
+    caseChart();
     return;
   }
   td.className = same ? "ok" : "bad";
@@ -729,6 +797,7 @@ function row(r) {
   if (sameProbe && !same) td.textContent = "no (picture)";
   tr.appendChild(td);
   $("steps").tBodies[0].appendChild(tr);
+  caseChart();
 }
 function showErrors() {
   const pre = $("errors");
@@ -755,6 +824,7 @@ async function open(name) {
   $("about").textContent = current.about;
   $("steps").tBodies[0].textContent = "";
   $("summary").hidden = true;
+  $("speed").hidden = true;
   history.replaceState(null, "", "?case=" + encodeURIComponent(current.name) + (params.get("size") ? "&size=" + params.get("size") : "") + (params.get("jit") ? "&jit=" + params.get("jit") : ""));
   setStatus("Loading…");
   const nLoad = await nativeLoad(current.name);
@@ -850,6 +920,7 @@ async function loadState() {
     state.over = s.over;
     const body = $("steps").tBodies[0];
     while (state.rows.length > s.rows) { state.rows.pop(); if (body.lastElementChild) body.removeChild(body.lastElementChild); }
+    caseChart();
   }
   setStatus(`State loaded in ${Math.round(ms)} ms, drawn in ${Math.round(drawn)} ms`);
   busy = false;
@@ -874,8 +945,9 @@ async function everyCase() {
   }
   const div = $("summary");
   div.hidden = false;
-  div.innerHTML = "<h3>Every case</h3><table><thead><tr><th>Case</th><th>Same result</th><th>Browser, until drawn (ms)</th><th>RangerDOM, until drawn (ms)</th><th>Frames · longest gap, browser</th><th>Frames · longest gap, RangerDOM</th><th>Errors</th></tr></thead><tbody>" +
+  div.innerHTML = "<h3>Every case</h3><div id=\"speedAll\" class=\"speed\"></div><table><thead><tr><th>Case</th><th>Same result</th><th>Browser, until drawn (ms)</th><th>RangerDOM, until drawn (ms)</th><th>Frames · longest gap, browser</th><th>Frames · longest gap, RangerDOM</th><th>Errors</th></tr></thead><tbody>" +
     out.map((o) => `<tr><td>${o.name}</td><td>${o.same}/${o.steps}${o.skipped ? ` (${o.skipped} skipped)` : ""}</td><td>${fmt(o.native)}</td><td>${fmt(o.rd)}</td><td>${o.nativeFrames} · ${fmt(o.nativeGap)}</td><td>${o.rdFrames} · ${fmt(o.rdGap)}</td><td>${o.errors}</td></tr>`).join("") + "</tbody></table>";
+  speedChart($("speedAll"), "every case", out.map((o) => ({ name: o.name, native: o.native, rd: o.skipped ? 0 : o.rd, note: o.skipped ? "steps skipped" : "" })));
   window.__pgEvery = out;
   return out;
 }

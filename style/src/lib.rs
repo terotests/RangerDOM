@@ -11,7 +11,9 @@
 
 #![allow(non_snake_case)]
 
+mod css_parse;
 mod dom_style;
 mod dom_tree;
 
+pub use css_parse::CssParse;
 pub use dom_style::DomStyle;

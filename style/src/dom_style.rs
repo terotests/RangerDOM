@@ -41,6 +41,7 @@
 //! The rules come as webapi.js parsed them (parseComplex), so both match
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
+use crate::css_parse::CssParse;
 use crate::dom_tree::{is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
@@ -496,6 +497,11 @@ impl DomStyle {
 
     /// A request (DomStyle::mine) and its answer.
     pub fn call(&mut self, request: &str) -> String {
+        // (a style sheet to read, webapi.js rcss: its text is the rest of
+        // the request, whatever characters it has)
+        if request.starts_with("\u{1}SC\u{1}") {
+            return CssParse::sheet(&request[4..]);
+        }
         self.call1(request)
     }
 
