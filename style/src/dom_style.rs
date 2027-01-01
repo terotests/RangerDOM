@@ -1547,7 +1547,7 @@ impl DomStyle {
                 self.rx[at].why = w;
             } else if !pe.is_empty() && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) != "none" {
                 self.rx[at].why = pe;
-            } else if drawn && pc0 != 0 && pc0 != cs && self.tree.transits(cs) {
+            } else if drawn && pc0 != 0 && pc0 != cs && self.tree.transits(cs) && self.tree.transitStarts(pc0, cs) {
                 // (from one style to another: webapi.js runs the transitions
                 // from the one drawn here, base)
                 self.rx[at].why = "transition".to_string();
@@ -1690,7 +1690,7 @@ impl DomStyle {
                         if !fg && kd.starts_with("table") {
                             ok = false;
                             why = "table child".to_string();
-                        } else if kd == "inline" && self.rxHoldsBlock(ks, kc) {
+                        } else if kd == "inline" && (self.rx[ks].holeBad || self.rxHoldsBlock(ks, kc)) {
                             ok = false;
                             why = "block in inline".to_string();
                         }
@@ -1945,6 +1945,18 @@ impl DomStyle {
             return false;
         }
         true
+    }
+    fn inlineHoldsBlock(n: &Rc<RefCell<JsonValue>>) -> bool {
+        if n.borrow().kind != 5 {
+            return false;
+        }
+        let s = n.borrow().get("s");
+        if s.borrow().kind != 5 {
+            return false;
+        }
+        let d = s.borrow().getText("display");
+        let pos = s.borrow().getText("position");
+        (d.is_empty() || d == "inline") && pos != "absolute" && pos != "fixed" && DomStyle::holdsBlockJson(n)
     }
     /// a rendered inline's node holding an in-flow block (through inlines)
     fn holdsBlockJson(n: &Rc<RefCell<JsonValue>>) -> bool {
@@ -2453,9 +2465,12 @@ impl DomStyle {
                 if let Some(n) = self.rx[ks].node.clone() {
                     // (a shadow host: an inline holding a block is split
                     // around it by webapi.js's render of this box)
-                    if self.rx[ks].opaque && !self.rxHoleFits(at, &n) {
+                    // (and any other hole, as a <picture> with a block
+                    // image: what is under it is not told here)
+                    let fits = if self.rx[ks].opaque { self.rxHoleFits(at, &n) } else { self.rxPlainHole(ks) || !DomStyle::inlineHoldsBlock(&n) };
+                    if !fits {
                         if self.missWhy.is_empty() {
-                            self.missWhy = "shadow host".to_string();
+                            self.missWhy = "hole holds a block".to_string();
                         }
                         self.rx[ks].holeBad = true;
                         self.rx[at].dirty = true;
