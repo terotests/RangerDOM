@@ -2,13 +2,16 @@
 ; DomRealm, driven as a host drives it: plain DOM scripts, React 18 (its UMD
 ; builds, tests/react/), events, timers, fetch, links and forms.
 ;
-;   realm_test <dir with tests/react>
+;   realm_test <dir with tests/react> [restored]
 Import "../src/DomRealm.rgr"
 
 class RealmTest {
     def fails:int 0
     def passes:int 0
     def dir:string "."
+    ; a prepared realm's text (DomRealm.saved): the tests' realms start
+    ; from it when it is set
+    def base:string ""
 
     fn check:void (name:string ok:boolean) {
         if ok {
@@ -29,8 +32,18 @@ class RealmTest {
         return (unwrap c)
     }
 
-    fn realm:DomRealm (html:string) {
+    fn made:DomRealm () {
         def r (new DomRealm())
+        if ((strlen base) > 0) {
+            if ((r.restore(base)) == false) {
+                this.check("a realm restored from a saved one" false)
+            }
+        }
+        return r
+    }
+
+    fn realm:DomRealm (html:string) {
+        def r:DomRealm (this.made())
         r.start(html "https://example.com/app/" 800.0 600.0)
         return r
     }
@@ -64,9 +77,30 @@ class RealmTest {
         this.check("classList and attribute names after changes from both sides" ((r.eval("(function(){ var e=document.createElement('div'); var c=e.classList; var o=[]; c.add('a','b'); o.push(e.className); e.className='x  y z'; o.push(c.length, c.contains('y')); c.toggle('y'); o.push(e.className); c.toggle('q', true); c.toggle('q', true); o.push(e.className); e.setAttribute('class','m'); c.remove('m'); o.push(e.getAttribute('class')); e.removeAttribute('class'); c.add(); o.push(e.getAttribute('class')); c.add('k'); var l=[]; c.forEach(function(t){l.push(t)}); o.push(l.join()); e.setAttribute('DATA-X','1'); o.push(e.getAttribute('data-x'), e.getAttribute('Data-X')); try { c.add('a b'); o.push('no'); } catch (x) { o.push(x.name); } try { e.setAttribute('a b', 1); o.push('no'); } catch (x) { o.push(x.name); } var s=document.createElementNS('http://www.w3.org/2000/svg','svg'); s.setAttribute('viewBox','0 0 1 1'); o.push(s.getAttribute('viewBox'), s.getAttribute('viewbox')); return o.join('|'); })()")) == "a b|3|true|x z|x z q|||k|1|1|InvalidCharacterError|InvalidCharacterError|0 0 1 1|"))
     }
 
+    ; setup, saved and restore; the text in `base` for the tests after
+    fn savedRealm:void () {
+        def p (new DomRealm())
+        this.check("nothing to save before the realm is prepared" ((p.saved()) == ""))
+        p.setup()
+        def text:string (p.saved())
+        this.check("a prepared realm is saved" ((strlen text) > 1000000))
+        this.check("its text is ASCII source, not code points" ((strlen text) < 2600000))
+        p.start("<html><body><p id=a>first</p></body></html>" "https://one.example/" 800.0 600.0)
+        this.check("a realm with a page is not saved" ((p.saved()) == ""))
+        def bad (new DomRealm())
+        this.check("a text that is no realm is refused" ((bad.restore("no realm")) == false))
+        bad.start("<html><body><p>still works</p></body></html>" "https://one.example/" 800.0 600.0)
+        this.check("and the realm starts without it" ((this.text(bad "p")) == "still works"))
+        base = text
+        def q:DomRealm (this.made())
+        q.start("<html><body><p id=b>second</p></body></html>" "https://two.example/" 800.0 600.0)
+        this.check("a restored realm has its own page only" ((q.eval("document.getElementById('a') + ' ' + document.getElementById('b').textContent + ' ' + location.href")) == "null second https://two.example/"))
+        this.check("and its clock starts with the page" ((q.eval("performance.now() < 5000 && Math.abs(Date.now() - performance.timeOrigin) < 5000")) == "true"))
+    }
+
     fn react:void () {
         def html:string "<html><head><script src=\"react.js\"></script><script src=\"react-dom.js\"></script></head><body><div id=\"root\"></div><script src=\"app.js\"></script></body></html>"
-        def r (new DomRealm())
+        def r:DomRealm (this.made())
         r.addScript("https://example.com/app/react.js" (this.file("tests/react/react.production.min.js")))
         r.addScript("https://example.com/app/react-dom.js" (this.file("tests/react/react-dom.production.min.js")))
         def app:string ""
@@ -403,6 +437,9 @@ class RealmTest {
         this.gridTrackCalc()
         this.overlay()
         this.wire()
+        if ((strlen base) == 0) {
+            this.savedRealm()
+        }
         print ("passed " + (to_string passes) + ", failed " + (to_string fails))
     }
 
@@ -410,6 +447,11 @@ class RealmTest {
         def t (new RealmTest())
         if ((shell_arg_cnt) > 0) {
             t.dir = (shell_arg 0)
+        }
+        ; `realm_test <dir> restored`: every test in a realm made from a
+        ; saved one
+        if ((shell_arg_cnt) > 1) {
+            t.savedRealm()
         }
         t.run()
     }
