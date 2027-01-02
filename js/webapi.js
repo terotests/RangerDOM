@@ -11378,6 +11378,9 @@
   }
   // (the two ends taken apart once, and the value at the last t kept:
   // yle.fi's 160 placeholders go between the same two colours in step)
+  function hostMix(prop, a, b, t) {
+    try { return __hostSync('\u0001S\u0001M\u0001' + prop + '\u0001' + t + '\u0001' + a + '\u0001' + b); } catch (e) { return ''; }
+  }
   var lerps = new Map();
   function interpolateValue(prop, a, b, t) {
     if (a === b || a === undefined || b === undefined) return t < 0.5 ? a : b;
@@ -11395,21 +11398,44 @@
     if (prop === 'transform' || prop === 'translate' || prop === 'rotate' || prop === 'scale') {
       if (a === 'none') a = identityOf(b);
       else if (b === 'none') b = identityOf(a);
+      else if (prop === 'transform') {
+        // (one list the start of the other: the shorter one carried on
+        // with the longer one's functions at their identity, CSS
+        // Transforms 1, 9)
+        var fa = a.match(/[a-zA-Z0-9]+\([^()]*\)/g) || [], fb = b.match(/[a-zA-Z0-9]+\([^()]*\)/g) || [];
+        var nm = function (f) { return f.slice(0, f.indexOf('(')).toLowerCase(); };
+        if (fa.length !== fb.length && fa.length && fb.length) {
+          var sh = fa.length < fb.length ? fa : fb, lo = sh === fa ? fb : fa, same = true;
+          for (var q = 0; q < sh.length; q++) if (nm(sh[q]) !== nm(lo[q])) same = false;
+          if (same) { var pad = sh.join(' ') + ' ' + identityOf(lo.slice(sh.length).join(' ')); if (sh === fa) a = pad; else b = pad; }
+        }
+      }
+    }
+    if ((prop === 'filter' || prop === 'backdrop-filter') && /\(\s*\)/.test(a + b)) {
+      // (a filter function without its argument: its default, to mix)
+      var FD = { blur: '0px', 'hue-rotate': '0deg', brightness: '1', contrast: '1', grayscale: '1', invert: '1', opacity: '1', saturate: '1', sepia: '1' };
+      var fill = function (v) { return v.replace(/\b(blur|hue-rotate|brightness|contrast|grayscale|invert|opacity|saturate|sepia)\(\s*\)/g, function (m, f) { return f + '(' + FD[f] + ')'; }); };
+      a = fill(a); b = fill(b);
     }
     // colours apart: each rgb()/rgba() a placeholder, its channels
     var colA = [], colB = [];
     var take = function (list) { return function (m, x) { var c = x.split(',').map(parseFloat); if (c.length === 3) c.push(1); list.push(c); return '\u0001'; }; };
     var ra = rgbaForm(a).replace(/rgba\(([^)]*)\)/g, take(colA)), rb = rgbaForm(b).replace(/rgba\(([^)]*)\)/g, take(colB));
     var sa = ra.replace(NUM_RE, '#'), sb = rb.replace(NUM_RE, '#');
+    // (numbers in other units, a length to a percentage: mixed in calc()
+    // by the host, CssValid.mix_text)
+    if ((sa !== sb || colA.length !== colB.length) && !colA.length && !colB.length && validOn && hostMix(prop, a, b, 0.5)) return function (t) { return hostMix(prop, a, b, t) || (t < 0.5 ? a : b); };
     if (sa !== sb || colA.length !== colB.length) return function (t) { return t < 0.5 ? a : b; };
     var na = (ra.match(NUM_RE) || []).map(parseFloat), nb = (rb.match(NUM_RE) || []).map(parseFloat), text = sa.split(/([#\u0001])/);
     return function (t) {
-      var out = '', k = 0, ci = 0;
+      var out = '', k = 0, ci = 0, under = false;
       for (var i = 0; i < text.length; i++) {
-        if (text[i] === '#') { out += String(+(na[k] + (nb[k] - na[k]) * t).toFixed(4)); k++; }
+        if (text[i] === '#') { var x = +(na[k] + (nb[k] - na[k]) * t).toFixed(4); if (x < 0 && na[k] >= 0 && nb[k] >= 0) under = true; out += String(x); k++; }
         else if (text[i] === '\u0001') { out += mix(colA[ci], colB[ci], t); ci++; }
         else out += text[i];
       }
+      // (below a range that starts at 0: the host's, which keeps to it)
+      if (under && validOn && !colA.length && !validDecl(prop, out)) return hostMix(prop, a, b, t) || out;
       return out;
     };
     function mix(x, y, t) {
@@ -11569,11 +11595,11 @@
     var now0 = animNow();
     for (var n in names) {
       // (a property a style leaves out has its initial value)
-      var nv = c[n] !== undefined ? c[n] : INITIAL[n], pv = prev[n] !== undefined ? prev[n] : INITIAL[n], r = run && run[n], sp = spec[n] || all;
+      var nv = c[n] !== undefined ? c[n] : initialOf(n), pv = prev[n] !== undefined ? prev[n] : initialOf(n), r = run && run[n], sp = spec[n] || all;
       if (r) {
         if (r.to === nv) continue;
         if (!sp || sp.dur <= 0 || nv === undefined) { delete run[n]; continue; }
-        var cur = shown && shown[n] !== undefined ? shown[n] : INITIAL[n] !== undefined ? INITIAL[n] : r.to;
+        var cur = shown && shown[n] !== undefined ? shown[n] : initialOf(n) !== undefined ? initialOf(n) : r.to;
         run[n] = { from: cur, to: nv, start: now0, dur: sp.dur, delay: sp.delay, timing: sp.timing };
         continue;
       }
@@ -11909,6 +11935,10 @@
   function applyFrames(el, c, parent, frames, progress, easing) {
     var from = null, to = null;
     for (var f = 0; f < frames.length; f++) { if (frames[f].off <= progress) from = frames[f]; if (frames[f].off >= progress && !to) to = frames[f]; }
+    // (a progress out of 0..1, an easing's overshoot: the first or last
+    // two keyframes carried on, Web Animations 4.4.3)
+    if (frames.length > 1 && progress < 0 && frames[0].off === 0) { from = frames[0]; to = frames[1]; }
+    else if (frames.length > 1 && progress > 1 && frames[frames.length - 1].off === 1) { from = frames[frames.length - 2]; to = frames[frames.length - 1]; }
     var A = from || { off: 0, decls: {} }, B = to || { off: 1, decls: {} };
     var local = B.off > A.off ? (progress - A.off) / (B.off - A.off) : 0;
     local = easingFn(A.timing || easing || 'linear')(local);
@@ -11921,7 +11951,7 @@
       if (frameKeys) frameKeys[pk] = 1;
       // (its initial value when the style sets none: Tailwind's spin names
       // its end only, and turned nothing until half way)
-      var under = c[pk] !== undefined ? c[pk] : INITIAL[pk];
+      var under = c[pk] !== undefined ? c[pk] : initialOf(pk);
       c[pk] = interpolateValue(pk, A.decls[pk] !== undefined ? ca[pk] : under, B.decls[pk] !== undefined ? cb[pk] : under, local);
     }
   }
@@ -12934,6 +12964,14 @@
     } catch (e) { return v; }
   }
   var ctMemo = Object.create(null), ctMemoN = 0;
+  // a property's initial value for animations: the cascade's table, else
+  // the specs' (undefined when neither knows it)
+  function initialOf(n) {
+    var v = INITIAL[n];
+    if (v !== undefined) return v;
+    v = initialText(n);
+    return v === '' ? undefined : v;
+  }
   // a logical property the cascade has no value for: its physical one by
   // the element's writing-mode and direction; else its initial value
   var LOGICAL_RE = /^(margin|padding|inset|border|scroll-margin|scroll-padding)-(inline|block)-(start|end)(-width|-style|-color)?$|^(min-|max-)?(inline|block)-size$/;

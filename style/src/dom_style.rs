@@ -953,6 +953,16 @@ impl DomStyle {
             let value = f[3..].join("\u{1}");
             return self.valid.borrow_mut().computed_text(f[0], &value, em, rem);
         }
+        // (M name U+0001 t U+0001 a U+0001 b: the value t of the way from
+        // a to b when their units differ, CssValid.mix_text; "" when not)
+        if request.starts_with("\u{1}S\u{1}M\u{1}") {
+            let f: Vec<&str> = request[5..].split('\u{1}').collect();
+            if f.len() != 4 {
+                return String::new();
+            }
+            let t = f[1].parse::<f64>().unwrap_or(0.0);
+            return self.valid.borrow_mut().mix_text(f[0], f[2], f[3], t);
+        }
         // (J name: its initial value as the specs write it, "" when prose,
         // "?" when the specs do not know the property)
         if request.starts_with("\u{1}S\u{1}J\u{1}") {
