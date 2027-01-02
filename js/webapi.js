@@ -3853,7 +3853,7 @@
     }
     // a drawing changes only the canvas's own rendering (it and its
     // ancestors render again, no style changes)
-    _drawn() { this._v = (this._v || 0) + 1; var c = this.canvas; if (c && c.nodeType === 1) textChanged(c); else generation++; }
+    _drawn() { this._v = (this._v || 0) + 1; var c = this.canvas; if (c && c.nodeType === 1) { rxSaw(c); textChanged(c); } else generation++; }
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: !!this._wrf }; }
     save() { var c = {}; for (var k in this._s) c[k] = this._s[k]; c.m = this._s.m.slice(); c.dash = this._s.dash.slice(); this._stack.push(c); }
     restore() {
@@ -4170,11 +4170,11 @@
   // a drawn canvas in the render tree: the shapes as one SVG picture, the
   // text as spans over it, in the box the canvas has on the page (its
   // pixels stretched to the CSS size, as a browser shows them)
+  function canvasColor(t) { return t.alpha < 1 ? 'rgba(' + parseInt(t.color.slice(1, 3), 16) + ', ' + parseInt(t.color.slice(3, 5), 16) + ', ' + parseInt(t.color.slice(5, 7), 16) + ', ' + fmtNum(t.alpha) + ')' : normalizeColor(t.color); }
+  function canvasTextColor(t) { return { x: String(t.x), y: String(t.y), size: String(t.size), family: t.family, color: canvasColor(t), weight: t.weight, style: t.style, text: t.text }; }
   function canvasRender(n, o, cs) {
     var ctx = n._ctx, W = n.width, H = n.height;
     if (!ctx || !W || !H || !ctx._px && !ctx._items.length) return;
-    var cw = /^[\d.]+px$/.test(cs.width || '') ? parseFloat(cs.width) : W, ch = /^[\d.]+px$/.test(cs.height || '') ? parseFloat(cs.height) : H;
-    var kx = cw / W, ky = ch / H;
     var svg = '<svg xmlns="' + SVG_NS + '" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">', texts = [];
     for (var i = 0; i < ctx._items.length; i++) {
       var it = ctx._items[i];
@@ -4186,12 +4186,20 @@
           (it.miter !== undefined && it.miter !== 4 ? ' stroke-miterlimit="' + fmtNum(it.miter) + '"' : '') + '/>';
     }
     svg += '</svg>';
+    // (for the host, which puts it in the canvas's box: tnCanvas)
+    if (!cs) {
+      o.w = String(W); o.h = String(H); o.tx = texts.map(canvasTextColor);
+      if (ctx._px) o.png = ctx._png(); else o.svg = svg;
+      return;
+    }
+    var cw = /^[\d.]+px$/.test(cs.width || '') ? parseFloat(cs.width) : W, ch = /^[\d.]+px$/.test(cs.height || '') ? parseFloat(cs.height) : H;
+    var kx = cw / W, ky = ch / H;
     var box = { display: 'block', position: 'absolute', left: '0px', top: '0px', width: fmtNum(cw) + 'px', height: fmtNum(ch) + 'px' };
     var kids = [ctx._px ? { i: n.__id + 'c0', t: 'img', s: box, a: {}, png: ctx._png() } : { i: n.__id + 'c0', t: 'svg:svg', s: box, a: { viewBox: '0 0 ' + W + ' ' + H }, svg: svg }];
     for (var j = 0; j < texts.length; j++) {
       var t = texts[j], size = t.size * ky;
       var s = { display: 'block', position: 'absolute', left: fmtNum(t.x * kx) + 'px', top: fmtNum(t.y * ky - size * 0.89) + 'px', 'font-size': fmtNum(size) + 'px',
-        'line-height': fmtNum(size) + 'px', 'font-family': t.family, color: t.alpha < 1 ? 'rgba(' + parseInt(t.color.slice(1, 3), 16) + ', ' + parseInt(t.color.slice(3, 5), 16) + ', ' + parseInt(t.color.slice(5, 7), 16) + ', ' + fmtNum(t.alpha) + ')' : normalizeColor(t.color),
+        'line-height': fmtNum(size) + 'px', 'font-family': t.family, color: canvasColor(t),
         'white-space': 'pre' };
       if (t.weight !== '400') s['font-weight'] = t.weight;
       if (t.style !== 'normal') s['font-style'] = t.style;
@@ -7730,7 +7738,7 @@
     n._tn = tnS;
     tnMap.set(n.__id, n);
     if ((html && TN_ST.test(ln)) || n._popOpen || n._internals) { n._tnY = ''; tnSt.add(n); tnStG = -1; }
-    if (rxOn && (late || (html && RX_SAID.test(ln)) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; tnLate.add(n); }
+    if (rxOn && (late || (html && (RX_SAID.test(ln) || (ln === 'canvas' && n._ctx))) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; n._tnC = undefined; tnLate.add(n); }
     var sr = n._sr;
     if (sr) {
       sr._tn = tnS;
@@ -7826,8 +7834,18 @@
     if (tnWhole !== rxWhole) { tnWhole = rxWhole; seen = '*'; }
     if (seen) rsxOps.push('v\u0001' + seen);
   }
+  // (what is drawn on a canvas, i, when that changed)
+  function tnCanvas(n) {
+    var c = n._ctx, k = c ? c._v + ',' + c._items.length + ',' + n.width + ',' + n.height : undefined;
+    if (k === n._tnC) return;
+    n._tnC = k;
+    var o = {};
+    canvasRender(n, o, null);
+    rsxOps.push('i\u0001' + n.__id + '\u0001' + (o.w ? rsxClean(JSON.stringify(o)) : ''));
+  }
   function tnDrawnTell(n) {
     if (n._tn !== tnS || n._attrs === undefined) { tnSpec.delete(n); return; }
+    if (n.localName === 'canvas' && n.namespaceURI === HTML_NS) tnCanvas(n);
     // (animations and transitions that run: R, and the values they give it
     // now, m; letters for a reason when those are not to be had)
     var run = '', m;
@@ -9957,7 +9975,7 @@
   var rxHoleDelta = false;
   var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(canvas|slot|option|optgroup|frame|frameset|math)$/;
+  var RX_HOLE_TAGS = /^(slot|option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
     if (e._sr || e._top || e._virt) return true;
     // (an <svg> is drawn whole, its markup from its elements' styles)
@@ -13872,7 +13890,7 @@
     if (v === 'auto' || v === 'initial' || !v) return [['\u201c', '\u201d'], ['\u2018', '\u2019']];
     var out = [], re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g, m, cur = [];
     while ((m = re.exec(v))) {
-      cur.push((m[1] !== undefined ? m[1] : m[2]).replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (_, h) { return String.fromCodePoint(parseInt(h, 16)); }).replace(/\\(.)/g, '$1'));
+      cur.push((m[1] !== undefined ? m[1] : m[2]).replace(CSS_ESC, cssEsc));
       if (cur.length === 2) { out.push(cur); cur = []; }
     }
     return out;
@@ -14156,6 +14174,10 @@
     s.width = f(W) + 'px'; s.height = f(H) + 'px';
     return 'data:image/svg+xml,' + encodeURIComponent(svg);
   }
+  // the escapes of a CSS string, each read once (`\\\\2022` is a backslash
+  // and digits)
+  var CSS_ESC = /\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g;
+  function cssEsc(_, h, c) { return h ? String.fromCodePoint(parseInt(h, 16)) : c; }
   function pseudoBox(n, cs, pe) {
     var d = n.ownerDocument || doc;
     if (d !== doc) return null;
@@ -14190,7 +14212,7 @@
           for (var ai = 0; ai < at.length; ai++) if (at[ai].name === m[5]) text += at[ai].value || '';
         } else text += n.getAttribute(m[5]) || '';
       }
-      else text += (m[3] !== undefined ? m[3] : m[4]).replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (_, h) { return String.fromCodePoint(parseInt(h, 16)); }).replace(/\\(.)/g, '$1');
+      else text += (m[3] !== undefined ? m[3] : m[4]).replace(CSS_ESC, cssEsc);
     }
     var o = { i: n.__id + (pe === 'before' ? 'pb' : 'pa'), t: 'span', pe: 1 };
     var s = {};
@@ -14796,7 +14818,7 @@
           if (!ct || ct === 'none' || ct === 'normal') continue;
           var lit = /^(["'])(.*)\1$/.exec(String(ct).trim());
           if (!lit) { ok = false; break; }
-          var w = 0, str = lit[2].replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (m0, hx) { return String.fromCodePoint(parseInt(hx, 16)); }).replace(/\\(.)/g, '$1');
+          var w = 0, str = lit[2].replace(CSS_ESC, cssEsc);
           for (var q = 0; q < str.length; q++) w += str.charCodeAt(q) < 0x250 ? canvasTextWidth(str.charAt(q), { size: 1000, weight: '400' }) : 1000;
           info.extra[info.blockOf[i]] = (info.extra[info.blockOf[i]] || 0) + w * info.fs[i] / 1000 * 1.5;
         }

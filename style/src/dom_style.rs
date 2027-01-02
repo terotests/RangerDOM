@@ -291,6 +291,8 @@ pub struct RxEl {
     pub base: usize,
     /// a hole whose style cannot be told here (a shadow host)
     pub opaque: bool,
+    /// what is drawn on the canvas it is (i)
+    pub cv: String,
     /// a hole with its inline style and hints (h), low: below the UA's
     /// rules too
     pub own: bool,
@@ -397,6 +399,7 @@ impl RxEl {
             pcs: 0,
             base: 0,
             opaque: false,
+            cv: String::new(),
             own: false,
             said: String::new(),
             told6: String::new(),
@@ -718,7 +721,7 @@ impl DomStyle {
             attrRead: HashMap::new(),
             placeRead: false,
             tagNs: HashMap::new(),
-            holeTags: wordMap("canvas slot option optgroup frame frameset math"),
+            holeTags: wordMap("slot option optgroup frame frameset math"),
             drawnAttrs: wordMap("src alt href placeholder type role aria-label aria-hidden aria-expanded aria-selected aria-checked title viewBox d points cx cy r rx ry x y x1 y1 x2 y2 width height transform fill-rule clip-rule stroke-linecap stroke-linejoin tabindex contenteditable id class style rows clear colspan rowspan span"),
             xhtml: false,
             sels: HashMap::new(),
@@ -1260,6 +1263,18 @@ impl DomStyle {
                         self.rxOver(&f);
                     }
                 }
+                "i" => {
+                    if f.len() >= 3 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        self.rx[k].cv = f[2].to_string();
+                        self.rx[k].patchOk = false;
+                        self.rx[k].dirty = true;
+                        self.rx[k].overOnly = false;
+                        self.rxTick += 1;
+                        self.rxTouchUp(k);
+                    }
+                }
                 "y" => {
                     if f.len() >= 3 {
                         self.treeState(num(f[1]), f[2]);
@@ -1711,7 +1726,7 @@ impl DomStyle {
             return f;
         }
         let t = e.tag.as_str();
-        if t == "textarea" || t == "select" || t == "template" {
+        if t == "textarea" || t == "select" || t == "template" || t == "canvas" {
             f.push('L');
         }
         if f.contains('L') || t == "input" || t == "img" || t == "br" || t == "hr" || t == "iframe" || t == "video" || t == "audio" {
@@ -4834,7 +4849,7 @@ impl DomStyle {
         let ia = self.tree.styles[cs].ia;
         let r = &self.rx[at];
         let own = format!("{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}", sText, r.a, r.ax, if ia { "1" } else { "" }, r.sc, self.els[at].tag);
-        let own = format!("{}\u{1}{}\u{1}{}", own, r.more, r.svg);
+        let own = format!("{}\u{1}{}\u{1}{}\u{1}{}", own, r.more, r.svg, r.cv);
         let codes = r.order.clone();
         let cut = r.cut;
         let own = format!("{}\u{1}{}", own, cut);
@@ -5031,7 +5046,7 @@ impl DomStyle {
                 }
             }
         }
-        let drawn = self.rxKids(at, &c, &o, &kidNodes, &blank);
+        let drawn = if self.rx[at].cv.is_empty() { self.rxKids(at, &c, &o, &kidNodes, &blank) } else { self.rxCanvas(at, id, &c, &o) };
         if !drawn.is_empty() {
             let arr = JsonValue::mkArr();
             arr.borrow_mut().items = drawn;
@@ -5042,6 +5057,101 @@ impl DomStyle {
         r.kidNodes = kidNodes;
         r.node = Some(o.clone());
         Some(o)
+    }
+
+    /// webapi.js canvasRender: the picture drawn on the canvas in slot at
+    /// and its texts, in the canvas's box of style c; its node o clips them
+    fn rxCanvas(&mut self, at: usize, id: i64, c: &Rc<Cs>, o: &Rc<RefCell<JsonValue>>) -> Vec<Rc<RefCell<JsonValue>>> {
+        let mut out: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        let cp = JsonParser::parse(self.rx[at].cv.clone());
+        let cv = cp.borrow_mut().value();
+        if !cp.borrow().ok || cv.borrow().kind != 5 {
+            return out;
+        }
+        let w = num_in(&cv, "w");
+        let h = num_in(&cv, "h");
+        let nW = self.tree.name("width");
+        let nH = self.tree.name("height");
+        let cw = px_or(&self.tree.text(c.get(nW)), w);
+        let ch = px_or(&self.tree.text(c.get(nH)), h);
+        let kx = cw / w;
+        let ky = ch / h;
+        let tx = cv.borrow().get("tx");
+        let n = tx.borrow().count();
+        let s0 = JsonValue::mkObj();
+        put_str(&s0, "display", "block");
+        if n > 0 {
+            put_str(&s0, "position", "absolute");
+            put_str(&s0, "left", "0px");
+            put_str(&s0, "top", "0px");
+        }
+        put_str(&s0, "width", &format!("{}px", js_num2(cw)));
+        put_str(&s0, "height", &format!("{}px", js_num2(ch)));
+        let pic = JsonValue::mkObj();
+        put_str(&pic, "i", &format!("{}c0", id));
+        let png = cv.borrow().getText("png");
+        put_str(&pic, "t", if png.is_empty() { "svg:svg" } else { "img" });
+        pic.borrow_mut().put("s", s0);
+        let pa = JsonValue::mkObj();
+        if png.is_empty() {
+            put_str(&pa, "viewBox", &format!("0 0 {} {}", js_num(w), js_num(h)));
+        }
+        pic.borrow_mut().put("a", pa);
+        if png.is_empty() {
+            put_str(&pic, "svg", &cv.borrow().getText("svg"));
+        } else {
+            put_str(&pic, "png", &png);
+        }
+        out.push(pic);
+        let mut j = 0;
+        while j < n {
+            let t = tx.borrow().item(j);
+            j += 1;
+            let size = num_in(&t, "size") * ky;
+            let px = format!("{}px", js_num2(size));
+            let s = JsonValue::mkObj();
+            put_str(&s, "display", "block");
+            put_str(&s, "position", "absolute");
+            put_str(&s, "left", &format!("{}px", js_num2(num_in(&t, "x") * kx)));
+            put_str(&s, "top", &format!("{}px", js_num2(num_in(&t, "y") * ky - size * 0.89)));
+            put_str(&s, "font-size", &px);
+            put_str(&s, "line-height", &px);
+            put_str(&s, "font-family", &t.borrow().getText("family"));
+            put_str(&s, "color", &t.borrow().getText("color"));
+            put_str(&s, "white-space", "pre");
+            let fw = t.borrow().getText("weight");
+            if fw != "400" {
+                put_str(&s, "font-weight", &fw);
+            }
+            let fs = t.borrow().getText("style");
+            if fs != "normal" {
+                put_str(&s, "font-style", &fs);
+            }
+            let k = JsonValue::mkObj();
+            put_str(&k, "i", &format!("{}c{}", id, j));
+            put_str(&k, "t", "span");
+            k.borrow_mut().put("s", s);
+            let x = JsonValue::mkObj();
+            put_str(&x, "i", &format!("{}c{}t", id, j));
+            put_str(&x, "x", &t.borrow().getText("text"));
+            let arr = JsonValue::mkArr();
+            arr.borrow_mut().items.push(x);
+            k.borrow_mut().put("c", arr);
+            out.push(k);
+        }
+        let os = o.borrow().get("s");
+        let ns = if os.borrow().kind == 5 { copy_obj(&os) } else { JsonValue::mkObj() };
+        if n > 0 {
+            let p = ns.borrow().getText("position");
+            if p.is_empty() || p == "static" {
+                put_str(&ns, "position", "relative");
+            }
+        }
+        put_str(&ns, "overflow", "hidden");
+        put_str(&ns, "overflow-x", "hidden");
+        put_str(&ns, "overflow-y", "hidden");
+        o.borrow_mut().put("s", ns);
+        out
     }
 
     /// the children of the box in slot at (its node o, of style c) as the
@@ -6726,6 +6836,25 @@ fn hasSide(sel: &Sel) -> bool {
         }
     }
     false
+}
+
+fn put_str(o: &Rc<RefCell<JsonValue>>, k: &str, v: &str) {
+    o.borrow_mut().put(k, JsonValue::mkStr(v.to_string()));
+}
+
+/// a length in px, d for any other value (webapi.js canvasRender)
+fn px_or(v: &str, d: f64) -> f64 {
+    let n = only_px(v);
+    if n == n {
+        n
+    } else {
+        d
+    }
+}
+
+/// a number written as a member's text
+fn num_in(o: &Rc<RefCell<JsonValue>>, k: &str) -> f64 {
+    parse_float(&o.borrow().getText(k))
 }
 
 fn jsWhy(sel: &Sel) -> String {
