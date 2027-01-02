@@ -95,7 +95,7 @@ pub struct CssValid {
     roots: HashMap<String, usize>,
     nodes: Vec<GNode>,
     toks: Vec<VTok>,
-    memo: HashMap<usize, Vec<usize>>,
+    memo: HashMap<i64, Vec<usize>>,
     seen: HashMap<String, bool>,
     seenN: usize,
     depth: i64,
@@ -1077,7 +1077,7 @@ impl CssValid {
 
     /// the token positions node n can end at from p (before hi)
     fn m(&mut self, n: usize, p: usize, hi: usize) -> Vec<usize> {
-        let key = n * 100000 + p + self.rid * 1099511627776;
+        let key: i64 = (n as i64) * 100000 + (p as i64) + (self.rid as i64) * 1099511627776;
         match self.memo.get(&key) {
             Some(v) => return v.clone(),
             None => {}

@@ -10275,12 +10275,10 @@
   var rxHoleDelta = false;
   var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
     if ((e._sr && e._sr._slotMode === 'manual') || e._top || e._virt) return true;
     // (an <svg> is drawn whole, its markup from its elements' styles)
-    if (e.namespaceURI !== HTML_NS) { if (e.namespaceURI !== SVG_NS || (e.localName !== 'svg' && !e.ownerSVGElement)) return true; }
-    else if (RX_HOLE_TAGS.test(e.localName)) return true;
+    if (e.namespaceURI === SVG_NS && e.localName !== 'svg' && !e.ownerSVGElement) return true;
     // (running animations: told as the values they give it, once webapi.js
     // has its style to run them from)
     return rxRunning(e) && rxRuns(e) === null;
@@ -10549,6 +10547,7 @@
       }
       ans = tf[0];
     }
+    if (ans === '-svg box' && !(tried && tried.has('g' + n.__id))) { rxSizeTell(n); if (!tried) tried = new Set(); tried.add('g' + n.__id); return rxRender(n, parentStyle, tried); }
     if (!(tried && tried.has('b' + n.__id)) && /^-(?:::(?:before|after) )?transform %/.test(ans)) { rxBoxTell(n); if (!tried) tried = new Set(); tried.add('b' + n.__id); return rxRender(n, parentStyle, tried); }
     if (!tried && typeof ans === 'string' && ans.slice(0, 19) === '-property animation') { computedOf(n); rxSaw(n); if (rxRunning(n) && !rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
     if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
@@ -10614,6 +10613,11 @@
     var any = false;
     for (var i = 0; i < hl.length; i++) {
       var hp = hl[i].split(','), el;
+      if (hp[5] === 'g') {
+        el = tnMap.get(+hp[0]);
+        if (el && !tried.has('g' + hp[0])) { tried.add('g' + hp[0]); rxSizeTell(el); any = true; }
+        continue;
+      }
       if (hp[5] === 'b') {
         el = tnMap.get(+hp[0]);
         if (el && !tried.has('b' + hp[0])) { tried.add('b' + hp[0]); rxBoxTell(el); any = true; }
@@ -12359,6 +12363,13 @@
   function pctTold(e) {
     e._pctBox = pctBoxOf(e);
     if (pctTransforms.indexOf(e) < 0) pctTransforms.push(e);
+  }
+  // (the size an <svg> is drawn at, G)
+  function rxSizeTell(e) {
+    var r = svgBoxSize(e);
+    e._rxSize = tnS;
+    rxSaw(e);
+    rsxOps.push('G\u0001' + e.__id + '\u0001' + r.w + '\u0001' + r.h);
   }
   function rxBoxTell(e) {
     pctTold(e);
@@ -18130,7 +18141,7 @@
         var sv = boxSvgs[bs], sb = boxes[sv.__id];
         if (!sb) continue;
         var ub = svgUsedBox(sv);
-        if (sv._usedBox !== ub.w + ',' + ub.h) textChanged(sv);
+        if (sv._usedBox !== ub.w + ',' + ub.h) { if (sv._rxSize === tnS) rxSizeTell(sv); textChanged(sv); }
       }
     }
     if (m.boxes && pctTransforms.length) {
