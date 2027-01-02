@@ -257,6 +257,18 @@ impl DomPage {
         self.build();
         true
     }
+    /// the page built again for pictures whose size came (setImageSize):
+    /// the elements that waited for one and those around them, the others
+    /// are kept as in a new frame
+    pub fn pictures(&mut self) -> bool {
+        if self.page.is_none() {
+            return false;
+        }
+        let on: bool = self.keeps(true);
+        Rc::clone(&self.svgs.borrow().memo).borrow_mut().on = on;
+        self.build();
+        true
+    }
     fn build(&mut self) {
         let page: Rc<RefCell<JsonValue>> = Rc::clone(self.page.as_ref().unwrap());
         if self.forget || self.off {
@@ -318,6 +330,7 @@ impl DomPage {
             v.push(w);
             v.push(h);
         }
+        Rc::clone(&self.svgs.borrow().memo).borrow_mut().came(&url);
         self.svgs.borrow_mut().sizes.insert(url, v);
     }
     /// the page's node of an id (none: not in the last page)

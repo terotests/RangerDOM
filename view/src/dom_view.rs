@@ -296,6 +296,9 @@ pub struct DomMemo {
     /// again its unchanged children are still taken (0: under none)
     ups: HashMap<i64,i64>,
     open: Vec<i64>,
+    /// the nodes this frame builds that were in one the last frame took
+    /// whole, with that frame's number
+    wholes: HashMap<i64,i64>,
     /// the entries held after the last sweep, and the frames since it
     live: i64,
     sinceSweep: i64,
@@ -309,6 +312,10 @@ pub struct DomMemo {
     /// one stayed where the last scroll position put it (AG Grid's header
     /// row after a wheel). What is beside the path keeps its layout.
     stickyOn: HashMap<i64,bool>,
+    /// pictures a build met without a size, by URL: where each of their
+    /// nodes is in waitAt (stamps), for the one that comes to be built again
+    waitOf: HashMap<String,i64>,
+    waitAt: Vec<Vec<i64>>,
     /// the inherited styles' texts by number: an element's key names
     /// what it inherits by this number, not by a copy of the text
     inhIds: HashMap<String,i64>,
@@ -334,11 +341,14 @@ impl DomMemo {
             built: Vec::new(),
             ups: HashMap::new(),
             open: Vec::new(),
+            wholes: HashMap::new(),
             live: 0,
             sinceSweep: 0,
             sweepNow: false,
             keepLayout: true,
             stickyOn: HashMap::new(),
+            waitOf: HashMap::new(),
+            waitAt: Vec::new(),
             inhIds: HashMap::new(),
             inhNext: 0,
             rows: HashMap::new(),
@@ -350,12 +360,18 @@ impl DomMemo {
     pub fn frame(&mut self) {
         self.count += 1;
         self.open = Vec::new();
+        self.wholes = HashMap::new();
         self.taken = Vec::new();
         self.built = Vec::new();
     }
     /// a node's element is being built (begin) / is built (end)
     #[doc(hidden)]
     pub fn begin(&mut self, stamp: i64) {
+        // (a node in one the last frame took whole, built now: what is in
+        // it was there too, though its way up is a new one from here on)
+        if self.count > 1 && self.inWhole(stamp, self.count - 1) {
+            self.wholes.insert(stamp, self.count - 1);
+        }
         self.under(stamp);
         self.open.push(stamp);
     }
@@ -368,6 +384,46 @@ impl DomMemo {
             if !self.stickyOn.contains_key(&sk) {
                 self.stickyOn.insert(sk, true);
             }
+        }
+    }
+    /// the node being built asked for a picture the host has not given
+    #[doc(hidden)]
+    pub fn waitHere(&mut self, src: &str) {
+        if self.open.is_empty() {
+            return;
+        }
+        let sk: i64 = self.open[self.open.len() - 1];
+        let mut at: i64 = self.waitOf.get(src).copied().unwrap_or(-1);
+        if at < 0 {
+            at = self.waitAt.len() as i64;
+            self.waitOf.insert(src.to_string(), at);
+            self.waitAt.push(Vec::new());
+        }
+        self.waitAt[at as usize].push(sk);
+    }
+    /// the picture came (or failed): the nodes that asked for it and those
+    /// around them are built again, all else stays kept
+    #[doc(hidden)]
+    pub fn came(&mut self, src: &str) {
+        let at: i64 = self.waitOf.get(src).copied().unwrap_or(-1);
+        if at < 0 {
+            return;
+        }
+        let who: Vec<i64> = self.waitAt[at as usize].clone();
+        for w in who.iter().copied() {
+            let mut sk: i64 = w;
+            let mut steps: i64 = 0;
+            while sk > 0 && steps < 5000 {
+                self.ents.remove(&sk);
+                self.els.remove(&sk);
+                sk = self.ups.get(&sk).copied().unwrap_or(0);
+                steps += 1;
+            }
+        }
+        self.waitOf.remove(src);
+        self.waitAt[at as usize] = Vec::new();
+        if self.waitOf.is_empty() {
+            self.waitAt = Vec::new();
         }
     }
     #[doc(hidden)]
@@ -411,12 +467,19 @@ impl DomMemo {
         if ent.borrow().seenAt == f {
             return true;
         }
+        self.inWhole(sk, f)
+    }
+    /// the node was in one that frame f took whole
+    fn inWhole(&self, sk: i64, f: i64) -> bool {
         let mut at: i64 = sk;
         let mut steps: i64 = 0;
         while steps < 500 && self.ups.contains_key(&at) {
             let up: i64 = self.ups.get(&at).copied().unwrap();
             if up == 0 {
                 return false;
+            }
+            if self.wholes.get(&up).copied().unwrap_or(-1) == f {
+                return true;
             }
             let uo: Option<Rc<RefCell<DomMemoEnt>>> = self.ents.get(&up).cloned();
             if uo.is_some() {
@@ -546,6 +609,15 @@ impl DomMemo {
                 ent.borrow_mut().sigSet = true;
             }
         }
+        // (the ids of the boxes of stickyOn, for what is in a taken one)
+        let mut stuck: HashMap<String,bool> = HashMap::new();
+        let sks: Vec<i64> = self.stickyOn.keys().cloned().collect::<Vec<i64>>();
+        for sk in sks.iter().copied() {
+            let so: Option<Rc<RefCell<EVGElement>>> = self.els.get(&sk).cloned();
+            if so.is_some() {
+                stuck.insert(so.unwrap().borrow().id.clone(), true);
+            }
+        }
         let tk: Vec<i64> = self.taken.clone();
         for sk in tk.iter().copied() {
             let el: Rc<RefCell<EVGElement>> = self.els.get(&sk).cloned().unwrap();
@@ -576,8 +648,30 @@ impl DomMemo {
             let had: bool = el.borrow().has_layout;
             el.borrow_mut().keep_layout = same;
             el.borrow_mut().layout_clean = same && had;
+            if self.keepLayout && !same && had {
+                self.keepInside(&el, &stuck);
+            }
         }
         self.sweep();
+    }
+    /// the boxes in an element taken whole that is laid out again all the
+    /// same (an absolute or fixed one, one with a sticky box in it, or one
+    /// whose margins changed): what is in its flow with nothing sticky in
+    /// it keeps its layout, when it is given the same room. (A box with no
+    /// id is one the view put around others: what is in it is looked at.)
+    fn keepInside(&self, el: &Rc<RefCell<EVGElement>>, stuck: &HashMap<String,bool>) {
+        let n: i64 = el.borrow().children.len() as i64;
+        for i in 0..n {
+            let kid: Rc<RefCell<EVGElement>> = Rc::clone(&el.borrow().children[i as usize]);
+            let id: String = kid.borrow().id.clone();
+            let out: bool = kid.borrow().is_absolute || kid.borrow().position == "fixed" || id.is_empty() || stuck.contains_key(&id);
+            let had: bool = kid.borrow().has_layout;
+            kid.borrow_mut().keep_layout = !out;
+            kid.borrow_mut().layout_clean = !out && had;
+            if out && had {
+                self.keepInside(&kid, stuck);
+            }
+        }
     }
     /// the element kept for this stamp and key when the last frame's page
     /// held the node, or none (also when this frame took it already)
@@ -719,6 +813,7 @@ impl DomSvgDocs {
         if known.is_some() {
             return known.unwrap();
         }
+        Rc::clone(&self.memo).borrow_mut().waitHere(src);
         if !self.wantedSet.contains_key(src) {
             self.wantedSet.insert(src.to_string(), true);
             self.wanted.push(src.to_string());
@@ -866,6 +961,9 @@ pub struct DomView {
     pub memoBad: i64,
     /// inheritedNames(), made once
     inhNames: Vec<String>,
+    /// boxNames(), made once, and where each is
+    boxList: Vec<String>,
+    boxAt: HashMap<String, i64>,
     /// an element that stands for "none yet"
     noEl: Rc<RefCell<EVGElement>>,
     /// memoKey's last text and what it was made of
@@ -924,6 +1022,8 @@ impl DomView {
             dirNow: String::new(),
             memoBad: 0,
             inhNames: DomView::inheritedNames(),
+            boxList: DomView::boxNames(),
+            boxAt: DomView::boxPlaces(),
             noEl: EVGElement::create_div(),
             mkNums: Vec::new(),
             mkWm: String::new(),
@@ -1496,6 +1596,14 @@ impl DomView {
     /// the box properties EVG takes as they are
     pub fn boxNames() -> Vec<String> {
         vec!["width".to_string(), "height".to_string(), "min-width".to_string(), "min-height".to_string(), "max-width".to_string(), "max-height".to_string(), "margin-top".to_string(), "margin-right".to_string(), "margin-bottom".to_string(), "margin-left".to_string(), "padding-top".to_string(), "padding-right".to_string(), "padding-bottom".to_string(), "padding-left".to_string(), "background-color".to_string(), "background-image".to_string(), "opacity".to_string(), "position".to_string(), "top".to_string(), "right".to_string(), "bottom".to_string(), "left".to_string(), "flex-grow".to_string(), "flex-shrink".to_string(), "flex-basis".to_string(), "align-self".to_string(), "justify-self".to_string(), "justify-content".to_string(), "align-content".to_string(), "row-gap".to_string(), "column-gap".to_string(), "grid-template-columns".to_string(), "grid-template-rows".to_string(), "grid-template-areas".to_string(), "grid-column".to_string(), "grid-row".to_string(), "grid-area".to_string(), "grid-auto-flow".to_string(), "grid-auto-columns".to_string(), "grid-auto-rows".to_string(), "text-overflow".to_string(), "transform".to_string(), "transform-origin".to_string(), "object-fit".to_string(), "aspect-ratio".to_string()].clone()
+    }
+    fn boxPlaces() -> HashMap<String, i64> {
+        let mut at: HashMap<String, i64> = HashMap::new();
+        let names: Vec<String> = DomView::boxNames();
+        for i in 0..names.len() {
+            at.insert(names[i].clone(), i as i64);
+        }
+        at
     }
     pub fn stretchy(v: &str) -> bool {
         v == "stretch" || (v == "-webkit-fill-available" || v == "-moz-available")
@@ -5443,10 +5551,21 @@ impl DomView {
         let tbl_flex: bool = bcd == "flex" || bcd == "inline-flex";
         // (not a fixed one: its columns set its width, CSS 2.1 17.5.2.1)
         let tbl_item: bool = ((tdisp == "table" || tdisp == "inline-table") && self.wm.is_empty()) && !(s.borrow().getText("table-layout") == "fixed" && s.borrow().getText("width").ends_with("px"));
-        let __v_i: Vec<String> = DomView::boxNames();
-        let __n_i = __v_i.len() as i64;
-        for i in 0..__n_i {
-            let n = __v_i[i as usize].clone();
+        // (which of them the style has, its keys gone through once)
+        let box_n = self.boxList.len();
+        let mut here: Vec<bool> = vec![false; box_n];
+        for k in 0..s.borrow().keys.len() {
+            let at: i64 = self.boxAt.get(&s.borrow().keys[k]).copied().unwrap_or(-1);
+            if at >= 0 {
+                here[at as usize] = true;
+            }
+        }
+        let tfb: String = s.borrow().getText("flex-basis");
+        for i in 0..box_n {
+            if !here[i] && !tbl_item {
+                continue;
+            }
+            let n: String = self.boxList[i].clone();
             if !placed && (n == "top" || (n == "right" || (n == "bottom" || n == "left"))) {
                 continue;
             }
@@ -5457,7 +5576,6 @@ impl DomView {
             // its automatic or zero minimum is its min-content size, CSS 2.1
             // 17.5.2, Flexbox 4.5)
             // (not down a column with a flex basis, which is its height)
-            let tfb: String = s.borrow().getText("flex-basis");
             if tbl_item && (n == "min-width" || ((n == "min-height" && (tbl_flex && !placed)) && ((tfb.is_empty() || tfb == "auto" || tfb == "content") || !(bcf == "column" || bcf == "column-reverse")))) {
                 let tmv: String = s.borrow().getText(&n);
                 if tmv.is_empty() || (tmv == "auto" || (tmv == "0px" || tmv == "0")) {
@@ -11185,6 +11303,11 @@ impl DomView {
                 if d == "list-item" {
                     items += 1;
                     self.listNo = items;
+                } else {
+                    // (a number left by the list before would be in the
+                    // key of every element after it, and a kept list leaves
+                    // none: they were all built again)
+                    self.listNo = 0;
                 }
                 self.inFlex = flex;
                 self.outerS = self.styleIn(n);
