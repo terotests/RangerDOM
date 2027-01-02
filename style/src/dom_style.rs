@@ -992,12 +992,15 @@ impl DomStyle {
         if request.starts_with("\u{1}S\u{1}L\u{1}") {
             return self.keepWhole(&request[5..]);
         }
-        if request.starts_with("\u{1}S\u{1}g\u{1}") || request.starts_with("\u{1}S\u{1}f\u{1}") {
+        if request.starts_with("\u{1}S\u{1}g\u{1}") || request.starts_with("\u{1}S\u{1}f\u{1}") || request.starts_with("\u{1}S\u{1}x\u{1}") {
             let f: Vec<&str> = request.split('\u{1}').collect();
             if f.len() < 5 || !self.whole.contains_key(f[3]) {
                 return "!".to_string();
             }
             let ks = self.whole.get(f[3]).unwrap().clone();
+            if f[2] == "x" {
+                return ks.keyNames();
+            }
             return if f[2] == "g" { ks.rulesJson(f[4]) } else { ks.featured(f[4]) };
         }
         // (a page's markup, webapi.js rhtml)

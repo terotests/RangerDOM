@@ -8817,9 +8817,10 @@
   // Used when the host matches the page's rules, now or later
   // (rcssKeeps); a host without it answers "-" or nothing. A rule is
   // numbered by its order.
-  var LZ_ENOUGH = 20000, rcssWhole = true, lzMaking = false, lzN = { sheets: 0, rules: 0, asked: 0, full: 0 };
+  var LZ_ENOUGH = 0, rcssWhole = true, lzMaking = false, lzN = { sheets: 0, rules: 0, asked: 0, full: 0 };
   function lzRead(text) {
     if (!rcssOn || rcssCheckOn || !rcssKeeps()) return null;
+    if (!tnStV && /:(in)?valid|-range\b/.test(text)) { tnStV = true; tnStG = -1; }
     var t0 = Date.now(), o = lzAsk(text);
     if (!o) return null;
     var lz = { key: o.key, lost: rsxLostN, css: text, n: o.n, attrs: o.attrs, has: o.has, media: o.media, ask: o.ask, asks: o.asks, sibs: o.sibs, plain: o.plain, pseudo: o.pseudo, backdrop: o.backdrop, reach: null, others: [], imports: null, rules: [], full: null, hx: null, rec: null, fx: Object.create(null), sibE: null };
@@ -8865,6 +8866,8 @@
       lz.rules[x[0]] = { sel: x[3], decls: decls, media: x[4], text: x[1], order: x[0], _multi: x[5] === 1 };
     }
   }
+  // the keys its rules are under, a pseudo-element's after its name and U+0001
+  function lzKeys(lz) { return lz.n ? lz.keys || (lz.keys = JSON.parse(lzCall(lz, 'x', ''))) : []; }
   function lzRule(lz, no) {
     if (lz.rules[no] === undefined && lz.full) return lz.full[no];
     lzRules(lz, [no]);
@@ -9303,6 +9306,11 @@
       if (!sh) return true;
       if (sh.disabled) return true;
       if (sh._lz ? !sh._lz.plain : !plainRules(sh.cssRules)) return false;
+      if (sh._lz && !sh._lz.full) {
+        var ns = lzKeys(sh._lz);
+        for (var ni = 0; ni < ns.length; ni++) { var nk = ns[ni].slice(ns[ni].indexOf('\u0001') + 1); if (nk === '*') return false; keys[nk] = 1; any = true; }
+        return true;
+      }
       for (var k in sh._index) { if (k === '*') return false; keys[k] = 1; any = true; }
       // (a pseudo-element's rules by the keys of their elements: Radix
       // Select's `[data-radix-select-viewport]::-webkit-scrollbar`)
@@ -9618,7 +9626,7 @@
   ].join('\n');
   var uaSheet = null;
   function ua() {
-    if (!uaSheet) { uaSheet = new CSSStyleSheet(null); uaSheet._ua = true; uaSheet.cssRules = parseSheetText(UA_CSS, uaSheet).cssRules; uaSheet._rebuild(); }
+    if (!uaSheet) { uaSheet = new CSSStyleSheet(null); uaSheet._ua = true; uaSheet._load(UA_CSS); }
     return uaSheet;
   }
 
@@ -10761,26 +10769,11 @@
     }
     return rxDiff(a.c || [], b.c || [], path + ' ' + who);
   }
-  // (auto: on once the page has RX_ENOUGH elements the host could render.
-  // The host is told every rule of the page's sheets, which a page of few
-  // elements outside its shadow trees does not win back: tori.fi's item
-  // page has 133 such and was slower; x.com's start, 623, is faster with
-  // its large sheets kept in the host. Counted again after a change, and
-  // more seldom the longer there are too few)
-  var rxAuto = false, RX_ENOUGH = 400, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
+  // (auto: on at the first render of a page with a body. Until then
+  // the host is told nothing of a page that is never drawn)
+  var rxAuto = false;
   function rxMaybe() {
-    var b = doc.body, st = b ? [b] : [], n = 0;
-    if (!b || b._rv === rxCountRv) return;
-    if (rxCountWait > 0) { rxCountWait--; return; }
-    rxCountRv = b._rv;
-    while (st.length && n < RX_ENOUGH) {
-      var q = st.pop();
-      n++;
-      if (q._sr) continue;
-      var c = q._c;
-      for (var i = 0; i < c.length; i++) if (c[i].nodeType === 1 && c[i].localName !== 'script' && c[i].localName !== 'style' && c[i].namespaceURI === HTML_NS) st.push(c[i]);
-    }
-    if (n < RX_ENOUGH) { rxCountWait = rxCountSkip; rxCountSkip = Math.min(16, rxCountSkip * 2 + 1); return; }
+    if (!doc.body) return;
     rxAuto = false;
     G.__webdom.rsx(true);
     G.__webdom.rx(true);
@@ -19113,7 +19106,7 @@
     },
     // roles, names and states in the render tree (on unless the host says)
     ax: function (on) { if (on !== undefined && axOn !== !!on) { axOn = !!on; rxBaseHN = -2; changed(); } return axOn; },
-    // rsx and rx on when the page grows large enough for them (rxMaybe)
+    // rsx and rx on at the page's first render (rxMaybe)
     rxAuto: function (on) { if (on !== undefined) rxAuto = !!on; return rxAuto; },
     // searches answered by the host's table of the elements (tnSearch);
     // nodesCheck(true): each also here, {told, asked, ops, checked, bad}
