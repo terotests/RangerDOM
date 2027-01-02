@@ -38,6 +38,8 @@ pub struct Cs {
     pub sent: i64,
     /// its custom properties (DomTree's number for them, 0 none)
     pub vars: usize,
+    /// one element's own, written over as its animations run (ownStyle)
+    pub own: bool,
 }
 
 /// custom properties (computeStyle's _vars): the element's own over its
@@ -51,7 +53,7 @@ pub struct Vars {
 
 impl Cs {
     pub fn new() -> Cs {
-        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1, vars: 0 }
+        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1, vars: 0, own: false }
     }
     /// the value of name (-1 none)
     pub fn get(&self, n: usize) -> i64 {
@@ -66,7 +68,7 @@ impl Cs {
     }
     /// a copy (marked unsent)
     pub fn copy(&self) -> Cs {
-        Cs { order: self.order.clone(), vals: self.vals.clone(), fontPx: self.fontPx, fsKw: self.fsKw, cc: self.cc.clone(), ia: self.ia, sent: -1, vars: self.vars }
+        Cs { order: self.order.clone(), vals: self.vals.clone(), fontPx: self.fontPx, fsKw: self.fsKw, cc: self.cc.clone(), ia: self.ia, sent: -1, vars: self.vars, own: false }
     }
     pub fn has(&self, n: usize) -> bool {
         n < self.vals.len() && self.vals[n] != -2
@@ -401,6 +403,23 @@ impl DomTree {
         self.valueId.insert(v.to_string(), k);
         k
     }
+    /// the number of a value met before (-1 none)
+    pub fn known(&self, v: &str) -> i64 {
+        match self.valueId.get(v) {
+            Some(&k) => k,
+            None => -1,
+        }
+    }
+    /// a place for a value (a style) that is written over, which no other
+    /// element's is
+    pub fn ownValue(&mut self) -> i64 {
+        self.values.push(String::new());
+        (self.values.len() - 1) as i64
+    }
+    pub fn ownStyle(&mut self) -> usize {
+        self.styles.push(Rc::new(Cs::new()));
+        self.styles.len() - 1
+    }
     pub fn text(&self, v: i64) -> String {
         if v < 0 {
             return String::new();
@@ -500,7 +519,7 @@ impl DomTree {
     /// font px, "k": its size from the keywords, "c": [currentcolor names]}
     pub fn styleJson(&mut self, id: usize, session: i64) -> String {
         let c = self.styles[id].clone();
-        let mut out = String::from("{\"p\":{");
+        let mut out = String::from(if c.own { "{\"o\":1,\"p\":{" } else { "{\"p\":{" });
         let mut first = true;
         for &n in c.order.iter() {
             let v = c.vals[n];
@@ -2433,6 +2452,23 @@ impl DomTree {
             oklab_to_rgb(l, c1, c2)
         };
         rgb_string(rgb[0], rgb[1], rgb[2], a)
+    }
+
+    /// webapi.js colorRGBA: [r, g, b, a], empty for none
+    pub fn rgba(&mut self, v: &str) -> Vec<f64> {
+        if v.is_empty() {
+            return Vec::new();
+        }
+        let t = self.normalizeColor(v);
+        parse_rgba(&t)
+    }
+
+    pub fn inheritedNames(&self) -> HashMap<String, bool> {
+        let mut out: HashMap<String, bool> = HashMap::new();
+        for &n in self.inhOrder.iter() {
+            out.insert(self.names[n].clone(), true);
+        }
+        out
     }
 
     /// webapi.js normalizeColor
