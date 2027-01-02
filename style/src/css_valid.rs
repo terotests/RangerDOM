@@ -17,7 +17,7 @@
 //! grammar names is valid with a vendor prefix and invalid without.
 
 use crate::css_grammar::grammar_text;
-use crate::dom_tree::{js_num, js_round};
+use crate::dom_tree::{is_nan, js_num, js_round};
 use std::collections::HashMap;
 
 // grammar nodes
@@ -259,17 +259,18 @@ impl CssValid {
     }
 
     /// a value as getComputedStyle gives it: lengths in absolute units,
-    /// em and rem in px, a calc() of them added up, and the keywords the
+    /// em and rem in px (ex and ch too when their sizes are known, else 0), a
+    /// calc() of them added up, and the keywords the
     /// property's grammar names in lower case (strings and url() as they
     /// are). em and rem are the element's and the root's font sizes in px
-    pub fn computed_text(&mut self, name: &str, value: &str, em: f64, rem: f64) -> String {
+    pub fn computed_text(&mut self, name: &str, value: &str, em: f64, rem: f64, ex: f64, ch: f64, vw: f64, vh: f64) -> String {
         let cs: Vec<char> = value.chars().collect();
         let key = format!("P {}", name);
         let root = if self.src.contains_key(&key) { self.compiled(&key) + 1 } else { 0 };
-        self.computed_chars(&cs, 0, cs.len(), em, rem, root)
+        self.computed_chars(&cs, 0, cs.len(), em, rem, ex, ch, vw, vh, root)
     }
 
-    fn computed_chars(&mut self, cs: &Vec<char>, from: usize, to: usize, em: f64, rem: f64, root: usize) -> String {
+    fn computed_chars(&mut self, cs: &Vec<char>, from: usize, to: usize, em: f64, rem: f64, ex: f64, ch: f64, vw: f64, vh: f64, root: usize) -> String {
         let mut out = String::new();
         let mut i = from;
         while i < to {
@@ -298,12 +299,19 @@ impl CssValid {
                 }
                 continue;
             }
-            let prev_word = i > from && (cs[i - 1].is_ascii_alphanumeric() || cs[i - 1] == '_' || (cs[i - 1] == '-' && i > from + 1 && cs[i - 2].is_ascii_alphabetic()));
+            let mut prev_word = false;
+            if i > from {
+                let p = cs[i - 1];
+                prev_word = p.is_ascii_alphanumeric() || p == '_';
+                if p == '-' && i > from + 1 {
+                    prev_word = cs[i - 2].is_ascii_alphabetic();
+                }
+            }
             let starts_num = c.is_ascii_digit()
                 || (c == '.' && i + 1 < to && cs[i + 1].is_ascii_digit())
                 || ((c == '-' || c == '+') && i + 1 < to && (cs[i + 1].is_ascii_digit() || (cs[i + 1] == '.' && i + 2 < to && cs[i + 2].is_ascii_digit())));
             if starts_num && !prev_word {
-                let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: em, rem: rem };
+                let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: em, rem: rem, ex: ex, ch: ch, vw: vw, vh: vh };
                 let num = rd.number();
                 let mut j = rd.i;
                 let mut unit = String::new();
@@ -311,7 +319,7 @@ impl CssValid {
                     unit.push(cs[j].to_ascii_lowercase());
                     j += 1;
                 }
-                let f = unit_px(&unit, em, rem);
+                let f = unit_px(&unit, em, rem, ex, ch, vw, vh);
                 if f > 0.0 {
                     out.push_str(&sig6(num * f));
                     out.push_str("px");
@@ -345,22 +353,23 @@ impl CssValid {
                         i = e;
                         continue;
                     }
-                    if lower == "calc" {
-                        let mut cp = CalcP { cs: cs.clone(), i: j + 1, to: close, em: em, rem: rem };
-                        let v = cp.sum();
-                        cp.ws();
-                        if v.ok && cp.i == close {
+                    if is_math_fn(&lower) && close < to {
+                        let mut cp = CalcP { cs: cs.clone(), i: i, to: close + 1, em: em, rem: rem, ex: ex, ch: ch, vw: vw, vh: vh };
+                        let v = cp.atom();
+                        if v.ok && cp.i == close + 1 && !is_nan(v.n) {
                             out.push_str(&sig6(v.n));
                             if v.len {
                                 out.push_str("px");
+                            } else if v.ang {
+                                out.push_str("deg");
                             }
-                            i = if close < to { close + 1 } else { to };
+                            i = close + 1;
                             continue;
                         }
                     }
                     out.push_str(&lower);
                     out.push('(');
-                    let inner = self.computed_chars(cs, j + 1, close, em, rem, root);
+                    let inner = self.computed_chars(cs, j + 1, close, em, rem, ex, ch, vw, vh, root);
                     out.push_str(&inner);
                     if close < to {
                         out.push(')');
@@ -2413,7 +2422,25 @@ fn mul_types(a: i64, b: i64) -> i64 {
 }
 
 /// px in one of the unit (0 when it is not known in px here)
-fn unit_px(u: &str, em: f64, rem: f64) -> f64 {
+fn unit_px(u: &str, em: f64, rem: f64, ex: f64, ch: f64, vw: f64, vh: f64) -> f64 {
+    if u == "vw" {
+        return vw;
+    }
+    if u == "vh" {
+        return vh;
+    }
+    if u == "vmin" {
+        return if vw < vh { vw } else { vh };
+    }
+    if u == "vmax" {
+        return if vw > vh { vw } else { vh };
+    }
+    if u == "ex" {
+        return ex;
+    }
+    if u == "ch" {
+        return ch;
+    }
     if u == "px" {
         return 1.0;
     }
@@ -2446,10 +2473,12 @@ fn unit_px(u: &str, em: f64, rem: f64) -> f64 {
 
 /// a number to 6 significant digits, as browsers write computed values
 fn sig6(x: f64) -> String {
-    if x == 0.0 {
+    let a = x.abs();
+    // (what rounding leaves of a zero: 0, and no exponent form, which
+    // js_num's C++ build does not write)
+    if a < 0.000001 || is_nan(x) {
         return "0".to_string();
     }
-    let a = x.abs();
     let mut mag: i32 = 0;
     let mut t = a;
     while t >= 10.0 {
@@ -2481,6 +2510,10 @@ pub struct CalcP {
     pub to: usize,
     pub em: f64,
     pub rem: f64,
+    pub ex: f64,
+    pub ch: f64,
+    pub vw: f64,
+    pub vh: f64,
 }
 
 /// a calc() term's value: a number, or a length in px
@@ -2488,10 +2521,19 @@ pub struct CalcV {
     pub n: f64,
     pub len: bool,
     pub ok: bool,
+    pub ang: bool,
 }
 
 fn calc_bad() -> CalcV {
-    CalcV { n: 0.0, len: false, ok: false }
+    CalcV { n: 0.0, len: false, ok: false, ang: false }
+}
+
+fn calc_num(n: f64) -> CalcV {
+    CalcV { n: n, len: false, ok: true, ang: false }
+}
+
+fn calc_deg(n: f64) -> CalcV {
+    CalcV { n: n, len: false, ok: true, ang: true }
 }
 
 fn match_paren(cs: &Vec<char>, open: usize, to: usize) -> usize {
@@ -2550,6 +2592,7 @@ impl CalcP {
         }
         let mut n = a.n;
         let len = a.len;
+        let ang = a.ang;
         loop {
             let save = self.i;
             self.ws();
@@ -2558,7 +2601,7 @@ impl CalcP {
                 let neg = self.cs[i] == '-';
                 self.i = i + 1;
                 let b = self.product();
-                if !b.ok || b.len != len {
+                if !b.ok || b.len != len || b.ang != ang {
                     return calc_bad();
                 }
                 n = if neg { n - b.n } else { n + b.n };
@@ -2567,7 +2610,7 @@ impl CalcP {
             self.i = save;
             break;
         }
-        CalcV { n: n, len: len, ok: true }
+        CalcV { n: n, len: len, ok: true, ang: ang }
     }
 
     pub fn product(&mut self) -> CalcV {
@@ -2577,6 +2620,7 @@ impl CalcP {
         }
         let mut n = a.n;
         let mut len = a.len;
+        let mut ang = a.ang;
         loop {
             let save = self.i;
             self.ws();
@@ -2589,23 +2633,24 @@ impl CalcP {
                     return calc_bad();
                 }
                 if div {
-                    if b.len || b.n == 0.0 {
+                    if b.len || b.ang || b.n == 0.0 {
                         return calc_bad();
                     }
                     n = n / b.n;
                 } else {
-                    if len && b.len {
+                    if (len || ang) && (b.len || b.ang) {
                         return calc_bad();
                     }
                     n = n * b.n;
                     len = len || b.len;
+                    ang = ang || b.ang;
                 }
                 continue;
             }
             self.i = save;
             break;
         }
-        CalcV { n: n, len: len, ok: true }
+        CalcV { n: n, len: len, ok: true, ang: ang }
     }
 
     pub fn atom(&mut self) -> CalcV {
@@ -2646,13 +2691,64 @@ impl CalcP {
                 self.i += 1;
             }
             if unit.is_empty() {
-                return CalcV { n: n, len: false, ok: true };
+                return calc_num(n);
             }
-            let f = unit_px(&unit, self.em, self.rem);
+            let g = unit_deg(&unit);
+            if g > 0.0 {
+                return calc_deg(n * g);
+            }
+            let f = unit_px(&unit, self.em, self.rem, self.ex, self.ch, self.vw, self.vh);
             if f > 0.0 {
-                return CalcV { n: n * f, len: true, ok: true };
+                return CalcV { n: n * f, len: true, ok: true, ang: false };
             }
             return calc_bad();
+        }
+        if c.is_ascii_alphabetic() {
+            let mut j = i;
+            let mut w = String::new();
+            while j < to && (self.cs[j].is_ascii_alphanumeric() || self.cs[j] == '-') {
+                w.push(self.cs[j].to_ascii_lowercase());
+                j += 1;
+            }
+            if j >= to || self.cs[j] != '(' {
+                self.i = j;
+                if w == "pi" {
+                    return calc_num(3.141592653589793);
+                }
+                if w == "e" {
+                    return calc_num(2.718281828459045);
+                }
+                return calc_bad();
+            }
+            let close = match_paren(&self.cs, j, to);
+            if close >= to {
+                return calc_bad();
+            }
+            let old_to = self.to;
+            self.i = j + 1;
+            self.to = close;
+            let mut args: Vec<CalcV> = Vec::new();
+            loop {
+                let a = self.sum();
+                if !a.ok {
+                    self.to = old_to;
+                    return calc_bad();
+                }
+                args.push(a);
+                self.ws();
+                if self.i < close && self.cs[self.i] == ',' {
+                    self.i += 1;
+                    continue;
+                }
+                break;
+            }
+            let at = self.i;
+            self.to = old_to;
+            if at != close {
+                return calc_bad();
+            }
+            self.i = close + 1;
+            return calc_fn(&w, &args);
         }
         calc_bad()
     }
@@ -2681,7 +2777,14 @@ fn mix_parts(v: &str) -> Vec<MixPart> {
     let mut i = 0;
     while i < to {
         let c = cs[i];
-        let prev_word = i > 0 && (cs[i - 1].is_ascii_alphanumeric() || cs[i - 1] == '_' || (cs[i - 1] == '-' && i > 1 && cs[i - 2].is_ascii_alphabetic()));
+        let mut prev_word = false;
+        if i > 0 {
+            let p = cs[i - 1];
+            prev_word = p.is_ascii_alphanumeric() || p == '_';
+            if p == '-' && i > 1 {
+                prev_word = cs[i - 2].is_ascii_alphabetic();
+            }
+        }
         let starts_num = c.is_ascii_digit()
             || (c == '.' && i + 1 < to && cs[i + 1].is_ascii_digit())
             || ((c == '-' || c == '+') && i + 1 < to && (cs[i + 1].is_ascii_digit() || (cs[i + 1] == '.' && i + 2 < to && cs[i + 2].is_ascii_digit())));
@@ -2690,7 +2793,7 @@ fn mix_parts(v: &str) -> Vec<MixPart> {
                 out.push(MixPart { num: false, text: text.clone(), n: 0.0, unit: String::new(), px: 0.0, pct: 0.0 });
                 text = String::new();
             }
-            let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: 16.0, rem: 16.0 };
+            let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: 16.0, rem: 16.0, ex: 0.0, ch: 0.0, vw: 0.0, vh: 0.0 };
             let n = rd.number();
             let mut j = rd.i;
             let mut unit = String::new();
@@ -2761,7 +2864,7 @@ fn calc_linear(cs: &Vec<char>, from: usize, to: usize) -> CalcLin {
             continue;
         }
         if want_term && (c.is_ascii_digit() || c == '.' || c == '-' || c == '+') {
-            let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: 16.0, rem: 16.0 };
+            let mut rd = CalcP { cs: cs.clone(), i: i, to: to, em: 16.0, rem: 16.0, ex: 0.0, ch: 0.0, vw: 0.0, vh: 0.0 };
             let n = rd.number();
             let mut j = rd.i;
             let mut unit = String::new();
@@ -2786,7 +2889,11 @@ fn calc_linear(cs: &Vec<char>, from: usize, to: usize) -> CalcLin {
 }
 
 fn mix_num(x: f64) -> String {
-    js_num(js_round(x * 10000.0) / 10000.0)
+    let r = js_round(x * 10000.0) / 10000.0;
+    if r.abs() < 0.000001 {
+        return "0".to_string();
+    }
+    js_num(r)
 }
 
 fn mix_join(pa: &Vec<MixPart>, pb: &Vec<MixPart>, t: f64, clamp: bool) -> String {
@@ -2838,4 +2945,107 @@ fn mix_join(pa: &Vec<MixPart>, pb: &Vec<MixPart>, t: f64, clamp: bool) -> String
         i += 1;
     }
     out
+}
+
+/// degrees in one of the unit (0 when it is no angle)
+fn unit_deg(u: &str) -> f64 {
+    if u == "deg" {
+        return 1.0;
+    }
+    if u == "rad" {
+        return 180.0 / 3.141592653589793;
+    }
+    if u == "grad" {
+        return 0.9;
+    }
+    if u == "turn" {
+        return 360.0;
+    }
+    0.0
+}
+
+/// a math function of CSS Values 4 over its arguments (calc_bad when the
+/// types do not fit)
+fn calc_fn(w: &str, args: &Vec<CalcV>) -> CalcV {
+    let k = args.len();
+    let rad = 3.141592653589793 / 180.0;
+    if w == "calc" && k == 1 {
+        return CalcV { n: args[0].n, len: args[0].len, ok: true, ang: args[0].ang };
+    }
+    if (w == "sin" || w == "cos" || w == "tan") && k == 1 && !args[0].len {
+        let x = if args[0].ang { args[0].n * rad } else { args[0].n };
+        let v = if w == "sin" { x.sin() } else if w == "cos" { x.cos() } else { x.tan() };
+        return calc_num(v);
+    }
+    if (w == "asin" || w == "acos" || w == "atan") && k == 1 && !args[0].len && !args[0].ang {
+        let x = args[0].n;
+        let v = if w == "asin" { x.asin() } else if w == "acos" { x.acos() } else { x.atan() };
+        return calc_deg(v / rad);
+    }
+    if w == "atan2" && k == 2 {
+        let a0 = &args[0];
+        let a1 = &args[1];
+        if a0.len == a1.len && a0.ang == a1.ang {
+            return calc_deg(a0.n.atan2(a1.n) / rad);
+        }
+        return calc_bad();
+    }
+    if (w == "sqrt" || w == "exp") && k == 1 && !args[0].len && !args[0].ang {
+        return calc_num(if w == "sqrt" { args[0].n.sqrt() } else { args[0].n.exp() });
+    }
+    if w == "pow" && k == 2 {
+        let p0 = &args[0];
+        let p1 = &args[1];
+        if !p0.len && !p1.len && !p0.ang && !p1.ang {
+            return calc_num(p0.n.powf(p1.n));
+        }
+        return calc_bad();
+    }
+    if w == "abs" && k == 1 {
+        return CalcV { n: args[0].n.abs(), len: args[0].len, ok: true, ang: args[0].ang };
+    }
+    if w == "sign" && k == 1 {
+        let x = args[0].n;
+        return calc_num(if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { x });
+    }
+    if (w == "min" || w == "max" || w == "hypot") && k >= 1 {
+        let mut v = if w == "hypot" { 0.0 } else { args[0].n };
+        let mut i = 0;
+        while i < k {
+            if args[i].len != args[0].len || args[i].ang != args[0].ang {
+                return calc_bad();
+            }
+            let x = args[i].n;
+            if w == "min" && x < v {
+                v = x;
+            } else if w == "max" && x > v {
+                v = x;
+            } else if w == "hypot" {
+                v += x * x;
+            }
+            i += 1;
+        }
+        if w == "hypot" {
+            v = v.sqrt();
+        }
+        return CalcV { n: v, len: args[0].len, ok: true, ang: args[0].ang };
+    }
+    if w == "clamp" && k == 3 {
+        if !(args[0].len == args[1].len && args[1].len == args[2].len && args[0].ang == args[1].ang && args[1].ang == args[2].ang) {
+            return calc_bad();
+        }
+        let mut v = args[1].n;
+        if v > args[2].n {
+            v = args[2].n;
+        }
+        if v < args[0].n {
+            v = args[0].n;
+        }
+        return CalcV { n: v, len: args[0].len, ok: true, ang: args[0].ang };
+    }
+    calc_bad()
+}
+
+fn is_math_fn(w: &str) -> bool {
+    w == "calc" || w == "sin" || w == "cos" || w == "tan" || w == "asin" || w == "acos" || w == "atan" || w == "atan2" || w == "sqrt" || w == "exp" || w == "pow" || w == "abs" || w == "sign" || w == "hypot"
 }
