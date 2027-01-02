@@ -941,6 +941,27 @@ impl DomStyle {
             }
             return self.valid.borrow_mut().serialize(f[0], &vals);
         }
+        // (Q name U+0001 em U+0001 rem U+0001 value: the value as
+        // getComputedStyle gives it, CssValid.computed_text)
+        if request.starts_with("\u{1}S\u{1}Q\u{1}") {
+            let f: Vec<&str> = request[5..].split('\u{1}').collect();
+            if f.len() < 4 {
+                return String::new();
+            }
+            let em = f[1].parse::<f64>().unwrap_or(16.0);
+            let rem = f[2].parse::<f64>().unwrap_or(16.0);
+            let value = f[3..].join("\u{1}");
+            return self.valid.borrow_mut().computed_text(f[0], &value, em, rem);
+        }
+        // (J name: its initial value as the specs write it, "" when prose,
+        // "?" when the specs do not know the property)
+        if request.starts_with("\u{1}S\u{1}J\u{1}") {
+            let name = &request[5..];
+            if !self.valid.borrow_mut().known(name) {
+                return "?".to_string();
+            }
+            return self.valid.borrow_mut().initial(name);
+        }
         if request.starts_with("\u{1}S\u{1}Z\u{1}") {
             let ls = self.valid.borrow_mut().longhands(&request[5..]);
             return ls.join(" ");
