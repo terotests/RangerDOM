@@ -2764,6 +2764,7 @@
   // A custom property keeps its tokens.
   function specifiedText(n, v) {
     if (n.slice(0, 2) === '--' || !/[,(]|\s\s|\s\)/.test(v)) return v;
+    if (/round/i.test(v)) v = v.replace(/(\bround\s+)([^/()]+?)\s*\/\s*([^()]+?)\s*\)/gi, function (m, r, a, b) { return a.trim().replace(/\s+/g, ' ') === b.trim().replace(/\s+/g, ' ') ? r + a.trim() + ')' : m; });
     // (no string and no url(): the same by four replaces. A transform set
     // on 500 elements each frame spent half its time in the loop below)
     if (!/["'\\]|url\(|,\s*,/i.test(v)) return v.replace(/\s+/g, ' ').replace(/\( /g, '(').replace(/ \)/g, ')').replace(/ ?, ?/g, ', ').trim();
@@ -11377,6 +11378,9 @@
   }
   // (the two ends taken apart once, and the value at the last t kept:
   // yle.fi's 160 placeholders go between the same two colours in step)
+  function hostMix(prop, a, b, t) {
+    try { return __hostSync('\u0001S\u0001M\u0001' + prop + '\u0001' + t + '\u0001' + a + '\u0001' + b); } catch (e) { return ''; }
+  }
   var lerps = new Map();
   function interpolateValue(prop, a, b, t) {
     if (a === b || a === undefined || b === undefined) return t < 0.5 ? a : b;
@@ -11394,21 +11398,44 @@
     if (prop === 'transform' || prop === 'translate' || prop === 'rotate' || prop === 'scale') {
       if (a === 'none') a = identityOf(b);
       else if (b === 'none') b = identityOf(a);
+      else if (prop === 'transform') {
+        // (one list the start of the other: the shorter one carried on
+        // with the longer one's functions at their identity, CSS
+        // Transforms 1, 9)
+        var fa = a.match(/[a-zA-Z0-9]+\([^()]*\)/g) || [], fb = b.match(/[a-zA-Z0-9]+\([^()]*\)/g) || [];
+        var nm = function (f) { return f.slice(0, f.indexOf('(')).toLowerCase(); };
+        if (fa.length !== fb.length && fa.length && fb.length) {
+          var sh = fa.length < fb.length ? fa : fb, lo = sh === fa ? fb : fa, same = true;
+          for (var q = 0; q < sh.length; q++) if (nm(sh[q]) !== nm(lo[q])) same = false;
+          if (same) { var pad = sh.join(' ') + ' ' + identityOf(lo.slice(sh.length).join(' ')); if (sh === fa) a = pad; else b = pad; }
+        }
+      }
+    }
+    if ((prop === 'filter' || prop === 'backdrop-filter') && /\(\s*\)/.test(a + b)) {
+      // (a filter function without its argument: its default, to mix)
+      var FD = { blur: '0px', 'hue-rotate': '0deg', brightness: '1', contrast: '1', grayscale: '1', invert: '1', opacity: '1', saturate: '1', sepia: '1' };
+      var fill = function (v) { return v.replace(/\b(blur|hue-rotate|brightness|contrast|grayscale|invert|opacity|saturate|sepia)\(\s*\)/g, function (m, f) { return f + '(' + FD[f] + ')'; }); };
+      a = fill(a); b = fill(b);
     }
     // colours apart: each rgb()/rgba() a placeholder, its channels
     var colA = [], colB = [];
     var take = function (list) { return function (m, x) { var c = x.split(',').map(parseFloat); if (c.length === 3) c.push(1); list.push(c); return '\u0001'; }; };
     var ra = rgbaForm(a).replace(/rgba\(([^)]*)\)/g, take(colA)), rb = rgbaForm(b).replace(/rgba\(([^)]*)\)/g, take(colB));
     var sa = ra.replace(NUM_RE, '#'), sb = rb.replace(NUM_RE, '#');
+    // (numbers in other units, a length to a percentage: mixed in calc()
+    // by the host, CssValid.mix_text)
+    if ((sa !== sb || colA.length !== colB.length) && !colA.length && !colB.length && validOn && hostMix(prop, a, b, 0.5)) return function (t) { return hostMix(prop, a, b, t) || (t < 0.5 ? a : b); };
     if (sa !== sb || colA.length !== colB.length) return function (t) { return t < 0.5 ? a : b; };
     var na = (ra.match(NUM_RE) || []).map(parseFloat), nb = (rb.match(NUM_RE) || []).map(parseFloat), text = sa.split(/([#\u0001])/);
     return function (t) {
-      var out = '', k = 0, ci = 0;
+      var out = '', k = 0, ci = 0, under = false;
       for (var i = 0; i < text.length; i++) {
-        if (text[i] === '#') { out += String(+(na[k] + (nb[k] - na[k]) * t).toFixed(4)); k++; }
+        if (text[i] === '#') { var x = +(na[k] + (nb[k] - na[k]) * t).toFixed(4); if (x < 0 && na[k] >= 0 && nb[k] >= 0) under = true; out += String(x); k++; }
         else if (text[i] === '\u0001') { out += mix(colA[ci], colB[ci], t); ci++; }
         else out += text[i];
       }
+      // (below a range that starts at 0: the host's, which keeps to it)
+      if (under && validOn && !colA.length && !validDecl(prop, out)) return hostMix(prop, a, b, t) || out;
       return out;
     };
     function mix(x, y, t) {
@@ -11568,11 +11595,11 @@
     var now0 = animNow();
     for (var n in names) {
       // (a property a style leaves out has its initial value)
-      var nv = c[n] !== undefined ? c[n] : INITIAL[n], pv = prev[n] !== undefined ? prev[n] : INITIAL[n], r = run && run[n], sp = spec[n] || all;
+      var nv = c[n] !== undefined ? c[n] : initialOf(n), pv = prev[n] !== undefined ? prev[n] : initialOf(n), r = run && run[n], sp = spec[n] || all;
       if (r) {
         if (r.to === nv) continue;
         if (!sp || sp.dur <= 0 || nv === undefined) { delete run[n]; continue; }
-        var cur = shown && shown[n] !== undefined ? shown[n] : INITIAL[n] !== undefined ? INITIAL[n] : r.to;
+        var cur = shown && shown[n] !== undefined ? shown[n] : initialOf(n) !== undefined ? initialOf(n) : r.to;
         run[n] = { from: cur, to: nv, start: now0, dur: sp.dur, delay: sp.delay, timing: sp.timing };
         continue;
       }
@@ -11908,6 +11935,10 @@
   function applyFrames(el, c, parent, frames, progress, easing) {
     var from = null, to = null;
     for (var f = 0; f < frames.length; f++) { if (frames[f].off <= progress) from = frames[f]; if (frames[f].off >= progress && !to) to = frames[f]; }
+    // (a progress out of 0..1, an easing's overshoot: the first or last
+    // two keyframes carried on, Web Animations 4.4.3)
+    if (frames.length > 1 && progress < 0 && frames[0].off === 0) { from = frames[0]; to = frames[1]; }
+    else if (frames.length > 1 && progress > 1 && frames[frames.length - 1].off === 1) { from = frames[frames.length - 2]; to = frames[frames.length - 1]; }
     var A = from || { off: 0, decls: {} }, B = to || { off: 1, decls: {} };
     var local = B.off > A.off ? (progress - A.off) / (B.off - A.off) : 0;
     local = easingFn(A.timing || easing || 'linear')(local);
@@ -11920,7 +11951,7 @@
       if (frameKeys) frameKeys[pk] = 1;
       // (its initial value when the style sets none: Tailwind's spin names
       // its end only, and turned nothing until half way)
-      var under = c[pk] !== undefined ? c[pk] : INITIAL[pk];
+      var under = c[pk] !== undefined ? c[pk] : initialOf(pk);
       c[pk] = interpolateValue(pk, A.decls[pk] !== undefined ? ca[pk] : under, B.decls[pk] !== undefined ? cb[pk] : under, local);
     }
   }
@@ -12899,15 +12930,82 @@
           if (Object.prototype.hasOwnProperty.call(INITIAL, n)) v = c[n] !== undefined ? c[n] : INITIAL[n];
           if (n.charAt(0) !== '_' && (w = c[n]) !== undefined && w !== null) v = w;
           if (c._vars && (w = c._vars[n]) !== undefined && w !== null) v = w;
-          return v === undefined || v === null ? '' : v;
+          return v === undefined || v === null || v === '' ? logicalOr(this, n) : computedText(n, v, this);
         }
       }
       var r = this.__p[n];
       if (!this._filled) { this._fill(); r = this.__p[n]; }
-      return r === undefined ? '' : r;
+      return r === undefined || r === '' ? logicalOr(this, n) : computedText(n, r, this);
     }
   }
 
+  // a property's initial value as the specs write it, for one the cascade
+  // does not know ("" for a custom property, a shorthand or prose)
+  function easingText(v) { return v.indexOf('step-') < 0 ? v : v.replace(/\bstep-start\b/g, 'steps(1, start)').replace(/\bstep-end\b/g, 'steps(1)'); }
+  // a computed value's text as getComputedStyle gives it: lengths in
+  // px, calc() added up, keywords in lower case (CssValid.computed_text)
+  var CT_RE = /\d(cm|mm|q|in|pt|pc|r?em)\b|calc\(|[A-Z]/i, CT_UP = /[A-Z]/;
+  function computedText(n, v, d) {
+    if (typeof v !== 'string') return v;
+    if (n.slice(-16) === '-timing-function') v = easingText(v);
+    if (!validOn || n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45 || n === 'font-size' || n === 'font' || !CT_RE.test(v)) return v;
+    if (!/\d(cm|mm|q|in|pt|pc|r?em)\b|calc\(/i.test(v) && !CT_UP.test(v)) return v;
+    var em = 16, rem = 16;
+    try {
+      var c = d && d._c, fs = c && c['font-size'];
+      if (fs) em = parseFloat(fs) || 16;
+      if (/rem\b/i.test(v)) { var root = document.documentElement, rc = root && root.isConnected ? computedOf(root) : null; if (rc && rc['font-size']) rem = parseFloat(rc['font-size']) || 16; }
+      var k = n + '\u0001' + em + '\u0001' + rem + '\u0001' + v, r = ctMemo[k];
+      if (r !== undefined) return r;
+      r = __hostSync('\u0001S\u0001Q\u0001' + k);
+      if (ctMemoN >= 4096) { ctMemo = Object.create(null); ctMemoN = 0; }
+      ctMemo[k] = r; ctMemoN++;
+      return r;
+    } catch (e) { return v; }
+  }
+  var ctMemo = Object.create(null), ctMemoN = 0;
+  // a property's initial value for animations: the cascade's table, else
+  // the specs' (undefined when neither knows it)
+  function initialOf(n) {
+    var v = INITIAL[n];
+    if (v !== undefined) return v;
+    v = initialText(n);
+    return v === '' ? undefined : v;
+  }
+  // a logical property the cascade has no value for: its physical one by
+  // the element's writing-mode and direction; else its initial value
+  var LOGICAL_RE = /^(margin|padding|inset|border|scroll-margin|scroll-padding)-(inline|block)-(start|end)(-width|-style|-color)?$|^(min-|max-)?(inline|block)-size$/;
+  function logicalOr(d, n) {
+    var m = LOGICAL_RE.exec(n);
+    if (!m) return initialText(n);
+    var c = d._c || {}, vert = /^vertical|^sideways/.test(c['writing-mode'] || ''), rtl = c.direction === 'rtl';
+    var phys;
+    if (m[6]) phys = (m[5] || '') + ((m[6] === 'inline') !== vert ? 'width' : 'height');
+    else {
+      var inl = m[2] === 'inline', start = m[3] === 'start', side;
+      if (inl !== vert) side = start !== rtl ? 'left' : 'right';
+      else side = start ? 'top' : 'bottom';
+      if (vert && !inl) side = (c['writing-mode'] === 'vertical-lr' || c['writing-mode'] === 'sideways-lr') === start ? 'left' : 'right';
+      phys = m[1] === 'inset' ? side : m[1] + '-' + side + (m[4] || '');
+    }
+    var v = d.getPropertyValue(phys);
+    return v === '' ? initialText(n) : v;
+  }
+  var initMemo = Object.create(null);
+  function initialText(n) {
+    if (!validOn || n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45) return '';
+    var r = initMemo[n];
+    if (r === undefined) {
+      r = '';
+      try { if (!longhandsOf(n).length) r = __hostSync('\u0001S\u0001J\u0001' + n); } catch (e) {}
+      if (r === '?') r = '';
+      if (/^(see |as |depends|n\/a|ua|varies)/i.test(r) || /\s(of|as|the|see)\s/.test(r)) r = '';
+      else if (r === '0' && validDecl(n, '1px') && !validDecl(n, '1')) r = '0px';
+      else if (/^[a-z]+(\s[a-z]+)+$/i.test(r) && !validDecl(n, r)) r = '';
+      initMemo[n] = r;
+    }
+    return r;
+  }
   function getComputedStyle(el, pseudo) {
     if (!el || el.nodeType !== 1) throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'.");
     var conn = el.isConnected;
@@ -17639,6 +17737,758 @@
     supports: function (a, b) { if (b !== undefined && validOn) { var pn = String(a); if (pn.slice(0, 2) !== '--') pn = pn.toLowerCase(); else return true; var pv = String(b).trim(); return pv !== '' && !/!\s*important\s*$/i.test(pv) && validDecl(pn, pv) && (pn.charAt(0) !== '-' || __hostSync('\u0001S\u0001W\u0001(' + pn + ':' + pv + ')') === '1'); } if (b === undefined) return supportsCondition(String(a).charAt(0) === '(' ? a : '(' + a + ')'); return supportsCondition('(' + a + ':' + b + ')'); },
     escape: function (s) { return String(s).replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 '); }
   });
+
+  // ---- CSS Typed OM 1 --------------------------------------------------------
+  // CSSStyleValue and its subclasses, StylePropertyMap (attributeStyleMap,
+  // computedStyleMap(), a rule's styleMap) over the declarations' text.
+  // A value is validated by the properties' grammar (validDecl) when set.
+  (function () {
+    function def(proto, name, get) { Object.defineProperty(proto, name, { get: get, configurable: true, enumerable: true }); }
+    var UNITS = {
+      number: null, percent: 'percent',
+      em: 'length', rem: 'length', ex: 'length', rex: 'length', cap: 'length', rcap: 'length', ch: 'length', rch: 'length', ic: 'length', ric: 'length', lh: 'length', rlh: 'length',
+      vw: 'length', vh: 'length', vi: 'length', vb: 'length', vmin: 'length', vmax: 'length',
+      svw: 'length', svh: 'length', svi: 'length', svb: 'length', svmin: 'length', svmax: 'length',
+      lvw: 'length', lvh: 'length', lvi: 'length', lvb: 'length', lvmin: 'length', lvmax: 'length',
+      dvw: 'length', dvh: 'length', dvi: 'length', dvb: 'length', dvmin: 'length', dvmax: 'length',
+      cqw: 'length', cqh: 'length', cqi: 'length', cqb: 'length', cqmin: 'length', cqmax: 'length',
+      cm: 'length', mm: 'length', q: 'length', in: 'length', pt: 'length', pc: 'length', px: 'length',
+      deg: 'angle', grad: 'angle', rad: 'angle', turn: 'angle',
+      s: 'time', ms: 'time', hz: 'frequency', khz: 'frequency',
+      dpi: 'resolution', dpcm: 'resolution', dppx: 'resolution', x: 'resolution', fr: 'flex'
+    };
+    var BASES = ['length', 'angle', 'time', 'frequency', 'resolution', 'flex', 'percent'];
+    // (to the canonical unit of each type, for to() and sums of like units)
+    var CANON = { px: 1, cm: 96 / 2.54, mm: 96 / 25.4, q: 96 / 101.6, in: 96, pt: 96 / 72, pc: 16, deg: 1, rad: 180 / Math.PI, grad: 0.9, turn: 360, s: 1, ms: 0.001, hz: 1, khz: 1000, dppx: 1, x: 1, dpi: 1 / 96, dpcm: 2.54 / 96 };
+    var CANON_OF = { length: 'px', angle: 'deg', time: 's', frequency: 'hz', resolution: 'dppx' };
+    function unitName(u) {
+      u = String(u).toLowerCase();
+      if (u === '%') u = 'percent';
+      if (!(u in UNITS)) throw new TypeError("Failed to construct 'CSSUnitValue': Invalid unit: " + u);
+      return u;
+    }
+    function shownUnit(u) { return u === 'q' ? 'Q' : u === 'hz' ? 'Hz' : u === 'khz' ? 'kHz' : u; }
+    function num(v) {
+      if (typeof v === 'number' && !isFinite(v) && isNaN(v)) return 'NaN';
+      var s = String(v);
+      if (/e/.test(s)) s = String(+v.toFixed(12));
+      return s;
+    }
+    function ty(t) { var o = {}; for (var k in t) if (t[k]) o[k] = t[k]; if (t.percentHint) o.percentHint = t.percentHint; return o; }
+    function typeOfUnit(u) { var b = UNITS[u], t = {}; if (b) t[b] = 1; return t; }
+    function sameType(a, b) { for (var i = 0; i < BASES.length; i++) if ((a[BASES[i]] || 0) !== (b[BASES[i]] || 0)) return false; return true; }
+    function hinted(t, h) { var o = ty(t); if (o.percent) { o[h] = (o[h] || 0) + o.percent; delete o.percent; } o.percentHint = h; return o; }
+    // add two types (css-typed-om 4.1.2)
+    function addTypes(a, b) {
+      if (a.percentHint && b.percentHint && a.percentHint !== b.percentHint) return null;
+      if (a.percentHint && !b.percentHint) b = hinted(b, a.percentHint);
+      else if (b.percentHint && !a.percentHint) a = hinted(a, b.percentHint);
+      if (sameType(a, b)) return ty(a);
+      if ((a.percent || b.percent) && !a.percentHint) {
+        for (var i = 0; i < BASES.length - 1; i++) {
+          var h = BASES[i], x = hinted(a, h), y = hinted(b, h);
+          if (sameType(x, y)) return x;
+        }
+      }
+      return null;
+    }
+    function mulTypes(a, b) {
+      if (a.percentHint && b.percentHint && a.percentHint !== b.percentHint) return null;
+      if (a.percentHint && !b.percentHint) b = hinted(b, a.percentHint);
+      else if (b.percentHint && !a.percentHint) a = hinted(a, b.percentHint);
+      var o = {};
+      for (var i = 0; i < BASES.length; i++) { var k = BASES[i], v = (a[k] || 0) + (b[k] || 0); if (v) o[k] = v; }
+      if (a.percentHint || b.percentHint) o.percentHint = a.percentHint || b.percentHint;
+      return o;
+    }
+    function invType(a) { var o = {}; for (var i = 0; i < BASES.length; i++) if (a[BASES[i]]) o[BASES[i]] = -a[BASES[i]]; if (a.percentHint) o.percentHint = a.percentHint; return o; }
+
+    class CSSStyleValue {
+      constructor() { if (new.target === CSSStyleValue && !this._ok) throw new TypeError('Illegal constructor'); }
+      toString() { return this._text === undefined ? '' : this._text; }
+      get [Symbol.toStringTag]() { return this.constructor.name; }
+      static parse(prop, text) { return parseFor(prop, text, false)[0]; }
+      static parseAll(prop, text) { return parseFor(prop, text, true); }
+    }
+    function plainValue(text, prop) { var v = Object.create(CSSStyleValue.prototype); v._text = text; v._prop = prop; return v; }
+
+    class CSSKeywordValue extends CSSStyleValue {
+      constructor(v) { super(); v = String(v); if (!v) throw new TypeError("Failed to construct 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); this._v = v; }
+      get value() { return this._v; }
+      set value(v) { v = String(v); if (!v) throw new TypeError("Failed to set the 'value' property on 'CSSKeywordValue': CSSKeywordValue does not support empty strings"); this._v = v; }
+      toString() { return this._v; }
+    }
+
+    function toNumeric(v) {
+      if (v instanceof CSSNumericValue) return v;
+      if (typeof v === 'number') return new CSSUnitValue(v, 'number');
+      throw new TypeError('Not a CSSNumericValue');
+    }
+    function rectify(list) { return Array.prototype.map.call(list, toNumeric); }
+
+    class CSSNumericValue extends CSSStyleValue {
+      type() { return ty(this._type()); }
+      add() { return sumOf([this].concat(rectify(arguments))); }
+      sub() { return sumOf([this].concat(rectify(arguments).map(function (v) { return v.negate(); }))); }
+      mul() { return productOf([this].concat(rectify(arguments))); }
+      div() {
+        var vs = rectify(arguments);
+        for (var i = 0; i < vs.length; i++) if (vs[i] instanceof CSSUnitValue && vs[i].unit === 'number' && vs[i].value === 0) throw new RangeError("Failed to execute 'div' on 'CSSNumericValue': Can't divide-by-zero");
+        return productOf([this].concat(vs.map(function (v) { return v.invert(); })));
+      }
+      min() { return minMax('min', [this].concat(rectify(arguments))); }
+      max() { return minMax('max', [this].concat(rectify(arguments))); }
+      negate() {
+        if (this instanceof CSSMathNegate) return this.value;
+        if (this instanceof CSSUnitValue) return new CSSUnitValue(-this.value, this.unit);
+        if (this instanceof CSSMathSum) return new CSSMathSum(Array.prototype.map.call(this.values, function (v) { return v.negate(); }));
+        return new CSSMathNegate(this);
+      }
+      invert() {
+        if (this instanceof CSSMathInvert) return this.value;
+        if (this instanceof CSSUnitValue && this.unit === 'number') { if (this.value === 0) throw new RangeError("Can't invert zero"); return new CSSUnitValue(1 / this.value, 'number'); }
+        return new CSSMathInvert(this);
+      }
+      equals() { var me = String(this); return Array.prototype.every.call(arguments, function (v) { return v instanceof CSSNumericValue && String(v) === me && v.constructor === this.constructor; }, this); }
+      to(unit) {
+        unit = unitName(unit);
+        var s = this._simple();
+        if (!s || s.length !== 1) throw new TypeError("Failed to execute 'to' on 'CSSNumericValue': The value cannot be converted to '" + unit + "'");
+        var r = convert(s[0], unit);
+        if (!r) throw new TypeError("Failed to execute 'to' on 'CSSNumericValue': The value cannot be converted to '" + unit + "'");
+        return r;
+      }
+      toSum() {
+        var units = Array.prototype.map.call(arguments, unitName);
+        var s = this._simple();
+        if (!s) throw new TypeError("Failed to execute 'toSum' on 'CSSNumericValue': The value cannot be converted to a sum");
+        if (!units.length) { s.sort(function (a, b) { return a.unit < b.unit ? -1 : a.unit > b.unit ? 1 : 0; }); return new CSSMathSum(s); }
+        var out = units.map(function (u) { return new CSSUnitValue(0, u); });
+        s.forEach(function (v) {
+          for (var i = 0; i < units.length; i++) { var c = convert(v, units[i]); if (c) { out[i] = new CSSUnitValue(out[i].value + c.value, units[i]); return; } }
+          throw new TypeError("Failed to execute 'toSum' on 'CSSNumericValue': The value cannot be converted to the given units");
+        });
+        return new CSSMathSum(out);
+      }
+      // the value as a list of unit values added together, like units
+      // summed (null when it has a product, min, max or clamp)
+      _simple() { return null; }
+      static parse(text) {
+        var v = parseNumericText(String(text).trim());
+        if (!v) throw DOMException("Failed to execute 'parse' on 'CSSNumericValue': Invalid math expression", 'SyntaxError');
+        return v;
+      }
+    }
+    function convert(v, unit) {
+      if (v.unit === unit) return new CSSUnitValue(v.value, unit);
+      if (UNITS[v.unit] !== UNITS[unit] || CANON[v.unit] === undefined || CANON[unit] === undefined) return null;
+      return new CSSUnitValue(v.value * CANON[v.unit] / CANON[unit], unit);
+    }
+    function addSimple(list) {
+      var by = {}, order = [];
+      list.forEach(function (v) { if (by[v.unit] === undefined) { by[v.unit] = 0; order.push(v.unit); } by[v.unit] += v.value; });
+      return order.map(function (u) { return new CSSUnitValue(by[u], u); });
+    }
+    function sumOf(vs) {
+      var flat = [];
+      vs.forEach(function (v) { if (v instanceof CSSMathSum) Array.prototype.push.apply(flat, Array.prototype.slice.call(v.values)); else flat.push(v); });
+      if (flat.every(function (v) { return v instanceof CSSUnitValue; })) {
+        var s = addSimple(flat);
+        if (s.length === 1) return s[0];
+      }
+      return new CSSMathSum(flat);
+    }
+    function productOf(vs) {
+      var flat = [];
+      vs.forEach(function (v) { if (v instanceof CSSMathProduct) Array.prototype.push.apply(flat, Array.prototype.slice.call(v.values)); else flat.push(v); });
+      if (flat.every(function (v) { return v instanceof CSSUnitValue; })) {
+        var n = 1, u = null, ok = true;
+        flat.forEach(function (v) { n *= v.value; if (v.unit !== 'number') { if (u) ok = false; u = v.unit; } });
+        if (ok) return new CSSUnitValue(n, u || 'number');
+      }
+      return new CSSMathProduct(flat);
+    }
+    function minMax(k, vs) {
+      if (vs.every(function (v) { return v instanceof CSSUnitValue && v.unit === vs[0].unit; })) {
+        var r = vs[0];
+        vs.forEach(function (v) { if (k === 'min' ? v.value < r.value : v.value > r.value) r = v; });
+        return new CSSUnitValue(r.value, r.unit);
+      }
+      return k === 'min' ? new CSSMathMin(vs) : new CSSMathMax(vs);
+    }
+
+    class CSSUnitValue extends CSSNumericValue {
+      constructor(value, unit) {
+        super();
+        if (typeof value !== 'number' || !isFinite(value) && !isNaN(value) && false) throw new TypeError("Failed to construct 'CSSUnitValue': value is not a number");
+        this._value = +value; this._unit = unitName(unit);
+      }
+      get value() { return this._value; }
+      set value(v) { this._value = +v; }
+      get unit() { return this._unit; }
+      _type() { return typeOfUnit(this._unit); }
+      _simple() { return [this]; }
+      toString() { return num(this._value) + (this._unit === 'percent' ? '%' : this._unit === 'number' ? '' : shownUnit(this._unit)); }
+    }
+
+    class CSSNumericArray {
+      constructor(vs) { this._v = vs; for (var i = 0; i < vs.length; i++) this[i] = vs[i]; }
+      get length() { return this._v.length; }
+      forEach(f, t) { this._v.forEach(f, t); }
+      entries() { return this._v.entries(); }
+      keys() { return this._v.keys(); }
+      values() { return this._v.values(); }
+      [Symbol.iterator]() { return this._v[Symbol.iterator](); }
+    }
+    class CSSMathValue extends CSSNumericValue {
+      constructor() { super(); if (new.target === CSSMathValue) throw new TypeError('Illegal constructor'); }
+      toString() { return mathText(this, false, false); }
+    }
+    function checkList(name, vs) {
+      if (!vs.length) throw new SyntaxError("Failed to construct '" + name + "': Arguments can't be empty");
+      return rectify(vs);
+    }
+    class CSSMathSum extends CSSMathValue {
+      constructor() {
+        super();
+        var vs = arguments.length === 1 && Array.isArray(arguments[0]) ? arguments[0] : Array.prototype.slice.call(arguments);
+        vs = checkList('CSSMathSum', vs);
+        var t = vs[0]._type();
+        for (var i = 1; i < vs.length; i++) { t = addTypes(t, vs[i]._type()); if (!t) throw new TypeError("Failed to construct 'CSSMathSum': Incompatible types"); }
+        this._t = t; this._values = new CSSNumericArray(vs);
+      }
+      get operator() { return 'sum'; }
+      get values() { return this._values; }
+      _type() { return this._t; }
+      _simple() {
+        var out = [];
+        for (var i = 0; i < this._values.length; i++) { var s = this._values[i]._simple(); if (!s) return null; out = out.concat(s); }
+        return addSimple(out);
+      }
+    }
+    class CSSMathProduct extends CSSMathValue {
+      constructor() {
+        super();
+        var vs = arguments.length === 1 && Array.isArray(arguments[0]) ? arguments[0] : Array.prototype.slice.call(arguments);
+        vs = checkList('CSSMathProduct', vs);
+        var t = vs[0]._type();
+        for (var i = 1; i < vs.length; i++) { t = mulTypes(t, vs[i]._type()); if (!t) throw new TypeError("Failed to construct 'CSSMathProduct': Incompatible types"); }
+        this._t = t; this._values = new CSSNumericArray(vs);
+      }
+      get operator() { return 'product'; }
+      get values() { return this._values; }
+      _type() { return this._t; }
+      _simple() {
+        var n = 1, u = null;
+        for (var i = 0; i < this._values.length; i++) {
+          var v = this._values[i];
+          if (!(v instanceof CSSUnitValue)) return null;
+          n *= v.value;
+          if (v.unit !== 'number') { if (u) return null; u = v.unit; }
+        }
+        return [new CSSUnitValue(n, u || 'number')];
+      }
+    }
+    class CSSMathNegate extends CSSMathValue {
+      constructor(v) { super(); this._v = toNumeric(v); }
+      get operator() { return 'negate'; }
+      get value() { return this._v; }
+      _type() { return this._v._type(); }
+      _simple() { var s = this._v._simple(); return s && s.map(function (x) { return new CSSUnitValue(-x.value, x.unit); }); }
+    }
+    class CSSMathInvert extends CSSMathValue {
+      constructor(v) { super(); this._v = toNumeric(v); }
+      get operator() { return 'invert'; }
+      get value() { return this._v; }
+      _type() { return invType(this._v._type()); }
+      _simple() { var v = this._v; return v instanceof CSSUnitValue && v.unit === 'number' && v.value ? [new CSSUnitValue(1 / v.value, 'number')] : null; }
+    }
+    class CSSMathMin extends CSSMathValue {
+      constructor() {
+        super();
+        var vs = checkList('CSSMathMin', Array.prototype.slice.call(arguments)), t = vs[0]._type();
+        for (var i = 1; i < vs.length; i++) { t = addTypes(t, vs[i]._type()); if (!t) throw new TypeError("Failed to construct 'CSSMathMin': Incompatible types"); }
+        this._t = t; this._values = new CSSNumericArray(vs);
+      }
+      get operator() { return 'min'; }
+      get values() { return this._values; }
+      _type() { return this._t; }
+    }
+    class CSSMathMax extends CSSMathValue {
+      constructor() {
+        super();
+        var vs = checkList('CSSMathMax', Array.prototype.slice.call(arguments)), t = vs[0]._type();
+        for (var i = 1; i < vs.length; i++) { t = addTypes(t, vs[i]._type()); if (!t) throw new TypeError("Failed to construct 'CSSMathMax': Incompatible types"); }
+        this._t = t; this._values = new CSSNumericArray(vs);
+      }
+      get operator() { return 'max'; }
+      get values() { return this._values; }
+      _type() { return this._t; }
+    }
+    class CSSMathClamp extends CSSMathValue {
+      constructor(lo, v, hi) {
+        super();
+        this._lo = toNumeric(lo); this._v = toNumeric(v); this._hi = toNumeric(hi);
+        var t = addTypes(addTypes(this._lo._type(), this._v._type()) || {}, this._hi._type());
+        if (!t || !addTypes(this._lo._type(), this._v._type())) throw new TypeError("Failed to construct 'CSSMathClamp': Incompatible types");
+        this._t = t;
+      }
+      get operator() { return 'clamp'; }
+      get lower() { return this._lo; }
+      get value() { return this._v; }
+      get upper() { return this._hi; }
+      _type() { return this._t; }
+    }
+    // serialize a CSSMathValue (css-typed-om 6.7.3.1)
+    function mathText(v, nested, parenLess) {
+      if (v instanceof CSSUnitValue) return v.toString();
+      if (v instanceof CSSMathMin || v instanceof CSSMathMax) return v.operator + '(' + Array.prototype.map.call(v.values, function (x) { return mathText(x, false, true); }).join(', ') + ')';
+      if (v instanceof CSSMathClamp) return 'clamp(' + [v.lower, v.value, v.upper].map(function (x) { return mathText(x, false, true); }).join(', ') + ')';
+      var open = parenLess ? '' : nested ? '(' : 'calc(', close = parenLess ? '' : ')';
+      var s = open;
+      if (v instanceof CSSMathSum) {
+        s += mathText(v.values[0], true, false);
+        for (var i = 1; i < v.values.length; i++) {
+          var x = v.values[i];
+          if (x instanceof CSSMathNegate) s += ' - ' + mathText(x.value, true, false);
+          else s += ' + ' + mathText(x, true, false);
+        }
+      } else if (v instanceof CSSMathNegate) s += '-' + mathText(v.value, true, false);
+      else if (v instanceof CSSMathProduct) {
+        s += mathText(v.values[0], true, false);
+        for (var j = 1; j < v.values.length; j++) {
+          var y = v.values[j];
+          if (y instanceof CSSMathInvert) s += ' / ' + mathText(y.value, true, false);
+          else s += ' * ' + mathText(y, true, false);
+        }
+      } else if (v instanceof CSSMathInvert) s += '1 / ' + mathText(v.value, true, false);
+      return s + close;
+    }
+
+    // a math expression's text as a CSSNumericValue (null when it is not one)
+    var NUM_RE = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|[a-z]+)?/i;
+    function parseNumericText(text) {
+      var i = 0, s = text;
+      function ws() { while (i < s.length && /\s/.test(s.charAt(i))) i++; }
+      function fn(name) { if (s.substr(i, name.length + 1).toLowerCase() === name + '(') { i += name.length + 1; return true; } return false; }
+      function args() {
+        var out = [];
+        for (;;) { ws(); var a = sum(); if (!a) return null; out.push(a); ws(); if (s.charAt(i) === ',') { i++; continue; } if (s.charAt(i) === ')') { i++; return out; } return null; }
+      }
+      function atom() {
+        ws();
+        var c = s.charAt(i);
+        if (c === '(') { i++; var v = sum(); ws(); if (!v || s.charAt(i) !== ')') return null; i++; return v; }
+        if (fn('calc')) { var w = sum(); ws(); if (!w || s.charAt(i) !== ')') return null; i++; return w; }
+        if (fn('min') || fn('max')) { var k = s.substr(i - 4, 3).toLowerCase(), a = args(); if (!a) return null; return k === 'min' ? new CSSMathMin(a) : new CSSMathMax(a); }
+        if (fn('clamp')) { var b = args(); if (!b || b.length !== 3) return null; return new CSSMathClamp(b[0], b[1], b[2]); }
+        var m = NUM_RE.exec(s.slice(i));
+        if (!m) return null;
+        var u = m[2] ? m[2].toLowerCase() : 'number';
+        if (u === '%') u = 'percent';
+        if (!(u in UNITS)) return null;
+        i += m[0].length;
+        return new CSSUnitValue(parseFloat(m[1]), u);
+      }
+      function product() {
+        var a = atom(); if (!a) return null;
+        var vs = [a];
+        for (;;) {
+          var save = i; ws();
+          var c = s.charAt(i);
+          if (c === '*' || c === '/') { i++; var b = atom(); if (!b) return null; vs.push(c === '/' ? new CSSMathInvert(b) : b); continue; }
+          i = save; break;
+        }
+        return vs.length === 1 ? vs[0] : new CSSMathProduct(vs);
+      }
+      function sum() {
+        var a = product(); if (!a) return null;
+        var vs = [a];
+        for (;;) {
+          var save = i; ws();
+          var c = s.charAt(i);
+          if ((c === '+' || c === '-') && /\s/.test(s.charAt(i + 1))) { i++; var b = product(); if (!b) return null; vs.push(c === '-' ? new CSSMathNegate(b) : b); continue; }
+          i = save; break;
+        }
+        return vs.length === 1 ? vs[0] : new CSSMathSum(vs);
+      }
+      try {
+        var top = /^calc\(/i.test(s), r;
+        if (top) { i = 5; r = sum(); ws(); if (!r || s.charAt(i) !== ')') return null; i++; if (!(r instanceof CSSMathValue)) r = new CSSMathSum([r]); }
+        else r = atom();
+        ws();
+        return r && i === s.length ? r : null;
+      } catch (e) { return null; }
+    }
+
+    class CSSVariableReferenceValue {
+      constructor(v, fb) {
+        v = String(v);
+        if (v.slice(0, 2) !== '--') throw new TypeError("Failed to construct 'CSSVariableReferenceValue': Invalid custom property name");
+        this._v = v; this.fallback = fb === undefined ? null : fb;
+      }
+      get variable() { return this._v; }
+      set variable(v) { v = String(v); if (v.slice(0, 2) !== '--') throw new TypeError("Failed to set the 'variable' property: Invalid custom property name"); this._v = v; }
+      toString() { return 'var(' + this._v + (this.fallback ? ',' + this.fallback : '') + ')'; }
+    }
+    class CSSUnparsedValue extends CSSStyleValue {
+      constructor(members) {
+        super();
+        var m = Array.prototype.slice.call(members || []);
+        m.forEach(function (x) { if (typeof x !== 'string' && !(x instanceof CSSVariableReferenceValue)) throw new TypeError("Failed to construct 'CSSUnparsedValue': member is not a string or CSSVariableReferenceValue"); });
+        this._m = m;
+        var me = this;
+        return new Proxy(this, {
+          get: function (t, k, r) { if (typeof k === 'string' && /^\d+$/.test(k)) return t._m[+k]; return Reflect.get(t, k, t); },
+          set: function (t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) { if (+k > t._m.length) throw new RangeError('Index out of range'); t._m[+k] = v; return true; } t[k] = v; return true; },
+          has: function (t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return +k < t._m.length; return k in t; }
+        });
+      }
+      get length() { return this._m.length; }
+      forEach(f, t) { this._m.forEach(f, t); }
+      entries() { return this._m.entries(); }
+      keys() { return this._m.keys(); }
+      values() { return this._m.values(); }
+      [Symbol.iterator]() { return this._m[Symbol.iterator](); }
+      toString() { return this._m.map(String).join(''); }
+    }
+    // a text with var() as strings and variable references
+    function unparsed(text) {
+      var out = [], i = 0, start = 0, s = text;
+      while (i < s.length) {
+        if (s.substr(i, 4).toLowerCase() === 'var(') {
+          if (i > start) out.push(s.slice(start, i));
+          var depth = 1, j = i + 4;
+          while (j < s.length && depth) { var c = s.charAt(j); if (c === '(') depth++; else if (c === ')') depth--; j++; }
+          var inner = s.slice(i + 4, depth ? j : j - 1), comma = topComma(inner);
+          var name = (comma < 0 ? inner : inner.slice(0, comma)).trim();
+          var fb = comma < 0 ? null : unparsed(inner.slice(comma + 1));
+          out.push(new CSSVariableReferenceValue(name, fb));
+          i = start = j;
+          continue;
+        }
+        i++;
+      }
+      if (start < s.length) out.push(s.slice(start));
+      return new CSSUnparsedValue(out);
+    }
+    function topComma(s) { var d = 0; for (var i = 0; i < s.length; i++) { var c = s.charAt(i); if (c === '(') d++; else if (c === ')') d--; else if (c === ',' && !d) return i; } return -1; }
+    function splitTop(s) { var out = [], d = 0, st = 0; for (var i = 0; i < s.length; i++) { var c = s.charAt(i); if (c === '(') d++; else if (c === ')') d--; else if (c === ',' && !d) { out.push(s.slice(st, i).trim()); st = i + 1; } } out.push(s.slice(st).trim()); return out; }
+
+    class CSSImageValue extends CSSStyleValue {
+      constructor() { super(); if (!this._ok) throw new TypeError('Illegal constructor'); }
+    }
+    function imageValue(text, prop) { var v = Object.create(CSSImageValue.prototype); v._text = text; v._prop = prop; return v; }
+
+    // ---- transforms
+    function lengthOrPercent(v, what) { v = toNumeric(v); var t = v._type(); if (!(sameType(t, { length: 1 }) || sameType(t, { percent: 1 }) || addTypes(t, { length: 1 }) && (t.percent || t.length) && !t.angle)) throw new TypeError("Failed to construct '" + what + "': Must pass length or percentage"); return v; }
+    function lengthOnly(v, what) { v = toNumeric(v); if (!sameType(v._type(), { length: 1 })) throw new TypeError("Failed to construct '" + what + "': Must pass length"); return v; }
+    function angle(v, what) { v = toNumeric(v); if (!sameType(v._type(), { angle: 1 })) throw new TypeError("Failed to construct '" + what + "': Must pass an angle"); return v; }
+    function number(v, what) { v = toNumeric(v); if (!sameType(v._type(), {})) throw new TypeError("Failed to construct '" + what + "': Must pass a number"); return v; }
+    function px(v) { var s = v._simple && v._simple(); if (!s) return 0; var t = 0; s.forEach(function (x) { var c = convert(x, 'px') || convert(x, 'deg'); t += c ? c.value : x.value; }); return t; }
+    function val(v) { var s = v._simple && v._simple(); if (!s) return 0; var t = 0; s.forEach(function (x) { t += x.value; }); return t; }
+    function degOf(v) { var s = v._simple && v._simple(); if (!s) return 0; var t = 0; s.forEach(function (x) { var c = convert(x, 'deg'); t += c ? c.value : 0; }); return t; }
+    class CSSTransformComponent {
+      constructor() { if (new.target === CSSTransformComponent) throw new TypeError('Illegal constructor'); }
+      get [Symbol.toStringTag]() { return this.constructor.name; }
+      get is2D() { return this._2d; }
+      set is2D(v) { this._2d = !!v; }
+    }
+    class CSSTranslate extends CSSTransformComponent {
+      constructor(x, y, z) {
+        super();
+        this._x = lengthOrPercent(x, 'CSSTranslate'); this._y = lengthOrPercent(y, 'CSSTranslate');
+        this._2d = z === undefined; this._z = z === undefined ? new CSSUnitValue(0, 'px') : lengthOnly(z, 'CSSTranslate');
+      }
+      get x() { return this._x; } set x(v) { this._x = lengthOrPercent(v, 'CSSTranslate'); }
+      get y() { return this._y; } set y(v) { this._y = lengthOrPercent(v, 'CSSTranslate'); }
+      get z() { return this._z; } set z(v) { this._z = lengthOnly(v, 'CSSTranslate'); }
+      toString() { return this._2d ? 'translate(' + this._x + ', ' + this._y + ')' : 'translate3d(' + this._x + ', ' + this._y + ', ' + this._z + ')'; }
+      toMatrix() { var m = new DOMMatrix(); return this._2d ? m.translate(px(this._x), px(this._y)) : m.translate(px(this._x), px(this._y), px(this._z)); }
+    }
+    class CSSRotate extends CSSTransformComponent {
+      constructor(x, y, z, a) {
+        super();
+        if (arguments.length === 1) { this._2d = true; this._x = new CSSUnitValue(0, 'number'); this._y = new CSSUnitValue(0, 'number'); this._z = new CSSUnitValue(1, 'number'); this._a = angle(x, 'CSSRotate'); }
+        else { this._2d = false; this._x = number(x, 'CSSRotate'); this._y = number(y, 'CSSRotate'); this._z = number(z, 'CSSRotate'); this._a = angle(a, 'CSSRotate'); }
+      }
+      get x() { return this._x; } set x(v) { this._x = number(v, 'CSSRotate'); }
+      get y() { return this._y; } set y(v) { this._y = number(v, 'CSSRotate'); }
+      get z() { return this._z; } set z(v) { this._z = number(v, 'CSSRotate'); }
+      get angle() { return this._a; } set angle(v) { this._a = angle(v, 'CSSRotate'); }
+      toString() { return this._2d ? 'rotate(' + this._a + ')' : 'rotate3d(' + this._x + ', ' + this._y + ', ' + this._z + ', ' + this._a + ')'; }
+      toMatrix() {
+        if (this._2d) return new DOMMatrix().rotate(degOf(this._a));
+        var x = val(this._x), y = val(this._y), z = val(this._z), l = Math.sqrt(x * x + y * y + z * z);
+        if (!l) return new DOMMatrix();
+        x /= l; y /= l; z /= l;
+        var a = degOf(this._a) * Math.PI / 180, sc = Math.sin(a / 2) * Math.cos(a / 2), sq = Math.sin(a / 2) * Math.sin(a / 2);
+        return new DOMMatrix([1 - 2 * (y * y + z * z) * sq, 2 * (x * y * sq + z * sc), 2 * (x * z * sq - y * sc), 0,
+          2 * (x * y * sq - z * sc), 1 - 2 * (x * x + z * z) * sq, 2 * (y * z * sq + x * sc), 0,
+          2 * (x * z * sq + y * sc), 2 * (y * z * sq - x * sc), 1 - 2 * (x * x + y * y) * sq, 0, 0, 0, 0, 1]);
+      }
+    }
+    class CSSScale extends CSSTransformComponent {
+      constructor(x, y, z) {
+        super();
+        this._x = number(x, 'CSSScale'); this._y = number(y, 'CSSScale');
+        this._2d = z === undefined; this._z = z === undefined ? new CSSUnitValue(1, 'number') : number(z, 'CSSScale');
+      }
+      get x() { return this._x; } set x(v) { this._x = number(v, 'CSSScale'); }
+      get y() { return this._y; } set y(v) { this._y = number(v, 'CSSScale'); }
+      get z() { return this._z; } set z(v) { this._z = number(v, 'CSSScale'); }
+      toString() { return this._2d ? 'scale(' + this._x + ', ' + this._y + ')' : 'scale3d(' + this._x + ', ' + this._y + ', ' + this._z + ')'; }
+      toMatrix() { var m = new DOMMatrix(); return this._2d ? m.scale(val(this._x), val(this._y)) : m.scale(val(this._x), val(this._y), val(this._z)); }
+    }
+    class CSSSkew extends CSSTransformComponent {
+      constructor(ax, ay) { super(); this._ax = angle(ax, 'CSSSkew'); this._ay = angle(ay, 'CSSSkew'); this._2d = true; }
+      get ax() { return this._ax; } set ax(v) { this._ax = angle(v, 'CSSSkew'); }
+      get ay() { return this._ay; } set ay(v) { this._ay = angle(v, 'CSSSkew'); }
+      get is2D() { return true; } set is2D(v) {}
+      toString() { return 'skew(' + this._ax + (val(this._ay) === 0 && this._ay.unit ? '' : ', ' + this._ay) + ')'; }
+      toMatrix() { var m = new DOMMatrix(); m.m21 = Math.tan(degOf(this._ax) * Math.PI / 180); m.m12 = Math.tan(degOf(this._ay) * Math.PI / 180); return m; }
+    }
+    class CSSSkewX extends CSSTransformComponent {
+      constructor(ax) { super(); this._ax = angle(ax, 'CSSSkewX'); this._2d = true; }
+      get ax() { return this._ax; } set ax(v) { this._ax = angle(v, 'CSSSkewX'); }
+      get is2D() { return true; } set is2D(v) {}
+      toString() { return 'skewX(' + this._ax + ')'; }
+      toMatrix() { return new DOMMatrix().skewX(degOf(this._ax)); }
+    }
+    class CSSSkewY extends CSSTransformComponent {
+      constructor(ay) { super(); this._ay = angle(ay, 'CSSSkewY'); this._2d = true; }
+      get ay() { return this._ay; } set ay(v) { this._ay = angle(v, 'CSSSkewY'); }
+      get is2D() { return true; } set is2D(v) {}
+      toString() { return 'skewY(' + this._ay + ')'; }
+      toMatrix() { return new DOMMatrix().skewY(degOf(this._ay)); }
+    }
+    class CSSPerspective extends CSSTransformComponent {
+      constructor(l) {
+        super();
+        if (typeof l === 'string') { if (l !== 'none') throw new TypeError("Failed to construct 'CSSPerspective': Must pass length or none"); this._l = new CSSKeywordValue('none'); }
+        else if (l instanceof CSSKeywordValue) { if (l.value !== 'none') throw new TypeError("Failed to construct 'CSSPerspective': Must pass length or none"); this._l = l; }
+        else this._l = lengthOnly(l, 'CSSPerspective');
+        this._2d = false;
+      }
+      get length() { return this._l; } set length(v) { this._l = v instanceof CSSKeywordValue ? v : lengthOnly(v, 'CSSPerspective'); }
+      get is2D() { return false; } set is2D(v) {}
+      toString() { return 'perspective(' + this._l + ')'; }
+      toMatrix() { var m = new DOMMatrix(); if (this._l instanceof CSSNumericValue) { var d = px(this._l); if (d) m.m34 = -1 / d; } return m; }
+    }
+    class CSSMatrixComponent extends CSSTransformComponent {
+      constructor(m, opts) { super(); this._m = m; this._2d = opts && opts.is2D !== undefined ? !!opts.is2D : !!m.is2D; }
+      get matrix() { return this._m; } set matrix(v) { this._m = v; }
+      toString() {
+        var m = this._m;
+        if (this._2d) return 'matrix(' + [m.a, m.b, m.c, m.d, m.e, m.f].map(num).join(', ') + ')';
+        return 'matrix3d(' + M_KEYS.map(function (k) { return num(m[k]); }).join(', ') + ')';
+      }
+      toMatrix() {
+        var m = this._m;
+        if (this._2d) return new DOMMatrix([m.a, m.b, m.c, m.d, m.e, m.f]);
+        return new DOMMatrix(M_KEYS.map(function (k) { return m[k]; }));
+      }
+    }
+    class CSSTransformValue extends CSSStyleValue {
+      constructor(list) {
+        super();
+        var l = Array.prototype.slice.call(list || []);
+        if (!l.length) throw new TypeError("Failed to construct 'CSSTransformValue': CSSTransformValue must have at least one component");
+        l.forEach(function (c) { if (!(c instanceof CSSTransformComponent)) throw new TypeError("Failed to construct 'CSSTransformValue': not a CSSTransformComponent"); });
+        this._l = l;
+        return new Proxy(this, {
+          get: function (t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return t._l[+k]; return Reflect.get(t, k, t); },
+          set: function (t, k, v) { if (typeof k === 'string' && /^\d+$/.test(k)) { t._l[+k] = v; return true; } t[k] = v; return true; },
+          has: function (t, k) { if (typeof k === 'string' && /^\d+$/.test(k)) return +k < t._l.length; return k in t; }
+        });
+      }
+      get length() { return this._l.length; }
+      get is2D() { return this._l.every(function (c) { return c.is2D; }); }
+      forEach(f, t) { this._l.forEach(f, t); }
+      entries() { return this._l.entries(); }
+      keys() { return this._l.keys(); }
+      values() { return this._l.values(); }
+      [Symbol.iterator]() { return this._l[Symbol.iterator](); }
+      toMatrix() { var m = new DOMMatrix(); this._l.forEach(function (c) { m.multiplySelf(c.toMatrix()); }); return m; }
+      toString() { return this._l.map(String).join(' '); }
+    }
+    function transformValue(text) {
+      if (/^none$/i.test(text)) return new CSSKeywordValue('none');
+      var re = /([a-z0-9]+)\(([^()]*(?:\([^()]*\)[^()]*)*)\)\s*/gi, m, out = [], at = 0;
+      while ((m = re.exec(text))) {
+        if (m.index !== at) return null;
+        at = re.lastIndex;
+        var f = m[1].toLowerCase(), a = splitTop(m[2]).map(function (x) { return parseNumericText(x); });
+        if (a.some(function (x) { return !x; })) return null;
+        var P0 = new CSSUnitValue(0, 'px'), c;
+        switch (f) {
+          case 'translate': c = new CSSTranslate(a[0], a[1] || new CSSUnitValue(0, 'px')); break;
+          case 'translatex': c = new CSSTranslate(a[0], P0); break;
+          case 'translatey': c = new CSSTranslate(P0, a[0]); break;
+          case 'translatez': c = new CSSTranslate(P0, new CSSUnitValue(0, 'px'), a[0]); break;
+          case 'translate3d': c = new CSSTranslate(a[0], a[1], a[2]); break;
+          case 'rotate': case 'rotatez': c = f === 'rotate' ? new CSSRotate(a[0]) : new CSSRotate(0, 0, 1, a[0]); break;
+          case 'rotatex': c = new CSSRotate(1, 0, 0, a[0]); break;
+          case 'rotatey': c = new CSSRotate(0, 1, 0, a[0]); break;
+          case 'rotate3d': c = new CSSRotate(a[0], a[1], a[2], a[3]); break;
+          case 'scale': c = new CSSScale(a[0], a.length > 1 ? a[1] : a[0]); break;
+          case 'scalex': c = new CSSScale(a[0], 1); break;
+          case 'scaley': c = new CSSScale(1, a[0]); break;
+          case 'scalez': c = new CSSScale(1, 1, a[0]); break;
+          case 'scale3d': c = new CSSScale(a[0], a[1], a[2]); break;
+          case 'skew': c = new CSSSkew(a[0], a[1] || new CSSUnitValue(0, 'deg')); break;
+          case 'skewx': c = new CSSSkewX(a[0]); break;
+          case 'skewy': c = new CSSSkewY(a[0]); break;
+          case 'perspective': c = new CSSPerspective(a[0]); break;
+          case 'matrix': case 'matrix3d': c = new CSSMatrixComponent(new DOMMatrix(a.map(function (x) { return val(x); }))); break;
+          default: return null;
+        }
+        out.push(c);
+      }
+      if (at !== text.length || !out.length) return null;
+      return new CSSTransformValue(out);
+    }
+
+    // ---- reification
+    var WIDE = /^(initial|inherit|unset|revert|revert-layer)$/i;
+    var LISTED = /^(transition|animation)(-|$)|^background-(image|position|position-x|position-y|size|repeat|attachment|clip|origin|blend-mode)$|^mask(-|$)|^(font-family|box-shadow|text-shadow|will-change|scroll-timeline|view-timeline|timeline-scope|scroll-timeline-name|scroll-timeline-axis|view-timeline-name|view-timeline-axis|view-timeline-inset|counter-reset|counter-increment|counter-set|grid-template-areas)$/;
+    var IMAGES = /^(background-image|list-style-image|border-image-source|mask-image|shape-outside|content)$/;
+    function propName(p) {
+      p = String(p);
+      if (p.slice(0, 2) === '--') return p;
+      p = p.toLowerCase();
+      if (!known(p)) throw new TypeError("Invalid propertyName: " + p);
+      return p;
+    }
+    var knownMemo = Object.create(null);
+    function known(p) {
+      var k = knownMemo[p];
+      if (k === undefined) k = knownMemo[p] = !validOn || p.charAt(0) === '-' || __hostSync('\u0001S\u0001J\u0001' + p) !== '?';
+      return k;
+    }
+    function isShorthand(p) { return !!SHORTHANDS[p] || longhandsOf(p).length > 0; }
+    // one value of a property (css-typed-om 5: reify)
+    function reify(p, text) {
+      text = String(text).trim();
+      if (p.slice(0, 2) === '--') return unparsed(text);
+      if (/var\(/i.test(text)) return unparsed(text);
+      if (WIDE.test(text)) return new CSSKeywordValue(text.toLowerCase());
+      if (isShorthand(p)) return plainValue(text, p);
+      if (p === 'transform') { var t = transformValue(text); if (t) return t; return plainValue(text, p); }
+      if (/^-?[a-z_][a-z0-9_-]*$/i.test(text)) {
+        // (a color's name is no keyword of the Typed OM: currentcolor is)
+        if (text.toLowerCase() !== 'currentcolor' && validDecl('color', text) && validDecl(p, '#123')) return plainValue(text, p);
+        return new CSSKeywordValue(text);
+      }
+      if (IMAGES.test(p) && /^(url|linear-gradient|radial-gradient|conic-gradient|repeating-[a-z-]+|image|image-set|cross-fade|element)\(/i.test(text)) return imageValue(text, p);
+      var n = parseNumericText(text);
+      if (n) return n;
+      return plainValue(text, p);
+    }
+    function reifyAll(p, text) {
+      if (p.slice(0, 2) !== '--' && LISTED.test(p) && !isShorthand(p) && !/var\(/i.test(text)) return splitTop(text).map(function (x) { return reify(p, x); });
+      return [reify(p, text)];
+    }
+    function parseFor(p, text, all) {
+      p = propName(p);
+      text = String(text).trim();
+      if (!text || !validDecl(p, text)) throw new TypeError("Failed to execute 'parse' on 'CSSStyleValue': The value provided ('" + text + "') could not be parsed as a '" + p + "'.");
+      var r = reifyAll(p, text);
+      return all ? r : [r[0]];
+    }
+    // a value's text for a property, or throws (css-typed-om 5.5.2)
+    function textFor(p, v) {
+      if (typeof v === 'string') { if (!v.trim() || !validDecl(p, v.trim())) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property"); return v.trim(); }
+      if (!(v instanceof CSSStyleValue)) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+      if (v instanceof CSSImageValue || Object.getPrototypeOf(v) === CSSStyleValue.prototype) {
+        if (v._prop !== p) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+        return v._text;
+      }
+      var s = String(v).trim();
+      if (p.slice(0, 2) === '--') { if (!(v instanceof CSSUnparsedValue)) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property"); return s; }
+      if (v instanceof CSSUnparsedValue) { if (!s) throw new TypeError('empty'); return s; }
+      if (v instanceof CSSKeywordValue && WIDE.test(s)) return s;
+      // (a shorthand takes a CSS-wide keyword, var() or its own text only)
+      if (isShorthand(p)) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+      if (v instanceof CSSNumericValue) {
+        // (its type checked as a calc(): 0 is no length; a number out of
+        // the property's range kept as a calc())
+        var asCalc = /^calc\(/.test(s) ? s : 'calc(' + s + ')';
+        if (!validDecl(p, asCalc)) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+        return validDecl(p, s) ? s : asCalc;
+      }
+      if (validDecl(p, s)) return s;
+      throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+    }
+
+    class StylePropertyMapReadOnly {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      get [Symbol.toStringTag]() { return this instanceof StylePropertyMap ? 'StylePropertyMap' : 'StylePropertyMapReadOnly'; }
+      get(p) { p = propName(p); var t = this._text(p); if (t === '') return undefined; return reifyAll(p, t)[0]; }
+      getAll(p) { p = propName(p); var t = this._text(p); if (t === '') return []; return reifyAll(p, t); }
+      has(p) { p = propName(p); return this._text(p) !== ''; }
+      get size() { return this._names().length; }
+      entries() { var me = this; return this._names().map(function (n) { return [n, reifyAll(n, me._text(n))]; })[Symbol.iterator](); }
+      keys() { return this._names()[Symbol.iterator](); }
+      values() { var me = this; return this._names().map(function (n) { return reifyAll(n, me._text(n)); })[Symbol.iterator](); }
+      forEach(f, t) { var me = this; this._names().forEach(function (n) { f.call(t, reifyAll(n, me._text(n)), n, me); }); }
+      [Symbol.iterator]() { return this.entries(); }
+    }
+    class StylePropertyMap extends StylePropertyMapReadOnly {
+      set(p) {
+        p = propName(p);
+        var vs = Array.prototype.slice.call(arguments, 1);
+        if (vs.length !== 1 && (!LISTED.test(p) || p.slice(0, 2) === '--')) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+        var texts = vs.map(function (v) { return textFor(p, v); });
+        if (texts.length > 1 && !validDecl(p, texts.join(', '))) throw new TypeError("Failed to execute 'set' on 'StylePropertyMap': Invalid type for property");
+        this._decl.setProperty(p, texts.join(', '));
+      }
+      append(p) {
+        p = propName(p);
+        if (!LISTED.test(p) || p.slice(0, 2) === '--') throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Property does not support multiple values");
+        var vs = Array.prototype.slice.call(arguments, 1), texts = vs.map(function (v) { return textFor(p, v); });
+        var old = this._decl.getPropertyValue(p);
+        var all = (old ? [old] : []).concat(texts).join(', ');
+        if (!validDecl(p, all)) throw new TypeError("Failed to execute 'append' on 'StylePropertyMap': Invalid type for property");
+        this._decl.setProperty(p, all);
+      }
+      delete(p) { p = propName(p); this._decl.removeProperty(p); }
+      clear() { this._decl.cssText = ''; }
+      _text(p) { return this._decl.getPropertyValue(p); }
+      _names() { var d = this._decl, out = []; for (var i = 0; i < d.length; i++) out.push(d.item(i)); return out.sort(function (a, b) { var ca = a.slice(0, 2) === '--', cb = b.slice(0, 2) === '--'; return ca !== cb ? (ca ? 1 : -1) : a < b ? -1 : a > b ? 1 : 0; }); }
+    }
+    function declMap(decl) { var m = Object.create(StylePropertyMap.prototype); m._decl = decl; return m; }
+    // a computed value: a calc() of like units as one, in the property's
+    // range (rounded, or clamped at 0 or 1)
+    function computedValue(p, v) {
+      if (!(v instanceof CSSMathValue)) return v;
+      var s = v._simple();
+      if (!s || s.length !== 1) return v;
+      var u = s[0].unit, x = s[0].value, cands = [x, Math.round(x), Math.max(0, x), Math.max(1, Math.round(x))];
+      for (var i = 0; i < cands.length; i++) { var c = new CSSUnitValue(cands[i], u); if (validDecl(p, String(c))) return c; }
+      return s[0];
+    }
+    function computedMap(el) {
+      var m = Object.create(StylePropertyMapReadOnly.prototype);
+      m._el = el;
+      m._text = function (p) { return getComputedStyle(this._el).getPropertyValue(p); };
+      m._names = function () { var cs = getComputedStyle(this._el), out = []; for (var i = 0; i < cs.length; i++) out.push(cs.item(i)); return out.sort(); };
+      m.get = function (p) { p = propName(p); var t = this._text(p); if (t === '') return undefined; return computedValue(p, reifyAll(p, t)[0]); };
+      m.getAll = function (p) { p = propName(p); var t = this._text(p); if (t === '') return []; return reifyAll(p, t).map(function (v) { return computedValue(p, v); }); };
+      return m;
+    }
+    def(G.Element.prototype, 'attributeStyleMap', function () { if (!this._styleMap) { this.style; this._styleMap = declMap(this._styleProxy); } return this._styleMap; });
+    G.Element.prototype.computedStyleMap = function () { return computedMap(this); };
+    def(CSSStyleRule.prototype, 'styleMap', function () { if (!this._styleMap) this._styleMap = declMap(this.style); return this._styleMap; });
+
+    [CSSStyleValue, CSSKeywordValue, CSSNumericValue, CSSUnitValue, CSSMathValue, CSSMathSum, CSSMathProduct, CSSMathNegate, CSSMathInvert, CSSMathMin, CSSMathMax, CSSMathClamp, CSSNumericArray,
+      CSSUnparsedValue, CSSVariableReferenceValue, CSSImageValue, CSSTransformValue, CSSTransformComponent, CSSTranslate, CSSRotate, CSSScale, CSSSkew, CSSSkewX, CSSSkewY, CSSPerspective, CSSMatrixComponent,
+      StylePropertyMapReadOnly, StylePropertyMap].forEach(function (c) { install(c.name, c); });
+    Object.keys(UNITS).forEach(function (u) {
+      var name = u === 'percent' ? 'percent' : u === 'q' ? 'Q' : u === 'hz' ? 'Hz' : u === 'khz' ? 'kHz' : u;
+      G.CSS[name] = function (v) { return new CSSUnitValue(+v, u); };
+    });
+  })();
   install('getComputedStyle', getComputedStyle);
   install('matchMedia', function (q) { return new MediaQueryList(String(q)); });
   install('requestAnimationFrame', requestAnimationFrame);
