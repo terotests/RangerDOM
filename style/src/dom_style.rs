@@ -1015,8 +1015,16 @@ impl DomStyle {
                         false
                     };
                     if changed {
-                        self.texts.insert(num(f[1]), f[2].to_string());
                         let p = num(f[3]);
+                        let es = match self.slot.get(&p) {
+                            Some(&k) => k,
+                            None => 0,
+                        };
+                        let was = self.emptyOf(es);
+                        self.texts.insert(num(f[1]), f[2].to_string());
+                        if was != self.emptyOf(es) {
+                            self.rxEmptied(es);
+                        }
                         if let Some(&ps) = self.slot.get(&p) {
                             self.rxTick += 1;
                             // (its node's children change: not patched)
@@ -1089,6 +1097,14 @@ impl DomStyle {
                         }
                         self.els[k].ek = l;
                         self.els[k].ekOn = true;
+                        // (1: under a hole, what it was told as a box is
+                        // old)
+                        if f.len() > 3 {
+                            if k < self.rx.len() {
+                                self.rx[k].told = false;
+                            }
+                            self.rxHasUp(k);
+                        }
                     }
                 }
                 "a" => {
@@ -1343,6 +1359,62 @@ impl DomStyle {
         }
     }
 
+    /// is the element of slot k :empty: 1 yes, 0 no, -1 when RX was not
+    /// told all that is in it
+    fn emptyOf(&self, k: usize) -> i64 {
+        if k == 0 {
+            return -1;
+        }
+        if k < self.rx.len() && self.rx[k].told {
+            for &code in self.rx[k].kids.iter() {
+                if code % 4 != 1 {
+                    return 0;
+                }
+                match self.texts.get(&(code / 4)) {
+                    Some(t) => {
+                        if !t.is_empty() {
+                            return 0;
+                        }
+                    }
+                    None => {
+                        return -1;
+                    }
+                }
+            }
+            return 1;
+        }
+        if self.els[k].ekOn && !self.els[k].ek.is_empty() {
+            return 0;
+        }
+        -1
+    }
+
+    /// slot k became :empty or is no more: it is styled again, and its
+    /// siblings when a rule reads siblings
+    fn rxEmptied(&mut self, k: usize) {
+        if k == 0 || k >= self.rx.len() {
+            return;
+        }
+        self.rx[k].dirty = true;
+        self.rxHasUp(k);
+        let p = self.els[k].pslot;
+        if p == 0 || p >= self.rx.len() || !self.rs.borrow().sib {
+            return;
+        }
+        let kids = self.rx[p].kids.clone();
+        for &code in kids.iter() {
+            if code % 4 != 1 {
+                let ks = match self.slot.get(&(code / 4)) {
+                    Some(&q) => q,
+                    None => 0,
+                };
+                if ks != 0 {
+                    self.rxDirtyDown(ks);
+                }
+            }
+        }
+    }
+
     fn rxTouchUp(&mut self, k: usize) {
         let t = self.rxTick;
         let mut q = k;
@@ -1389,6 +1461,7 @@ impl DomStyle {
             let r = &self.rx[k];
             r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7]
         };
+        let was = self.emptyOf(k);
         if !same {
             let r = &mut self.rx[k];
             r.patchOk = false;
@@ -1408,6 +1481,9 @@ impl DomStyle {
         }
         if !same {
             self.rxHasUp(k);
+            if was != self.emptyOf(k) {
+                self.rxEmptied(k);
+            }
         }
         if !same && self.rs.borrow().sib {
             for &code in kids.iter() {
@@ -3641,6 +3717,12 @@ impl DomStyle {
             let n = s.raw.as_str();
             if (n == "checked" && t != "input" && t != "option") || (n == "indeterminate" && t != "input") || (n == "placeholder-shown" && t != "input" && t != "textarea") || (n == "modal" && t != "dialog") || (n == "popover-open" && self.els[at].attrSel("popover").is_none()) || (n == "state" && !t.contains('-')) {
                 return false;
+            }
+            if n == "empty" {
+                let e = if self.fresh { self.emptyOf(at) } else { -1 };
+                if e >= 0 {
+                    return e == 1;
+                }
             }
             self.sibMiss.borrow_mut().push(format!("selector for webapi.js :{}", n));
             return false;
