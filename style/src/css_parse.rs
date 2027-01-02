@@ -1743,21 +1743,16 @@ fn known_pe(name: &str) -> bool {
     false
 }
 
-const KNOWN_PC: [&str; 77] = ["root", "empty", "first-child", "last-child", "only-child", "first-of-type", "last-of-type", "only-of-type", "nth-child", "nth-last-child", "nth-of-type", "nth-last-of-type", "nth-col", "nth-last-col", "not", "is", "where", "matches", "has", "hover", "active", "focus", "focus-visible", "focus-within", "visited", "link", "any-link", "local-link", "checked", "disabled", "enabled", "default", "indeterminate", "required", "optional", "valid", "invalid", "user-valid", "user-invalid", "in-range", "out-of-range", "read-only", "read-write", "placeholder-shown", "autofill", "target", "target-within", "target-current", "lang", "dir", "scope", "defined", "fullscreen", "modal", "popover-open", "open", "closed", "playing", "paused", "seeking", "buffering", "stalled", "muted", "volume-locked", "picture-in-picture", "host", "host-context", "state", "blank", "current", "past", "future", "heading", "has-slotted", "active-view-transition", "active-view-transition-type", "xr-overlay"];
 
 fn known_pc(name: &str) -> bool {
     if name.starts_with("-webkit-") || name.starts_with("-moz-") || name.starts_with("-ms-") {
         return true;
     }
-    if name.is_empty() {
-        return false;
+    // (a match: a const list is made anew at each call in C++)
+    match name {
+        "root" | "empty" | "first-child" | "last-child" | "only-child" | "first-of-type" | "last-of-type" | "only-of-type" | "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" | "nth-col" | "nth-last-col" | "not" | "is" | "where" | "matches" | "has" | "hover" | "active" | "focus" | "focus-visible" | "focus-within" | "visited" | "link" | "any-link" | "local-link" | "checked" | "disabled" | "enabled" | "default" | "indeterminate" | "required" | "optional" | "valid" | "invalid" | "user-valid" | "user-invalid" | "in-range" | "out-of-range" | "read-only" | "read-write" | "placeholder-shown" | "autofill" | "target" | "target-within" | "target-current" | "lang" | "dir" | "scope" | "defined" | "fullscreen" | "modal" | "popover-open" | "open" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted" | "volume-locked" | "picture-in-picture" | "host" | "host-context" | "state" | "blank" | "current" | "past" | "future" | "heading" | "has-slotted" | "active-view-transition" | "active-view-transition-type" | "xr-overlay" => true,
+        _ => false,
     }
-    for w in KNOWN_PC.iter() {
-        if *w == name {
-            return true;
-        }
-    }
-    false
 }
 
 /// the name's letters and hyphens at i: /^[a-zA-Z\-]+/

@@ -292,6 +292,13 @@ pub struct RxEl {
     pub base: usize,
     /// a hole whose style cannot be told here (a shadow host)
     pub opaque: bool,
+    /// a hole told with its inline style and hints (i), low: below the
+    /// UA's rules too
+    pub own: bool,
+    pub hint: Vec<(usize, i64, bool)>,
+    pub low: bool,
+    /// the walk (to come) its subtree is dirty for (rxHasUp)
+    pub down: i64,
     pub ep: i64,
     pub why: String,
     /// 0 not walked, 1 a node, 2 nothing (display none), 3 a hole
@@ -346,6 +353,10 @@ impl RxEl {
             pcs: 0,
             base: 0,
             opaque: false,
+            own: false,
+            hint: Vec::new(),
+            low: false,
+            down: 0,
             ep: 0,
             why: String::new(),
             state: 0,
@@ -398,6 +409,7 @@ pub struct SheetRec {
     pub keys: Rc<KeyIndex>,
     pub sib: bool,
     pub has: bool,
+    pub ups: Vec<Vec<i64>>,
 }
 
 /// rules by key: a key's list by its place in lists (a list in a map is
@@ -482,6 +494,9 @@ pub struct RuleSet {
     pub sib: bool,
     /// a rule has :has(): a change under an element restyles it (RX)
     pub has: bool,
+    /// the compounds with a :has() that style other elements than their
+    /// own (hasUps): a change under one restyles what is under it
+    pub ups: Vec<Vec<i64>>,
 }
 
 pub struct DomStyle {
@@ -516,6 +531,21 @@ pub struct DomStyle {
     oneInl: Vec<(usize, i64, bool)>,
     oneHint: Vec<(usize, i64, bool)>,
     oneLow: bool,
+    /// the candidates of elements alike (queryList), for rule set candCur
+    /// at rxEpoch candEp
+    candAt: HashMap<String, usize>,
+    candL: Vec<Vec<usize>>,
+    candEp: i64,
+    candCur: i64,
+    /// computed styles by what they are of (rxSpec's rules and inline
+    /// style, the parent's style csPcs), while csOf holds: the rule set,
+    /// the viewport and the root's font size
+    csAt: HashMap<String, usize>,
+    csOf: Vec<f64>,
+    csPcs: usize,
+    /// rxSpec's key in it, and the style found (0 none)
+    csKey: String,
+    csHit: usize,
     /// the pseudo-element box the element styled last has ("" none)
     rxPe: String,
     /// the rules of its ::before and ::after, when one gives it content
@@ -579,7 +609,7 @@ impl Default for DomStyle {
 
 impl RuleSet {
     pub fn new() -> RuleSet {
-        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false }
+        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false, ups: Vec::new() }
     }
 }
 
@@ -603,6 +633,15 @@ impl DomStyle {
             oneInl: Vec::new(),
             oneHint: Vec::new(),
             oneLow: false,
+            candAt: HashMap::new(),
+            candL: Vec::new(),
+            candEp: -1,
+            candCur: -2,
+            csAt: HashMap::new(),
+            csOf: Vec::new(),
+            csPcs: 0,
+            csKey: String::new(),
+            csHit: 0,
             rxPe: String::new(),
             rxPb: Vec::new(),
             rxPa: Vec::new(),
@@ -764,7 +803,7 @@ impl DomStyle {
         let ua = f[3] == "1";
         let bits: Vec<u8> = f[4].as_bytes().to_vec();
         let n = ks.sels.len();
-        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: ks.keys.clone(), sib: false, has: false };
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: ks.keys.clone(), sib: false, has: false, ups: Vec::new() };
         let asked: Vec<&str> = f[6].split('\u{4}').collect();
         let mut i = 0;
         while i < n {
@@ -774,6 +813,7 @@ impl DomStyle {
             }
             if selHas(&sl) {
                 r.has = true;
+                hasUps(&sl, false, &mut r.ups);
             }
             r.flags.push(ks.flag(i, &bits));
             if f[5] == "1" {
@@ -1120,6 +1160,22 @@ impl DomStyle {
                         }
                     }
                 }
+                "i" => {
+                    // (a hole's inline style and what its attributes stand
+                    // for: its style is told with the walk that names it)
+                    if f.len() >= 5 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        let inl = self.declsOf(f[2]);
+                        let hint = self.declsOf(f[3]);
+                        let r = &mut self.rx[k];
+                        r.inline = inl;
+                        r.hint = hint;
+                        r.low = f[4] == "1";
+                        r.own = true;
+                        r.told = false;
+                    }
+                }
                 "H" => {
                     out = self.rxOne(&f);
                 }
@@ -1222,7 +1278,7 @@ impl DomStyle {
 
     /// s: one sheet's rules
     fn sheetRules(&mut self, f: &Vec<&str>) {
-        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: Rc::new(KeyIndex::new()), sib: false, has: false };
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: Rc::new(KeyIndex::new()), sib: false, has: false, ups: Vec::new() };
         let mut keys = KeyIndex::new();
         let ua = f[4] == "1";
         if !f[2].is_empty() {
@@ -1235,6 +1291,7 @@ impl DomStyle {
                     }
                     if selHas(&sl) {
                         r.has = true;
+                        hasUps(&sl, false, &mut r.ups);
                     }
                     r.rules.push(sl);
                 } else {
@@ -1312,6 +1369,9 @@ impl DomStyle {
                 }
                 set.sib = set.sib || r.sib;
                 set.has = set.has || r.has;
+                for u in r.ups.iter() {
+                    addUp(u, &mut set.ups);
+                }
                 if r.rules.len() > 400 {
                     set.big.push(r);
                     set.bases.push(base);
@@ -1350,13 +1410,76 @@ impl DomStyle {
         if !self.rs.borrow().has {
             return;
         }
+        let n = self.rs.borrow().ups.len();
         let mut q = k;
+        let mut top = 0;
         let mut guard = 0;
         while q != 0 && q < self.rx.len() && guard < 100000 {
             self.rx[q].dirty = true;
+            if n > 0 {
+                let t = self.rxUpOf(q);
+                if t != 0 {
+                    top = t;
+                }
+            }
             q = self.els[q].pslot;
             guard += 1;
         }
+        // (once between two walks: what is told of under it meanwhile is
+        // dirty itself)
+        if top != 0 && self.rx[top].down != self.walks + 1 {
+            self.rx[top].down = self.walks + 1;
+            self.rxDirtyDown(top);
+        }
+    }
+
+    /// the element whose whole subtree a change at or under slot q can
+    /// style through a compound with :has() (RuleSet.ups): q, its parent
+    /// when siblings are in it, 0 none
+    fn rxUpOf(&self, q: usize) -> usize {
+        let rs = self.rs.clone();
+        let set = rs.borrow();
+        let p = self.els[q].pslot;
+        let n = set.ups.len();
+        let mut out = 0;
+        let mut i = 0;
+        while i < n {
+            let side = set.ups[i][4] == 1;
+            if self.hasBits(q, &set.ups[i]) {
+                if !side || p == 0 || p >= self.rx.len() {
+                    out = q;
+                } else {
+                    return p;
+                }
+            } else if side && p != 0 && p < self.rx.len() {
+                let mut j = 0;
+                while j < self.rx[p].kids.len() {
+                    let code = self.rx[p].kids[j];
+                    j += 1;
+                    if code % 4 == 1 {
+                        continue;
+                    }
+                    if let Some(&ks) = self.slot.get(&(code / 4)) {
+                        if self.hasBits(ks, &set.ups[i]) {
+                            return p;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    fn hasBits(&self, at: usize, b: &Vec<i64>) -> bool {
+        let mut i = 0;
+        while i < 4 {
+            if self.els[at].bits[i] & b[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     /// is the element of slot k :empty: 1 yes, 0 no, -1 when RX was not
@@ -1478,6 +1601,7 @@ impl DomStyle {
             r.flags = f[7].to_string();
             r.dirty = true;
             r.told = true;
+            r.own = false;
         }
         if !same {
             self.rxHasUp(k);
@@ -1649,7 +1773,30 @@ impl DomStyle {
             }
         }
         let inl = if self.one { self.oneInl.clone() } else { self.rx[at].inline.clone() };
-        self.rxDeclsOf(&hits, &inl, spec);
+        // (elements with the same rules and inline style under the same
+        // parent style have one style)
+        let mut key = self.csPcs.to_string();
+        for &h in hits.iter() {
+            key.push(',');
+            key.push_str(&h.to_string());
+        }
+        for &(n, v, p) in inl.iter() {
+            key.push_str(&format!(";{},{}{}", n, v, if p { "!" } else { "" }));
+        }
+        if self.one && !self.oneHint.is_empty() {
+            key.push_str(if self.oneLow { "<" } else { ">" });
+            for &(n, v, _p) in self.oneHint.iter() {
+                key.push_str(&format!(";{},{}", n, v));
+            }
+        }
+        self.csHit = match self.csAt.get(&key) {
+            Some(&c) => c,
+            None => 0,
+        };
+        self.csKey = key;
+        if self.csHit == 0 {
+            self.rxDeclsOf(&hits, &inl, spec);
+        }
         true
     }
 
@@ -1843,18 +1990,53 @@ impl DomStyle {
         self.rxPe = String::new();
         self.rxPb = Vec::new();
         self.rxPa = Vec::new();
+        let root = self.els[at].parent == 0;
+        let of = [self.rxEpoch as f64, self.cur as f64, self.rxVw, self.rxVh, self.rxRootPx];
+        let mut same = self.csOf.len() == 5 && !root;
+        let mut i = 0;
+        while same && i < 5 {
+            same = self.csOf[i] == of[i];
+            i += 1;
+        }
+        if !same {
+            self.csAt = HashMap::new();
+            self.csOf = Vec::new();
+            for &v in of.iter() {
+                self.csOf.push(v);
+            }
+        }
+        self.csPcs = pcs;
         if !self.rxSpec(at, id, &mut spec) {
             return 0;
         }
+        if self.csHit != 0 {
+            return self.csHit;
+        }
         self.tree.bad = false;
-        let root = self.els[at].parent == 0;
         let cs = self.tree.compute(&spec, pcs, root, self.rxRootPx, self.rxVw, self.rxVh);
         if self.tree.bad || cs == 0 {
             return 0;
         }
         if root {
             self.rxRootPx = self.tree.styles[cs].fontPx;
+        } else {
+            let key = self.csKey.clone();
+            self.csAt.insert(key, cs);
         }
+        cs
+    }
+
+    /// rxStyle for a hole: with its inline style and its hints, i
+    fn rxHoleStyle(&mut self, at: usize, id: i64, pcs: usize) -> usize {
+        if !self.rx[at].own {
+            return self.rxStyle(at, id, pcs);
+        }
+        self.oneInl = self.rx[at].inline.clone();
+        self.oneHint = self.rx[at].hint.clone();
+        self.oneLow = self.rx[at].low;
+        self.one = true;
+        let cs = self.rxStyle(at, id, pcs);
+        self.one = false;
         cs
     }
 
@@ -2112,7 +2294,7 @@ impl DomStyle {
                         r.state != 3 || r.pcs != cs || r.ep != self.rxEp || r.walked != r.touch || !r.got
                     };
                     if stale {
-                        let hc = if self.els[ks].known && !self.rx[ks].opaque { self.rxStyle(ks, kid, cs) } else { 0 };
+                        let hc = if self.els[ks].known && !self.rx[ks].opaque { self.rxHoleStyle(ks, kid, cs) } else { 0 };
                         let r = &mut self.rx[ks];
                         r.cs = hc;
                         r.pcs = cs;
@@ -3124,12 +3306,16 @@ impl DomStyle {
             }
             let hk = self.slotOf(hid);
             let base = if hk < self.rx.len() && self.rx[hk].why == "transition" { self.rx[hk].base } else { 0 };
-            if base != 0 {
-                holes.push_str(&format!("{},{},{}", hid, hcs, base));
+            // (its own style under that parent, when it is known in full)
+            let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
+            let bs = if base != 0 { base.to_string() } else { String::new() };
+            if own != 0 {
+                let ia = if self.tree.styles[own].ia { "1" } else { "" };
+                holes.push_str(&format!("{},{},{},{},{}", hid, hcs, bs, own, ia));
             } else {
-                holes.push_str(&format!("{},{}", hid, hcs));
+                holes.push_str(&format!("{},{},{}", hid, hcs, bs));
             }
-            for &st in [hcs, base].iter() {
+            for &st in [hcs, base, own].iter() {
                 if st != 0 && self.tree.styles[st].sent != self.session && !sent.contains(&st) {
                     sent.push(st);
                     if !styles.is_empty() {
@@ -3238,7 +3424,85 @@ impl DomStyle {
         if !pe.is_empty() && !set.pes.contains_key(pe) {
             return 1;
         }
+        // (elements alike in what the keys are of have the same candidates:
+        // found once, until the rule set changes)
+        let mut sig = String::new();
+        {
+            let e = &self.els[at];
+            sig.push_str(pe);
+            sig.push_str(if e.parent == 0 { "\u{1}r" } else { "\u{1}" });
+            sig.push_str(&e.tag);
+            for c in e.classes.iter() {
+                sig.push('.');
+                sig.push_str(c);
+            }
+            if let Some(v) = e.attr("id") {
+                sig.push('#');
+                sig.push_str(v);
+            }
+            for n in e.names.iter() {
+                sig.push('[');
+                sig.push_str(n);
+            }
+            if !e.html {
+                sig.push('!');
+            }
+        }
+        if self.candEp != self.rxEpoch || self.candCur != self.cur {
+            self.candEp = self.rxEpoch;
+            self.candCur = self.cur;
+            self.candAt = HashMap::new();
+            self.candL = Vec::new();
+        }
+        let kept = match self.candAt.get(&sig) {
+            Some(&q) => q as i64,
+            None => -1,
+        };
         let mut cand: Vec<usize> = Vec::new();
+        if kept < 0 {
+            self.candOf(at, pe, &mut cand);
+            self.candAt.insert(sig, self.candL.len());
+            self.candL.push(cand);
+        }
+        let ci = if kept < 0 { self.candL.len() - 1 } else { kept as usize };
+        let cn = self.candL[ci].len();
+        let mut i = 0;
+        while i < cn {
+            let r = self.candL[ci][i];
+            i += 1;
+            if set.flags[r] & 1 == 0 {
+                continue;
+            }
+            let sel = set.rules[r].clone();
+            if sel.js || (sel.state && !states) {
+                check.push(r);
+                continue;
+            }
+            if states {
+                if self.matchSel(at, &sel) {
+                    hits.push(r);
+                }
+                continue;
+            }
+            // (one whose match hung on something not told: webapi.js's)
+            self.sibMiss.borrow_mut().clear();
+            let hit = self.matchSel(at, &sel);
+            if !self.sibMiss.borrow().is_empty() {
+                check.push(r);
+            } else if hit {
+                hits.push(r);
+            } else {
+                miss.push(r);
+            }
+        }
+        1
+    }
+
+    /// the rules whose subject may be the element in slot at (its keys'),
+    /// each once
+    fn candOf(&mut self, at: usize, pe: &str, cand: &mut Vec<usize>) {
+        let rs = self.rs.clone();
+        let set = rs.borrow();
         self.stamp += 1;
         // (the keys first: the set's maps and the stamps are read in place,
         // which no copy of them in C++ is made for)
@@ -3268,44 +3532,17 @@ impl DomStyle {
         for key in ks.iter() {
             let full = if pe.is_empty() { key.clone() } else { format!("{}\u{1}{}", pe, key) };
             if let Some(&q) = set.keys.at.get(&full) {
-                self.takeKey(&set, &set.keys.lists[q], 0, &mut cand);
+                self.takeKey(&set, &set.keys.lists[q], 0, cand);
             }
             let mut b = 0;
             while b < set.big.len() {
                 let big = set.big[b].clone();
                 if let Some(&q) = big.keys.at.get(&full) {
-                    self.takeKey(&set, &big.keys.lists[q], set.bases[b], &mut cand);
+                    self.takeKey(&set, &big.keys.lists[q], set.bases[b], cand);
                 }
                 b += 1;
             }
         }
-        for &r in cand.iter() {
-            if set.flags[r] & 1 == 0 {
-                continue;
-            }
-            let sel = set.rules[r].clone();
-            if sel.js || (sel.state && !states) {
-                check.push(r);
-                continue;
-            }
-            if states {
-                if self.matchSel(at, &sel) {
-                    hits.push(r);
-                }
-                continue;
-            }
-            // (one whose match hung on something not told: webapi.js's)
-            self.sibMiss.borrow_mut().clear();
-            let hit = self.matchSel(at, &sel);
-            if !self.sibMiss.borrow().is_empty() {
-                check.push(r);
-            } else if hit {
-                hits.push(r);
-            } else {
-                miss.push(r);
-            }
-        }
-        1
     }
 
     fn takeKey(&mut self, set: &RuleSet, l: &Vec<usize>, base: usize, cand: &mut Vec<usize>) {
@@ -4385,6 +4622,65 @@ fn selHas(sel: &Sel) -> bool {
         }
     }
     false
+}
+
+/// the compounds of sel with a :has() whose match styles other elements
+/// (below: sel is left of a combinator itself, in an :is()) or reads
+/// siblings: the bits of the names it needs, and 1 when siblings are in it
+fn hasUps(sel: &Sel, below: bool, out: &mut Vec<Vec<i64>>) {
+    let mut k = 0;
+    while k < sel.parts.len() {
+        let under = below || k > 0;
+        let mut side = k > 0 && (sel.parts[k - 1].comb == "+" || sel.parts[k - 1].comb == "~");
+        let mut has = false;
+        let mut b = sel.parts[k].own.clone();
+        for it in sel.parts[k].items.iter() {
+            if it.pc == P_HAS {
+                has = true;
+                for x in it.list.iter() {
+                    if x.rel == "+" || x.rel == "~" || selSib(x) {
+                        side = true;
+                    }
+                }
+                continue;
+            }
+            // (:where(.group):has(...): the names in it are the compound's)
+            if it.pc == P_IS && it.list.len() == 1 && it.list[0].parts.len() == 1 {
+                let mut i = 0;
+                while i < 4 {
+                    b[i] = b[i] | it.list[0].parts[0].own[i];
+                    i += 1;
+                }
+            }
+            for x in it.list.iter() {
+                hasUps(x, under, out);
+            }
+        }
+        if has && (under || side) {
+            b.push(if side { 1 } else { 0 });
+            addUp(&b, out);
+        }
+        k += 1;
+    }
+}
+
+fn addUp(u: &Vec<i64>, out: &mut Vec<Vec<i64>>) {
+    let mut i = 0;
+    while i < out.len() {
+        let mut same = true;
+        let mut j = 0;
+        while j < 5 {
+            if out[i][j] != u[j] {
+                same = false;
+            }
+            j += 1;
+        }
+        if same {
+            return;
+        }
+        i += 1;
+    }
+    out.push(u.clone());
 }
 
 /// (what makes sel webapi.js's: the first pseudo-class, for a note)
