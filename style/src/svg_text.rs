@@ -127,6 +127,53 @@ pub fn svg_own_ratio(attrs: &Vec<(String, String)>) -> bool {
     other || fit == "slice"
 }
 
+/// webapi.js svgViewMatrix for a preserveAspectRatio of its own, as the
+/// group the drawing goes in
+pub fn svg_view_group(attrs: &Vec<(String, String)>, w: f64, h: f64) -> String {
+    let vb = view_box(attrs);
+    if vb.len() != 4 || !(w > 0.0) || !(h > 0.0) {
+        return "<g transform=\"matrix(1 0 0 1 0 0)\">".to_string();
+    }
+    let k = attr_in(attrs, "preserveAspectRatio");
+    let mut al = String::new();
+    let mut fit = String::new();
+    for p in attrs[k as usize].1.split(' ') {
+        if p.is_empty() || (al.is_empty() && p == "defer") {
+            continue;
+        }
+        if al.is_empty() {
+            al = p.to_string();
+        } else if fit.is_empty() {
+            fit = p.to_string();
+        }
+    }
+    let mut sx = w / vb[2];
+    let mut sy = h / vb[3];
+    if al != "none" {
+        let s = if fit == "slice" { if sx > sy { sx } else { sy } } else if sx < sy { sx } else { sy };
+        sx = s;
+        sy = s;
+    }
+    let mut tx = 0.0 - vb[0] * sx;
+    let mut ty = 0.0 - vb[1] * sy;
+    if al != "none" {
+        let sh = al.len() == 8 && al.starts_with("xM");
+        let x = if sh { al[1..4].to_string() } else { "Mid".to_string() };
+        let y = if sh { al[5..8].to_string() } else { "Mid".to_string() };
+        if x == "Mid" {
+            tx += (w - vb[2] * sx) / 2.0;
+        } else if x == "Max" {
+            tx += w - vb[2] * sx;
+        }
+        if y == "Mid" {
+            ty += (h - vb[3] * sy) / 2.0;
+        } else if y == "Max" {
+            ty += h - vb[3] * sy;
+        }
+    }
+    format!("<g transform=\"matrix({} 0 0 {} {} {})\">", js_num2(sx), js_num2(sy), js_num2(tx), js_num2(ty))
+}
+
 /// webapi.js svgUsedSize (NaN for its null): the size CSS gives in px,
 /// else the attribute's, else dflt
 pub fn svg_used_size(css: &str, attrs: &Vec<(String, String)>, name: &str, dflt: f64) -> f64 {

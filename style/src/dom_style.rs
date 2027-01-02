@@ -50,9 +50,9 @@ use crate::box_text::{border_picture, box_node, color_over, content_pieces, coun
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{json_str, parse_selector_list, Complex, CssParse, SelItem};
 use crate::dom_nodes::{NodeTable, TreeNode};
-use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, split_comma, split_value, Cs, Ctx, DomTree};
+use crate::dom_tree::{flat_calc, is_nan, js_num, nan, parse_float, parse_int, split_comma, split_value, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
-use crate::svg_text::{attr_in, current_color, escape_attr, escape_text, is_number, js_num2, only_px, put_own, px_hint, svg_axis, svg_hint, svg_own_ratio, svg_paint, svg_painted, svg_used_size, view_box};
+use crate::svg_text::{attr_in, current_color, escape_attr, escape_text, is_number, js_num2, only_px, put_own, px_hint, svg_axis, svg_hint, svg_own_ratio, svg_paint, svg_painted, svg_used_size, svg_view_group, view_box};
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
 use std::collections::HashMap;
@@ -386,6 +386,11 @@ pub struct RxEl {
     /// it), -1 not told
     pub bw: f64,
     pub bh: f64,
+    /// the size an <svg> is drawn at (G: told when its markup takes it),
+    /// -1 not told, and the width and height it was told for
+    pub gw: f64,
+    pub gh: f64,
+    pub gKey: String,
 }
 
 impl RxEl {
@@ -448,6 +453,9 @@ impl RxEl {
             overOn: false,
             bw: -1.0,
             bh: -1.0,
+            gw: -1.0,
+            gh: -1.0,
+            gKey: String::new(),
             overOnly: false,
             cs0: 0,
             byJs: false,
@@ -746,7 +754,7 @@ impl DomStyle {
             attrRead: HashMap::new(),
             placeRead: false,
             tagNs: HashMap::new(),
-            holeTags: wordMap("option optgroup frame frameset math"),
+            holeTags: wordMap(""),
             drawnAttrs: wordMap("src alt href placeholder type role aria-label aria-hidden aria-expanded aria-selected aria-checked title viewBox d points cx cy r rx ry x y x1 y1 x2 y2 width height transform fill-rule clip-rule stroke-linecap stroke-linejoin tabindex contenteditable id class style rows clear colspan rowspan span"),
             xhtml: false,
             sels: HashMap::new(),
@@ -1331,12 +1339,18 @@ impl DomStyle {
                         self.rxTouchUp(k);
                     }
                 }
-                "B" => {
+                "B" | "G" => {
                     if f.len() >= 4 {
                         let k = self.slotOf(num(f[1]));
                         self.rxEl(k);
-                        self.rx[k].bw = parse_float(f[2]);
-                        self.rx[k].bh = parse_float(f[3]);
+                        if f[0] == "B" {
+                            self.rx[k].bw = parse_float(f[2]);
+                            self.rx[k].bh = parse_float(f[3]);
+                        } else {
+                            self.rx[k].gw = parse_float(f[2]);
+                            self.rx[k].gh = parse_float(f[3]);
+                            self.rx[k].gKey = String::new();
+                        }
                         self.rx[k].patchOk = false;
                         self.rx[k].dirty = true;
                         self.rx[k].overOnly = false;
@@ -1773,7 +1787,7 @@ impl DomStyle {
             return self.holeTags.contains_key(&e.tag);
         }
         // (an <svg> is drawn with what is in it)
-        self.table.nodes[k].ns != "s" || (e.tag != "svg" && !self.inSvg(k))
+        self.table.nodes[k].ns == "s" && e.tag != "svg" && !self.inSvg(k)
     }
 
     fn inSvg(&self, k: usize) -> bool {
@@ -3848,7 +3862,7 @@ impl DomStyle {
             } else {
                 // (tried again once something in it changed)
                 let w = self.svgBad.clone();
-                self.rx[at].why = format!("svg: {}", w);
+                self.rx[at].why = if w == "box" { "svg box".to_string() } else { format!("svg: {}", w) };
                 self.rx[at].svgFrom = self.rxBases.clone();
                 self.rxByJs(at);
             }
@@ -4105,8 +4119,18 @@ impl DomStyle {
                 sized = true;
             }
         }
+        // (a preserveAspectRatio the host's painter does not follow: the
+        // box's own px as the viewBox, the drawing in a group)
+        let mut group = String::new();
         if outer && svg_own_ratio(&attrs) {
-            self.svgNo("preserveAspectRatio");
+            let sz = self.svgBox(at, &c, &attrs);
+            if sz.len() == 2 {
+                out.push_str(&format!(" viewBox=\"0 0 {} {}\"", js_num2(sz[0]), js_num2(sz[1])));
+                group = svg_view_group(&attrs, sz[0], sz[1]);
+            } else {
+                self.svgNo("box");
+                group = "<g>".to_string();
+            }
         }
         let paint = svg_paint(tag == "stop");
         for a in attrs.iter() {
@@ -4114,6 +4138,9 @@ impl DomStyle {
                 continue;
             }
             if sized && (a.0 == "width" || a.0 == "height") {
+                continue;
+            }
+            if !group.is_empty() && (a.0 == "viewBox" || a.0 == "preserveAspectRatio") {
                 continue;
             }
             let mut v = a.1.clone();
@@ -4142,6 +4169,7 @@ impl DomStyle {
             out.push_str(&format!(" {}=\"{}\"", p, escape_attr(&v)));
         }
         out.push('>');
+        out.push_str(&group);
         let kids = self.rx[at].kids.clone();
         for &code in kids.iter() {
             let kid = code / 4;
@@ -4154,6 +4182,9 @@ impl DomStyle {
             let ks = self.slotOf(kid);
             let t = self.rxSvgKid(ks, kid, cs, root);
             out.push_str(&t);
+        }
+        if !group.is_empty() {
+            out.push_str("</g>");
         }
         out.push_str(&format!("</{}>", tag));
         out
@@ -4209,6 +4240,30 @@ impl DomStyle {
             c = self.table.nodes[c].next;
         }
         false
+    }
+
+    /// webapi.js svgBoxSize: the size the <svg> in slot at is drawn at, as
+    /// its style or attributes say in px, else as told (G); [] not told
+    fn svgBox(&mut self, at: usize, c: &Rc<Cs>, attrs: &Vec<(String, String)>) -> Vec<f64> {
+        let ws = self.svgValue(c, "width");
+        let hs = self.svgValue(c, "height");
+        let w = svg_used_size(&ws, attrs, "width", nan());
+        let h = svg_used_size(&hs, attrs, "height", nan());
+        let mut out: Vec<f64> = Vec::new();
+        if !is_nan(w) && !is_nan(h) {
+            out.push(w);
+            out.push(h);
+            return out;
+        }
+        let key = format!("{}|{}|{}|{}", ws, hs, js_num2(if is_nan(w) { -1.0 } else { w }), js_num2(if is_nan(h) { -1.0 } else { h }));
+        if self.rx[at].gKey.is_empty() {
+            self.rx[at].gKey = key.clone();
+        }
+        if self.rx[at].gw >= 0.0 && self.rx[at].gKey == key {
+            out.push(self.rx[at].gw);
+            out.push(self.rx[at].gh);
+        }
+        out
     }
 
     fn svgValue(&mut self, c: &Rc<Cs>, n: &str) -> String {
@@ -5399,7 +5454,7 @@ impl DomStyle {
         }
         let o = JsonValue::mkObj();
         o.borrow_mut().put("i", JsonValue::mkInt(id));
-        let tag = if self.els[at].html { self.els[at].tag.clone() } else { format!("svg:{}", self.els[at].tag) };
+        let tag = if self.table.nodes[at].ns != "s" { self.els[at].tag.clone() } else { format!("svg:{}", self.els[at].tag) };
         o.borrow_mut().put("t", JsonValue::mkStr(tag));
         let sv = match self.rxJson(&sText) {
             Some(v) => v,
@@ -5732,7 +5787,7 @@ impl DomStyle {
             let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
             let bs = if base != 0 { base.to_string() } else { String::new() };
             // (an animation webapi.js has not started: rxStarts)
-            let starts = if hk >= self.rx.len() { "" } else if self.rx[hk].why.starts_with("property animation") { "a" } else if needs_box(&self.rx[hk].why) { "b" } else { "" };
+            let starts = if hk >= self.rx.len() { "" } else if self.rx[hk].why.starts_with("property animation") { "a" } else if needs_box(&self.rx[hk].why) { "b" } else if self.rx[hk].why == "svg box" { "g" } else { "" };
             if own != 0 {
                 let ia = if self.tree.styles[own].ia { "1" } else { "" };
                 holes.push_str(&format!("{},{},{},{},{},{}", hid, hcs, bs, own, ia, starts));
