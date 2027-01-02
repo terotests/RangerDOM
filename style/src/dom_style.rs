@@ -7,16 +7,10 @@
 //! sheets; records joined by U+0000, fields by U+0001:
 //!
 //!   P                      answered "rsx1": a host that has DomStyle
-//!   R  xhtml session       start again: no elements, no rules (xhtml "1":
+//!   R  xhtml session doc   start again: no elements, no rules (xhtml "1":
 //!                          attribute values match case-sensitively); the
 //!                          questions that follow carry `session`
-//!   N  id parent ns tag pE pEE pT pTE [name value]…
-//!                          an element: its parent (0 the document, -1
-//!                          none), its places among its parent's element
-//!                          children (from the start and the end, of all
-//!                          and of its type; 0 when no selector reads
-//!                          them), its attributes (a value no selector
-//!                          reads is sent empty); ns "" is HTML's
+//!   +  - = r x h v       the page's tree and its changes (dom_nodes.rs)
 //!   S  n json              a selector as webapi.js parsed it, by its
 //!                          number n (kept until R)
 //!   s  n sels flags ua decls idx pidx
@@ -30,8 +24,6 @@
 //!                          the other, in use from now; 64 are kept
 //!   U  n                   rule set n again (one let go of: the next Q is
 //!                          answered "!")
-//!   E  old new             a new session number: the page tells each
-//!                          element again, the rule sets and selectors stay
 //!   t  n key ua bits decls exp
 //!                          as s, of a sheet kept here whole (css_keep.rs)
 //!                          by its key: bits says 1 or 0 for each of its
@@ -54,14 +46,21 @@
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
-use crate::css_parse::{Complex, CssParse, SelItem};
-use crate::dom_nodes::NodeTable;
+use crate::css_parse::{json_str, Complex, CssParse, SelItem};
+use crate::dom_nodes::{NodeTable, TreeNode};
 use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
 use std::collections::HashMap;
 use std::rc::Rc;
+
+/// what changed at a place of the tree (TreeNode.chg): what is drawn of it,
+/// its children, what selectors see of it, a text in it
+const C_OWN: i64 = 1;
+const C_KIDS: i64 = 2;
+const C_SEL: i64 = 4;
+const C_TEXT: i64 = 8;
 
 // item kinds of a compound
 const K_TAG: i64 = 1;
@@ -185,10 +184,6 @@ pub struct El {
     pub known: bool,
     /// the parent's slot (0 none)
     pub pslot: usize,
-    /// its element children as webapi.js told them for one element's match
-    /// (k), where RX was not told of them or may be behind
-    pub ek: Vec<i64>,
-    pub ekOn: bool,
     /// its own names' bits in the ancestor filter (type, id, classes)
     pub bits: Vec<i64>,
 }
@@ -210,8 +205,6 @@ impl El {
             anc: vec![0, 0, 0, 0],
             ancGen: 0,
             known: false,
-            ek: Vec::new(),
-            ekOn: false,
             pslot: 0,
             bits: vec![0, 0, 0, 0],
         }
@@ -292,8 +285,8 @@ pub struct RxEl {
     pub base: usize,
     /// a hole whose style cannot be told here (a shadow host)
     pub opaque: bool,
-    /// a hole told with its inline style and hints (i), low: below the
-    /// UA's rules too
+    /// a hole with its inline style and hints (h), low: below the UA's
+    /// rules too
     pub own: bool,
     pub hint: Vec<(usize, i64, bool)>,
     pub low: bool,
@@ -500,11 +493,22 @@ pub struct RuleSet {
 }
 
 pub struct DomStyle {
-    /// the document's elements for searches (T)
+    /// the page's tree: a node for each place of els
     pub table: NodeTable,
     /// the elements by slot (0 none), and webapi.js's number for each
     pub els: Vec<El>,
     pub slot: HashMap<i64, usize>,
+    /// the attributes the rules' selectors read (lower case), and whether
+    /// one reads a place among siblings
+    attrRead: HashMap<String, bool>,
+    placeRead: bool,
+    /// the numbers of the elements' types (TreeNode.tagN)
+    tagNs: HashMap<String, usize>,
+    /// tags webapi.js draws, attributes that stand for declarations,
+    /// attributes a render node carries
+    holeTags: HashMap<String, bool>,
+    hintAttrs: HashMap<String, bool>,
+    drawnAttrs: HashMap<String, bool>,
     pub xhtml: bool,
     /// the selectors webapi.js sent (S), by its number for them
     pub sels: HashMap<i64, Rc<Sel>>,
@@ -522,9 +526,6 @@ pub struct DomStyle {
     /// what a selector needed and RX was not told (siblings, children, a
     /// state webapi.js holds): the element is webapi.js's then
     sibMiss: Rc<RefCell<Vec<String>>>,
-    /// what RX was told of the children is the page as it is now: always in
-    /// a walk; in one element's match (Q, H) when webapi.js says so
-    fresh: bool,
     /// one element's style for webapi.js (H): its inline declarations and
     /// those its attributes stand for (oneLow: below the UA's too)
     one: bool,
@@ -619,6 +620,12 @@ impl DomStyle {
             els: Vec::new(),
             table: NodeTable::new(),
             slot: HashMap::new(),
+            attrRead: HashMap::new(),
+            placeRead: false,
+            tagNs: HashMap::new(),
+            holeTags: wordMap("input textarea select img iframe canvas video audio object embed template picture source table caption colgroup col thead tbody tfoot tr td th slot dialog option optgroup frame frameset math"),
+            hintAttrs: wordMap("width height align bgcolor valign cellspacing cellpadding border clear"),
+            drawnAttrs: wordMap("src alt href placeholder type role aria-label aria-hidden aria-expanded aria-selected aria-checked title viewBox d points cx cy r rx ry x y x1 y1 x2 y2 width height transform fill-rule clip-rule stroke-linecap stroke-linejoin tabindex contenteditable id class style rows clear colspan rowspan span"),
             xhtml: false,
             sels: HashMap::new(),
             kept: HashMap::new(),
@@ -628,7 +635,6 @@ impl DomStyle {
             gen: 1,
             rs: Rc::new(RefCell::new(RuleSet::new())),
             sibMiss: Rc::new(RefCell::new(Vec::new())),
-            fresh: true,
             one: false,
             oneInl: Vec::new(),
             oneHint: Vec::new(),
@@ -695,6 +701,10 @@ impl DomStyle {
         self.els = Vec::new();
         self.els.push(El::new("", true, -1));
         self.slot = HashMap::new();
+        self.table = NodeTable::new();
+        self.table.nodes.push(TreeNode::new());
+        self.attrRead = HashMap::new();
+        self.placeRead = false;
         self.sels = HashMap::new();
         self.sets = HashMap::new();
         self.cur = -1;
@@ -743,10 +753,6 @@ impl DomStyle {
             }
             let ks = self.whole.get(f[3]).unwrap().clone();
             return if f[2] == "g" { ks.rulesJson(f[4]) } else { ks.featured(f[4]) };
-        }
-        // (the document's elements, changes and a search: dom_nodes.rs)
-        if request.starts_with("\u{1}S\u{1}T\u{1}") {
-            return self.table.call(&request[5..]);
         }
         // (a page's markup, webapi.js rhtml)
         if request.starts_with("\u{1}SHTML\u{1}") {
@@ -815,6 +821,7 @@ impl DomStyle {
                 r.has = true;
                 hasUps(&sl, false, &mut r.ups);
             }
+            self.selReads(&sl);
             r.flags.push(ks.flag(i, &bits));
             if f[5] == "1" {
                 let mut rd = RuleDecl { ua: ua, s0: sl.spec[0], s1: sl.spec[1], s2: sl.spec[2], names: Vec::new(), vals: Vec::new(), imp: Vec::new(), del: Vec::new() };
@@ -946,12 +953,9 @@ impl DomStyle {
                     self.reset();
                     self.xhtml = f.len() > 1 && f[1] == "1";
                     self.session = if f.len() > 2 { num(f[2]) } else { 0 };
-                }
-                "E" => {
-                    // (a new number for what the page tells: it tells each
-                    // element again, this host keeps what it has)
-                    if f.len() > 2 && num(f[1]) == self.session {
-                        self.session = num(f[2]);
+                    if f.len() > 3 {
+                        let d = self.slotOf(num(f[3]));
+                        self.table.nodes[d].kind = 3;
                     }
                 }
                 "P" => {
@@ -960,10 +964,56 @@ impl DomStyle {
                 "T" => {
                     out = format!("{{\"queries\":{},\"elements\":{},\"rules\":{},\"sets\":{},\"walks\":{},\"styles\":{}}}", self.queries, self.slot.len(), self.rs.borrow().rules.len(), self.sets.len(), self.walks, self.tree.styles.len());
                 }
-                "N" => {
-                    if f.len() >= 9 {
-                        self.describe(&f);
+                "+" => {
+                    if f.len() >= 4 {
+                        self.treePut(&f);
                     }
+                }
+                "-" => {
+                    if f.len() >= 2 {
+                        self.treeTake(num(f[1]));
+                    }
+                }
+                "=" => {
+                    if f.len() >= 4 {
+                        self.treeAttr(num(f[1]), f[2], f[3], true);
+                    }
+                }
+                "r" => {
+                    if f.len() >= 3 {
+                        self.treeAttr(num(f[1]), f[2], "", false);
+                    }
+                }
+                "x" => {
+                    if f.len() >= 3 {
+                        self.treeText(num(f[1]), f[2]);
+                    }
+                }
+                "h" => {
+                    if f.len() >= 7 {
+                        self.treeDrawn(&f);
+                    }
+                }
+                "v" => {
+                    if f.len() >= 2 {
+                        self.treeSync();
+                        self.treeSeen(f[1]);
+                    }
+                }
+                "q" => {
+                    if f.len() < 5 || num(f[1]) != self.session {
+                        out = "!".to_string();
+                    } else {
+                        let root = match self.slot.get(&num(f[2])) {
+                            Some(&k) => k,
+                            None => 0,
+                        };
+                        out = if root == 0 || self.table.nodes[root].kind == 0 { "!".to_string() } else { self.table.query(&self.els, &self.ids, root, f[3], &f) };
+                    }
+                }
+                "c" => {
+                    self.treeSync();
+                    out = self.treeDump();
                 }
                 "S" => {
                     if f.len() >= 3 {
@@ -1034,48 +1084,9 @@ impl DomStyle {
                         self.rxEpoch += 1;
                     }
                 }
-                "B" => {
-                    if f.len() >= 8 {
-                        self.rxDescribe(&f);
-                    }
-                }
-                "G" => {
-                    if f.len() >= 3 {
-                        self.rxInline(&f);
-                    }
-                }
-                "X" => {
-                    // (a text told again as it was: nothing changed)
-                    let changed = if f.len() >= 4 {
-                        match self.texts.get(&num(f[1])) {
-                            Some(t) => t.as_str() != f[2],
-                            None => true,
-                        }
-                    } else {
-                        false
-                    };
-                    if changed {
-                        let p = num(f[3]);
-                        let es = match self.slot.get(&p) {
-                            Some(&k) => k,
-                            None => 0,
-                        };
-                        let was = self.emptyOf(es);
-                        self.texts.insert(num(f[1]), f[2].to_string());
-                        if was != self.emptyOf(es) {
-                            self.rxEmptied(es);
-                        }
-                        if let Some(&ps) = self.slot.get(&p) {
-                            self.rxTick += 1;
-                            // (its node's children change: not patched)
-                            self.rxEl(ps);
-                            self.rx[ps].patchOk = false;
-                            self.rxTouchUp(ps);
-                        }
-                    }
-                }
                 "W" => {
                     if f.len() >= 5 {
+                        self.treeSync();
                         self.setStates(num(f[1]), num(f[2]), num(f[3]), f[4] == "1");
                     }
                 }
@@ -1123,33 +1134,14 @@ impl DomStyle {
                     }
                 }
                 "Z" => {
+                    self.treeSync();
                     self.walks += 1;
                     out = self.rxWalk(&f);
-                }
-                "k" => {
-                    if f.len() >= 3 {
-                        let k = self.slotOf(num(f[1]));
-                        let mut l: Vec<i64> = Vec::new();
-                        if !f[2].is_empty() {
-                            for c in f[2].split(',') {
-                                l.push(num(c));
-                            }
-                        }
-                        self.els[k].ek = l;
-                        self.els[k].ekOn = true;
-                        // (1: under a hole, what it was told as a box is
-                        // old)
-                        if f.len() > 3 {
-                            if k < self.rx.len() {
-                                self.rx[k].told = false;
-                            }
-                            self.rxHasUp(k);
-                        }
-                    }
                 }
                 "a" => {
                     if f.len() >= 3 {
                         let k = self.slotOf(num(f[1]));
+                        self.treeSync();
                         self.rxEl(k);
                         if self.rx[k].ax != f[2] {
                             self.rx[k].ax = f[2].to_string();
@@ -1160,23 +1152,8 @@ impl DomStyle {
                         }
                     }
                 }
-                "i" => {
-                    // (a hole's inline style and what its attributes stand
-                    // for: its style is told with the walk that names it)
-                    if f.len() >= 5 {
-                        let k = self.slotOf(num(f[1]));
-                        self.rxEl(k);
-                        let inl = self.declsOf(f[2]);
-                        let hint = self.declsOf(f[3]);
-                        let r = &mut self.rx[k];
-                        r.inline = inl;
-                        r.hint = hint;
-                        r.low = f[4] == "1";
-                        r.own = true;
-                        r.told = false;
-                    }
-                }
                 "H" => {
+                    self.treeSync();
                     out = self.rxOne(&f);
                 }
                 "J" => {
@@ -1199,9 +1176,8 @@ impl DomStyle {
                     if f.len() > 3 && num(f[3]) != self.session {
                         out = "!".to_string();
                     } else {
-                        self.fresh = f.len() > 4 && f[4] == "1";
+                        self.treeSync();
                         out = self.query(num(f[1]), if f.len() > 2 { f[2] } else { "" });
-                        self.fresh = true;
                     }
                 }
                 _ => {}
@@ -1219,61 +1195,546 @@ impl DomStyle {
         self.els.push(El::new("", true, -1));
         self.slot.insert(id, k);
         self.ids.push(id);
+        self.table.nodes.push(TreeNode::new());
         k
     }
 
-    fn describe(&mut self, f: &Vec<&str>) {
-        // (a page that made and styled many elements: let go of all, and
-        // the page tells again what it asks about)
+    // ---- the page's tree (dom_nodes.rs)
+
+    /// the document, or an element out of it, with all in it
+    fn treePut(&mut self, f: &Vec<&str>) {
+        // (a page that made many elements: let go of all, and the page
+        // tells what it has again)
         if self.slot.len() >= MAX_ELEMENTS {
             self.reset();
             self.session = -1;
+            return;
         }
-        let id = num(f[1]);
-        let parent = num(f[2]);
-        let k = self.slotOf(id);
-        let pslot = if parent > 0 { self.slotOf(parent) } else { 0 };
-        let mut e = El::new(f[4], f[3].is_empty(), parent);
-        e.pE = num(f[5]);
-        e.pEE = num(f[6]);
-        e.pT = num(f[7]);
-        e.pTE = num(f[8]);
-        let mut i = 9;
-        while i + 1 < f.len() {
-            e.names.push(f[i].to_string());
-            e.values.push(f[i + 1].to_string());
-            i += 2;
-        }
-        e.setClasses();
-        e.known = true;
-        e.pslot = pslot;
-        let mut b = vec![0, 0, 0, 0];
-        bloom(&mut b, "t:", &e.lower);
-        if let Some(v) = e.attr("id") {
-            if !v.is_empty() {
-                bloom(&mut b, "i:", v);
+        let pid = num(f[1]);
+        let mut top = 0;
+        if pid != 0 {
+            top = match self.slot.get(&pid) {
+                Some(&k) => k,
+                None => 0,
+            };
+            if top == 0 {
+                return;
             }
         }
-        for c in e.classes.iter() {
-            bloom(&mut b, "c:", c);
+        let bid = num(f[2]);
+        let mut before = 0;
+        if bid != 0 {
+            before = match self.slot.get(&bid) {
+                Some(&k) => k,
+                None => 0,
+            };
         }
-        e.bits = b;
-        // (one told of before changed: the filters below it made again;
-        // a new one is no one's ancestor yet)
-        if self.els[k].known {
+        let mut open: Vec<usize> = Vec::new();
+        let mut i = 3;
+        while i < f.len() {
+            if f[i] == "/" {
+                open.pop();
+                i += 1;
+                continue;
+            }
+            if i + 2 >= f.len() {
+                break;
+            }
+            let k = self.slotOf(num(f[i + 1]));
+            let p = if open.is_empty() { top } else { open[open.len() - 1] };
+            let inDoc = open.is_empty() && p != 0 && self.table.nodes[p].kind == 3;
+            let chg = self.table.nodes[k].chg;
+            self.table.nodes[k] = TreeNode::new();
+            self.table.nodes[k].chg = chg;
+            if f[i] == "t" {
+                self.table.nodes[k].kind = 2;
+                self.table.nodes[k].data = f[i + 2].to_string();
+                self.texts.insert(num(f[i + 1]), f[i + 2].to_string());
+                i += 3;
+                if p != 0 {
+                    self.table.link(k, p, if open.is_empty() { before } else { 0 });
+                }
+                continue;
+            }
+            if i + 4 >= f.len() {
+                break;
+            }
+            let was = self.els[k].known;
+            let parent = if p == 0 { -1 } else if inDoc { 0 } else { self.ids[p] };
+            let mut e = El::new(f[i + 3], f[i + 2].is_empty(), parent);
+            let n = num(f[i + 4]);
+            self.table.nodes[k].kind = 1;
+            self.table.nodes[k].ns = f[i + 2].to_string();
+            i += 5;
+            let mut a = 0;
+            while a < n && i + 1 < f.len() {
+                e.names.push(f[i].to_string());
+                e.values.push(f[i + 1].to_string());
+                i += 2;
+                a += 1;
+            }
+            e.setClasses();
+            e.known = true;
+            e.pslot = if inDoc { 0 } else { p };
+            e.bits = elBits(&e);
+            let tagN = match self.tagNs.get(&e.tag) {
+                Some(&x) => x,
+                None => self.tagNs.len() + 1,
+            };
+            self.tagNs.insert(e.tag.clone(), tagN);
+            self.table.nodes[k].tagN = tagN;
+            self.els[k] = e;
+            self.rxEl(k);
+            if p != 0 {
+                self.table.link(k, p, if open.is_empty() { before } else { 0 });
+            }
+            // (one that was elsewhere: what matches it and all under it may
+            // be another now)
+            self.table.mark(k, if was && open.is_empty() { C_OWN | C_KIDS | C_SEL } else { C_OWN | C_KIDS });
+            open.push(k);
+        }
+        self.table.mark(top, C_KIDS);
+    }
+
+    fn treeTake(&mut self, id: i64) {
+        let k = match self.slot.get(&id) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if k == 0 {
+            return;
+        }
+        let p = self.table.nodes[k].up;
+        self.table.unlink(k);
+        self.els[k].parent = -1;
+        self.els[k].pslot = 0;
+        self.gen += 1;
+        self.table.mark(p, C_KIDS);
+    }
+
+    /// an attribute set (on) or removed
+    fn treeAttr(&mut self, id: i64, name: &str, v: &str, on: bool) {
+        let k = match self.slot.get(&id) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if k == 0 || self.table.nodes[k].kind != 1 {
+            return;
+        }
+        let cnt = self.els[k].names.len();
+        let mut i = 0;
+        while i < cnt && self.els[k].names[i] != name {
+            i += 1;
+        }
+        let had = i < cnt;
+        if had && on {
+            self.els[k].values[i] = v.to_string();
+        } else if had {
+            self.els[k].names.remove(i);
+            self.els[k].values.remove(i);
+        } else if on {
+            self.els[k].names.push(name.to_string());
+            self.els[k].values.push(v.to_string());
+        } else {
+            return;
+        }
+        if name == "class" {
+            self.els[k].setClasses();
+        }
+        let named = name == "class" || name == "id";
+        if named {
+            let b = elBits(&self.els[k]);
+            self.els[k].bits = b;
+        }
+        let seen = had != on || named || name == "lang" || name == "xml:lang" || name == "dir" || name == "type" || self.attrRead.contains_key(&name.to_lowercase());
+        self.table.mark(k, if seen { C_OWN | C_SEL } else { C_OWN });
+    }
+
+    fn treeText(&mut self, id: i64, v: &str) {
+        let k = match self.slot.get(&id) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if k == 0 || self.table.nodes[k].kind != 2 {
+            return;
+        }
+        self.table.nodes[k].data = v.to_string();
+        self.texts.insert(id, v.to_string());
+        let p = self.table.nodes[k].up;
+        self.table.mark(p, C_TEXT);
+    }
+
+    /// h: what webapi.js knows of an element
+    fn treeDrawn(&mut self, f: &Vec<&str>) {
+        let k = match self.slot.get(&num(f[1])) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if k == 0 || self.table.nodes[k].kind != 1 {
+            return;
+        }
+        self.rxEl(k);
+        if self.table.nodes[k].why != f[2] {
+            self.table.nodes[k].why = f[2].to_string();
+            self.table.mark(k, C_OWN);
+        }
+        let hint = self.declsOf(f[4]);
+        if self.rx[k].hint != hint || self.rx[k].sc != f[5] || self.rx[k].flags != f[6] {
+            self.rx[k].hint = hint;
+            self.rx[k].sc = f[5].to_string();
+            self.rx[k].flags = f[6].to_string();
+            self.rx[k].patchOk = false;
+            self.rx[k].dirty = true;
+            self.table.mark(k, C_OWN);
+        }
+        let inl = self.declsOf(f[3]);
+        if self.rx[k].inline == inl {
+            return;
+        }
+        self.table.mark(k, C_OWN);
+        self.rx[k].dirty = true;
+        let n = inl.len();
+        let mut i = 0;
+        let mut alike = self.rx[k].patchOk && self.rx[k].inline.len() == n;
+        while alike && i < n {
+            let o = self.rx[k].inline[i];
+            alike = o.0 == inl[i].0 && o.2 == inl[i].2 && (o.1 == inl[i].1 || !o.2);
+            i += 1;
+        }
+        if !alike {
+            self.rx[k].patchOk = false;
+            self.rx[k].patch = Vec::new();
+            self.rx[k].holeBad = false;
+            self.rx[k].inline = inl;
+            return;
+        }
+        // (values only: written over the style it has, rxPatch)
+        i = 0;
+        while i < n {
+            let o = self.rx[k].inline[i];
+            let v = inl[i].1;
+            if o.1 != v {
+                let mut seen = false;
+                let pn = self.rx[k].patch.len();
+                let mut q = 0;
+                while q < pn {
+                    if self.rx[k].patch[q].0 == o.0 {
+                        self.rx[k].patch[q].2 = v;
+                        seen = true;
+                    }
+                    q += 1;
+                }
+                if !seen {
+                    self.rx[k].patch.push((o.0, o.1, v));
+                }
+            }
+            i += 1;
+        }
+        self.rx[k].inline = inl;
+    }
+
+    fn treeSeen(&mut self, ids: &str) {
+        self.rxTick += 1;
+        if ids == "*" {
+            let t = self.rxTick;
+            let n = self.rx.len();
+            let mut k = 1;
+            while k < n {
+                self.rx[k].touch = t;
+                k += 1;
+            }
+            return;
+        }
+        for t in ids.split(',') {
+            if let Some(&k) = self.slot.get(&num(t)) {
+                self.rxTouchUp(k);
+            }
+        }
+    }
+
+    /// is the element of slot k drawn by webapi.js
+    fn treeHole(&self, k: usize) -> bool {
+        let w = &self.table.nodes[k].why;
+        for b in w.bytes() {
+            // (D, F: the host draws those)
+            if b != 68 && b != 70 {
+                return true;
+            }
+        }
+        let e = &self.els[k];
+        if !e.html || self.holeTags.contains_key(&e.tag) {
+            return true;
+        }
+        for n in e.names.iter() {
+            if self.hintAttrs.contains_key(&n.to_lowercase()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// the attributes its node carries (webapi.js renderNode), as JSON
+    fn treeAttrs(&self, k: usize) -> String {
+        let e = &self.els[k];
+        let mut out = String::new();
+        let n = e.names.len();
+        let mut i = 0;
+        while i < n {
+            if self.drawn(&e.names[i]) {
+                out.push_str(if out.is_empty() { "{" } else { "," });
+                out.push_str(&json_str(&e.names[i]));
+                out.push_str(":");
+                out.push_str(&json_str(&e.values[i]));
+            }
+            i += 1;
+        }
+        let w = &self.table.nodes[k].why;
+        if w.contains("D") {
+            out.push_str(if out.is_empty() { "{" } else { "," });
+            out.push_str("\"disabled\":true");
+        }
+        if w.contains("F") {
+            out.push_str(if out.is_empty() { "{" } else { "," });
+            out.push_str("\"focused\":true");
+        }
+        if !out.is_empty() {
+            out.push_str("}");
+        }
+        out
+    }
+
+    /// what changed in the tree since the last question, worked into what
+    /// the styles and the render nodes are made from
+    fn treeSync(&mut self) {
+        if self.table.changed.is_empty() {
+            return;
+        }
+        // (one step for all of it: an element touched has its ancestors
+        // touched, rxTouchUp stops there; so always before rxDirtyDown)
+        self.rxTick += 1;
+        let list = self.table.changed.clone();
+        self.table.changed = Vec::new();
+        // what is drawn of each, by whom: its parent's children say so too
+        let mut kids: Vec<usize> = Vec::new();
+        for &k in list.iter() {
+            let c = self.table.nodes[k].chg;
+            if c & C_KIDS != 0 {
+                kids.push(k);
+            }
+            if c & C_OWN != 0 && self.table.nodes[k].kind == 1 && self.treeOwn(k) {
+                let p = self.table.nodes[k].up;
+                if p != 0 && self.table.nodes[p].chg & C_KIDS == 0 {
+                    self.table.nodes[p].chg = self.table.nodes[p].chg | C_KIDS;
+                    kids.push(p);
+                }
+            }
+        }
+        let mut sel: Vec<usize> = Vec::new();
+        for &k in list.iter() {
+            if self.table.nodes[k].chg & C_SEL != 0 {
+                sel.push(k);
+            }
+        }
+        for &k in kids.iter() {
+            self.treeKids(k, &mut sel);
+        }
+        for &k in sel.iter() {
+            // (what selectors see of it changed: its styles and all under
+            // it, the filters below it made again)
             self.gen += 1;
-            // (what selectors see of it changed: its styles and all under it)
-            self.rxTick += 1;
-            self.rxDirtyDown(k);
             self.rxTouchUp(k);
+            self.rxDirtyDown(k);
+            let p = self.els[k].pslot;
             if self.rs.borrow().sib {
-                self.rxDirtyAfter(pslot, id);
+                let id = self.ids[k];
+                self.rxDirtyAfter(p, id);
             }
-            self.rxHasUp(pslot);
+            self.rxHasUp(p);
         }
-        e.ek = self.els[k].ek.clone();
-        e.ekOn = self.els[k].ekOn;
-        self.els[k] = e;
+        for &k in list.iter() {
+            if self.table.nodes[k].chg & C_TEXT != 0 && self.table.nodes[k].kind == 1 {
+                self.rxEl(k);
+                // (its node's children change: not patched)
+                self.rx[k].patchOk = false;
+                self.rxTouchUp(k);
+                self.treeEmpty(k);
+            }
+            self.table.nodes[k].chg = 0;
+        }
+        for &k in kids.iter() {
+            self.table.nodes[k].chg = 0;
+        }
+    }
+
+    fn treeEmpty(&mut self, k: usize) {
+        let e = self.emptyOf(k) == 1;
+        if self.table.nodes[k].empty != e {
+            self.table.nodes[k].empty = e;
+            self.rxEmptied(k);
+        }
+    }
+
+    /// what is drawn of slot k; true when who draws it changed
+    fn treeOwn(&mut self, k: usize) -> bool {
+        self.rxEl(k);
+        let hole = self.treeHole(k);
+        let was = self.table.nodes[k].hole;
+        self.table.nodes[k].hole = hole;
+        let a = self.treeAttrs(k);
+        if self.rx[k].a != a {
+            self.rx[k].a = a;
+            self.rx[k].dirty = true;
+        }
+        let svg = self.table.nodes[k].ns == "s";
+        let w = self.table.nodes[k].why.contains("W");
+        let other = self.table.nodes[k].ns == "x";
+        self.rx[k].told = !hole;
+        self.rx[k].own = hole && !other && !w;
+        self.rx[k].low = svg;
+        self.rx[k].opaque = self.table.nodes[k].why.contains("S");
+        if hole != was {
+            self.rx[k].patchOk = false;
+            self.rx[k].holeBad = false;
+            self.rx[k].dirty = true;
+        }
+        self.rxTouchUp(k);
+        hole != was
+    }
+
+    /// the children of slot k: what the walk goes by, their places; those
+    /// whose place selectors read and that changed into sel
+    fn treeKids(&mut self, k: usize, sel: &mut Vec<usize>) {
+        let mut kids: Vec<i64> = Vec::new();
+        let mut cnt: Vec<i64> = Vec::new();
+        let mut els: Vec<usize> = Vec::new();
+        let mut c = self.table.nodes[k].first;
+        while c > 0 {
+            let id = self.ids[c];
+            if self.table.nodes[c].kind == 1 {
+                kids.push(id * 4 + (if self.table.nodes[c].hole { 2 } else { 0 }));
+                els.push(c);
+                let t = self.table.nodes[c].tagN;
+                while cnt.len() <= t {
+                    cnt.push(0);
+                }
+                cnt[t] = cnt[t] + 1;
+            } else {
+                kids.push(id * 4 + 1);
+            }
+            c = self.table.nodes[c].next;
+        }
+        let mut seen: Vec<i64> = Vec::new();
+        while seen.len() < cnt.len() {
+            seen.push(0);
+        }
+        let n = els.len() as i64;
+        let mut i: i64 = 0;
+        for &q in els.iter() {
+            i += 1;
+            let t = self.table.nodes[q].tagN;
+            seen[t] = seen[t] + 1;
+            let ee = n - i + 1;
+            let te = cnt[t] - seen[t] + 1;
+            let moved = self.els[q].pE != i || self.els[q].pEE != ee || self.els[q].pT != seen[t] || self.els[q].pTE != te;
+            if moved {
+                let fresh = self.els[q].pE == 0;
+                self.els[q].pE = i;
+                self.els[q].pEE = ee;
+                self.els[q].pT = seen[t];
+                self.els[q].pTE = te;
+                if !fresh && self.placeRead && self.table.nodes[q].chg & C_SEL == 0 {
+                    sel.push(q);
+                }
+            }
+        }
+        if self.table.nodes[k].kind != 1 {
+            return;
+        }
+        self.rxEl(k);
+        self.rxTouchUp(k);
+        if self.rx[k].kids != kids {
+            self.rx[k].patchOk = false;
+            self.rx[k].patch = Vec::new();
+            self.rx[k].holeBad = false;
+            self.rx[k].kids = kids;
+            self.rx[k].dirty = true;
+            self.rxHasUp(k);
+            if self.rs.borrow().sib {
+                for &q in els.iter() {
+                    self.rxDirtyDown(q);
+                }
+            }
+        }
+        self.treeEmpty(k);
+    }
+
+    /// c: the tree as text, for a test
+    fn treeDump(&self) -> String {
+        let mut out = String::new();
+        let n = self.table.nodes.len();
+        let mut k = 1;
+        while k < n {
+            if self.table.nodes[k].kind == 3 {
+                self.treeDumpOf(k, &mut out);
+            }
+            k += 1;
+        }
+        out
+    }
+
+    fn treeDumpOf(&self, k: usize, out: &mut String) {
+        let t = self.table.nodes[k].kind;
+        out.push_str(&self.ids[k].to_string());
+        if t == 2 {
+            out.push_str("=");
+            out.push_str(&self.table.nodes[k].data);
+        } else if t == 1 {
+            let e = &self.els[k];
+            out.push_str("<");
+            out.push_str(&self.table.nodes[k].ns);
+            out.push_str(":");
+            out.push_str(&e.tag);
+            let mut i = 0;
+            while i < e.names.len() {
+                out.push_str(" ");
+                out.push_str(&e.names[i]);
+                out.push_str("=");
+                out.push_str(&e.values[i]);
+                i += 1;
+            }
+        }
+        let mut c = self.table.nodes[k].first;
+        while c > 0 {
+            out.push_str("\n");
+            self.treeDumpOf(c, out);
+            c = self.table.nodes[c].next;
+        }
+        out.push_str("/");
+    }
+
+    /// the attributes sel reads, and places among siblings
+    fn selReads(&mut self, sel: &Sel) {
+        for p in sel.parts.iter() {
+            for it in p.items.iter() {
+                if it.kind == K_ATTR {
+                    self.attrRead.insert(it.n.clone(), true);
+                }
+                if it.pc >= P_FIRST && it.pc <= P_NTH_LAST_T {
+                    self.placeRead = true;
+                }
+                for x in it.list.iter() {
+                    self.selReads(x);
+                }
+            }
+        }
+    }
+
+    /// an attribute a render node carries (webapi.js RENDER_ATTRS)
+    fn drawn(&self, n: &String) -> bool {
+        if self.drawnAttrs.contains_key(n) {
+            return true;
+        }
+        n.starts_with("data-") && (n == "data-testid" || n.starts_with("data-expected-") || n.starts_with("data-offset-"))
     }
 
     /// s: one sheet's rules
@@ -1293,6 +1754,7 @@ impl DomStyle {
                         r.has = true;
                         hasUps(&sl, false, &mut r.ups);
                     }
+                    self.selReads(&sl);
                     r.rules.push(sl);
                 } else {
                     r.rules.push(Rc::new(noSel()));
@@ -1482,34 +1944,20 @@ impl DomStyle {
         true
     }
 
-    /// is the element of slot k :empty: 1 yes, 0 no, -1 when RX was not
-    /// told all that is in it
+    /// is the element of slot k :empty: 1 yes, 0 no, -1 when it is not in
+    /// the tree
     fn emptyOf(&self, k: usize) -> i64 {
-        if k == 0 {
+        if k == 0 || self.table.nodes[k].kind != 1 {
             return -1;
         }
-        if k < self.rx.len() && self.rx[k].told {
-            for &code in self.rx[k].kids.iter() {
-                if code % 4 != 1 {
-                    return 0;
-                }
-                match self.texts.get(&(code / 4)) {
-                    Some(t) => {
-                        if !t.is_empty() {
-                            return 0;
-                        }
-                    }
-                    None => {
-                        return -1;
-                    }
-                }
+        let mut c = self.table.nodes[k].first;
+        while c > 0 {
+            if self.table.nodes[c].kind == 1 || !self.table.nodes[c].data.is_empty() {
+                return 0;
             }
-            return 1;
+            c = self.table.nodes[c].next;
         }
-        if self.els[k].ekOn && !self.els[k].ek.is_empty() {
-            return 0;
-        }
-        -1
+        1
     }
 
     /// slot k became :empty or is no more: it is styled again, and its
@@ -1551,143 +1999,6 @@ impl DomStyle {
             q = self.els[q].pslot;
             guard += 1;
         }
-    }
-
-    fn rxDescribe(&mut self, f: &Vec<&str>) {
-        let id = num(f[1]);
-        let k = self.slotOf(id);
-        self.rxEl(k);
-        let mut kids: Vec<i64> = Vec::new();
-        if !f[2].is_empty() {
-            for c in f[2].split(',') {
-                if c.len() < 2 {
-                    continue;
-                }
-                let kind = &c[0..1];
-                let n = num(&c[1..]);
-                let code = if kind == "e" { 0 } else if kind == "t" { 1 } else { 2 };
-                if code == 2 {
-                    // (H: a shadow host, whose own tree's :host rules style
-                    // it too: its style is not known here)
-                    let ks = self.slotOf(n);
-                    self.rxEl(ks);
-                    self.rx[ks].opaque = kind == "H";
-                }
-                kids.push(n * 4 + code);
-            }
-        }
-        let inl = self.declsOf(f[3]);
-        // (told again as it was: only what is under it changed, its
-        // holes webapi.js gives may have)
-        self.rxTick += 1;
-        let same = {
-            let r = &self.rx[k];
-            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7]
-        };
-        let was = self.emptyOf(k);
-        if !same {
-            let r = &mut self.rx[k];
-            r.patchOk = false;
-            r.patch = Vec::new();
-            r.holeBad = false;
-            r.kids = kids.clone();
-            r.inline = inl;
-            r.a = f[4].to_string();
-            // ("?": it comes after the elements, a)
-            if f[5] != "?" {
-                r.ax = f[5].to_string();
-            }
-            r.sc = f[6].to_string();
-            r.flags = f[7].to_string();
-            r.dirty = true;
-            r.told = true;
-            r.own = false;
-        }
-        if !same {
-            self.rxHasUp(k);
-            if was != self.emptyOf(k) {
-                self.rxEmptied(k);
-            }
-        }
-        if !same && self.rs.borrow().sib {
-            for &code in kids.iter() {
-                if code % 4 != 1 {
-                    if let Some(&ks) = self.slot.get(&(code / 4)) {
-                        self.rxDirtyDown(ks);
-                    }
-                }
-            }
-        }
-        for &code in kids.iter() {
-            if code % 4 == 2 {
-                let ks = self.slotOf(code / 4);
-                self.rxEl(ks);
-                self.rx[ks].touch = self.rxTick;
-            }
-        }
-        self.rxTouchUp(k);
-    }
-
-    /// G: inline properties set on an element told before, and nothing
-    /// else changed at or under it: written over its inline style (a new
-    /// name goes last, as webapi.js orders them)
-    fn rxInline(&mut self, f: &Vec<&str>) {
-        let id = num(f[1]);
-        let k = self.slotOf(id);
-        self.rxEl(k);
-        if !self.rx[k].told {
-            return;
-        }
-        for d in f[2].split('\u{3}') {
-            let p: Vec<&str> = d.split('\u{2}').collect();
-            if p.len() < 3 {
-                continue;
-            }
-            let n = self.tree.name(p[0]);
-            let v = self.tree.value(p[1]);
-            let imp = p[2] == "1";
-            let mut at: i64 = -1;
-            let cnt = self.rx[k].inline.len();
-            let mut i = 0;
-            while i < cnt {
-                if self.rx[k].inline[i].0 == n {
-                    at = i as i64;
-                    break;
-                }
-                i += 1;
-            }
-            if at >= 0 {
-                let old = self.rx[k].inline[at as usize];
-                if old.2 || imp {
-                    self.rx[k].patchOk = false;
-                } else if self.rx[k].patchOk {
-                    let mut seen = false;
-                    let pn = self.rx[k].patch.len();
-                    let mut q = 0;
-                    while q < pn {
-                        if self.rx[k].patch[q].0 == n {
-                            self.rx[k].patch[q].2 = v;
-                            seen = true;
-                        }
-                        q += 1;
-                    }
-                    if !seen {
-                        self.rx[k].patch.push((n, old.1, v));
-                    }
-                }
-                self.rx[k].inline[at as usize] = (n, v, imp);
-            } else {
-                self.rx[k].patchOk = false;
-                self.rx[k].inline.push((n, v, imp));
-            }
-        }
-        // (and the attributes its node carries: the style attribute's text)
-        if f.len() >= 4 {
-            self.rx[k].a = f[3].to_string();
-        }
-        self.rx[k].dirty = true;
-        self.rxTick += 1;
-        self.rxTouchUp(k);
     }
 
     /// the declarations an element's style is from (buildSpec), in
@@ -2456,10 +2767,8 @@ impl DomStyle {
         self.oneHint = self.declsOf(f[8]);
         self.oneLow = f[9] == "1";
         self.one = true;
-        self.fresh = f.len() > 10 && f[10] == "1";
         let cs = self.rxStyle(at, id, pcs);
         self.one = false;
-        self.fresh = true;
         if cs == 0 {
             return format!("-{}", self.tree.why);
         }
@@ -3693,37 +4002,18 @@ impl DomStyle {
         out
     }
 
-    /// the element children of slot p in order, into out; false when they
-    /// are not told, or not all are described
+    /// the element children of slot p in order, into out; false when it is
+    /// not in the tree
     fn kidsOf(&self, p: usize, out: &mut Vec<usize>) -> bool {
-        if self.fresh && p < self.rx.len() && self.rx[p].told {
-            for &code in self.rx[p].kids.iter() {
-                if code % 4 == 1 {
-                    continue;
-                }
-                let q = match self.slot.get(&(code / 4)) {
-                    Some(&k) => k,
-                    None => 0,
-                };
-                if q == 0 || !self.els[q].known {
-                    return false;
-                }
-                out.push(q);
-            }
-            return true;
-        }
-        if !self.els[p].ekOn {
+        if self.table.nodes[p].kind != 1 {
             return false;
         }
-        for &id in self.els[p].ek.iter() {
-            let q = match self.slot.get(&id) {
-                Some(&k) => k,
-                None => 0,
-            };
-            if q == 0 || !self.els[q].known {
-                return false;
+        let mut c = self.table.nodes[p].first;
+        while c > 0 {
+            if self.table.nodes[c].kind == 1 {
+                out.push(c);
             }
-            out.push(q);
+            c = self.table.nodes[c].next;
         }
         true
     }
@@ -3731,11 +4021,6 @@ impl DomStyle {
     /// the elements under slot at (its children only: kids), in the
     /// document's order, into out; false when RX was not told them all
     fn descendants(&self, at: usize, kids: bool, out: &mut Vec<usize>) -> bool {
-        // (the children's places may be told with an element, k; what is
-        // under them only with the page)
-        if !kids && !self.fresh {
-            return false;
-        }
         let mut all: Vec<usize> = Vec::new();
         if !self.kidsOf(at, &mut all) {
             return false;
@@ -3921,8 +4206,8 @@ impl DomStyle {
         }
         self.rxTick += 1;
         for &k in hit.iter() {
-            self.rxDirtyDown(k);
             self.rxTouchUp(k);
+            self.rxDirtyDown(k);
         }
     }
 
@@ -3956,7 +4241,7 @@ impl DomStyle {
                 return false;
             }
             if n == "empty" {
-                let e = if self.fresh { self.emptyOf(at) } else { -1 };
+                let e = self.emptyOf(at);
                 if e >= 0 {
                     return e == 1;
                 }
@@ -4350,6 +4635,29 @@ pub fn selFrom(s: &Complex, spec: &Vec<i64>, top: bool) -> Sel {
 
 /// a name (with its kind: "t:", "i:", "c:") into an ancestor filter: two
 /// bits of 120, 30 in each of its four numbers (the same on every target)
+fn wordMap(l: &str) -> HashMap<String, bool> {
+    let mut m: HashMap<String, bool> = HashMap::new();
+    for w in l.split(' ') {
+        m.insert(w.to_string(), true);
+    }
+    m
+}
+
+/// an element's own names' bits in the ancestor filter
+fn elBits(e: &El) -> Vec<i64> {
+    let mut b = vec![0, 0, 0, 0];
+    bloom(&mut b, "t:", &e.lower);
+    if let Some(v) = e.attr("id") {
+        if !v.is_empty() {
+            bloom(&mut b, "i:", v);
+        }
+    }
+    for c in e.classes.iter() {
+        bloom(&mut b, "c:", c);
+    }
+    b
+}
+
 fn bloom(f: &mut Vec<i64>, kind: &str, name: &str) {
     let mut h: i64 = 5381;
     for b in kind.bytes() {
