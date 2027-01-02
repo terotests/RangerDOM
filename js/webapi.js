@@ -128,7 +128,7 @@
     if (name === 'class' || name === 'id' || name === undefined) ancEpoch++;
     if (name !== 'style') sigEpoch++;
     var conn = el.isConnected;
-    if (shadowCount && conn && inShadowScope(el)) { changed(); if (name === 'slot' || name === 'name') scheduleSlots(name === 'slot' ? assignedSlotOf(el) : null); return; }
+    if (shadowCount && conn && inShadowScope(el)) { rxSaw(el); changed(); if (name === 'slot' || name === 'name') scheduleSlots(name === 'slot' ? assignedSlotOf(el) : null); return; }
     // an element not in the page (React sets a new element's attributes
     // before it inserts it): nothing shown changes; what it kept goes
     if (!conn && doc && el.ownerDocument === doc) {
@@ -3185,7 +3185,7 @@
       var r = new ShadowRoot(this, init);
       this.shadowRoot = init && init.mode === 'closed' ? null : r;
       this._sr = r;
-      if (tnS && this._tn === tnS) { r._tn = tnS; tnMap.set(r.__id, r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
+      if (tnS && this._tn === tnS) { r._tn = tnS; tnMap.set(r.__id, r); tnRootIs(r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
       rxSaw(this);
       shadowCount++;
       shadowRoots.push(r);
@@ -7400,6 +7400,8 @@
   // compound with :host matches
   var shadowCtx = null;
   function upEl(n) {
+    // (a shadow tree's selectors do not see out of it)
+    if (shadowCtx && n === shadowCtx.host) return null;
     var p = n.parentNode;
     if (p && p.nodeType === 1) return p;
     return p && shadowCtx && p === shadowCtx ? p.host : null;
@@ -7746,6 +7748,7 @@
     if (sr) {
       sr._tn = tnS;
       tnMap.set(sr.__id, sr);
+      tnRootIs(sr);
       f.push('R', sr.__id, sr._slotMode === 'manual' ? 'm' : '');
       tnKids(sr._c, f);
       f.push('/');
@@ -7793,7 +7796,7 @@
   // what of n only this side knows, as h says it
   function tnDrawn(n, run) {
     var html = n.namespaceURI === HTML_NS, svg = n.namespaceURI === SVG_NS;
-    var why = (n._sr ? 'S' : '') + (n._top ? 'P' : '') + (n._virt ? 'V' : '') + run +
+    var why = (n._sr && n._sr._slotMode === 'manual' ? 'S' : '') + (n._top ? 'P' : '') + (n._virt ? 'V' : '') + run +
       (doc._active === n ? 'F' : '') + (html && n.localName === 'button' && n.disabled ? 'D' : '');
     var a = '', more = '', f = n._rxOut ? 'O' : '';
     if (html && RX_SAID.test(n.localName)) {
@@ -9127,6 +9130,8 @@
   // the document's <style> and <link> sheets for the cascade, found once per
   // style change (styleGen) rather than by a walk of the page per element
   var sheetsCache = { gen: -1, d: null, list: null };
+  // the sheets that style n: its shadow tree's, or the page's
+  function scopeSheets(n, d) { var sr = shadowCount ? shadowRootOf(n) : null; return sr ? [ua()].concat(shadowSheets(sr)) : cascadeSheets(d); }
   function cascadeSheets(d) {
     if (sheetsCache.gen !== sheetGen || sheetsCache.d !== d) {
       // without the adopted sheets: assigning the list is no change
@@ -9718,17 +9723,11 @@
   // webapi.js's index of them
   function rsxFlagOf(r, sh, pe) {
     var ok = !r.media || mediaMatches(r.media);
-    if (pe && !(pe === 'backdrop' ? sh._backdrop : sh._pseudo)) ok = false;
+    if (pe && pe !== 'slotted' && !(pe === 'backdrop' ? sh._backdrop : sh._pseudo)) ok = false;
     return (ok ? 1 : 0) | (r._multi ? 2 : 0);
   }
-  function rsxRules(rs) {
-    // (one sent before in this session: named by its number)
-    if (rs._rxS === rsxHostN && rs._rxD === rxOn) {
-      rsxOps.push('U\u0001' + rs._rxn);
-      rsxUse(rs);
-      if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
-      return;
-    }
+  // the sheets of a rule set as the host has them (sent when it has not)
+  function rsxSetOf(rs) {
     var nos = [], recs = [], base = 0, ch = [], lzm = [], lbs = [];
     for (var s = 0; s < rs.list.length; s++) {
       var rec = rsxSheet(rs.list[s]);
@@ -9738,6 +9737,43 @@
       nos.push(rec.no); recs.push({ rec: rec, base: base, s: s });
       base += rec.n;
     }
+    return { nos: nos, recs: recs, n: base, ch: ch, lzm: lzm, lbs: lbs };
+  }
+  // the rule sets of the page's shadow trees (k, and w which tree's), told
+  // when the sheets, the viewport or the trees changed. Trees of the same
+  // sheets share one.
+  var tnRoots = new Set(), rxScG = '', rxScN = Object.create(null), rxScH = -1;
+  function rxScopes() {
+    if (!tnRoots.size) return;
+    var at = sheetGen + ',' + viewport.w + ',' + viewport.h + ',' + rsxHostN + ',' + tnS + ',' + tnRootN;
+    if (at === rxScG) return;
+    rxScG = at;
+    if (rxScH !== rsxHostN) { rxScH = rsxHostN; rxScN = Object.create(null); }
+    var any = false;
+    tnRoots.forEach(function (sr) {
+      if (sr._tn !== tnS) { tnRoots.delete(sr); return; }
+      if (sr._slotMode === 'manual') return;
+      var st = rsxSetOf(scopeRuleSet(doc, sr)), more = '';
+      for (var i = 0; i < st.lzm.length; i++) more += '\u0000' + st.lzm[i];
+      if (st.ch.length) more += '\u0000F\u0001' + st.ch.join(',');
+      var key = st.nos.join(',') + more, no = rxScN[key];
+      if (no === undefined) { no = rxScN[key] = ++rsxSetN; any = true; rsxOps.push('k\u0001' + no + '\u0001' + st.nos.join(',') + more); }
+      if (sr._rxW !== no || sr._rxWS !== tnS) { sr._rxW = no; sr._rxWS = tnS; rsxOps.push('w\u0001' + sr.__id + '\u0001' + no); }
+    });
+    // (the page's own again)
+    if (any) rsxOps.push('U\u0001' + rsxRs._rxn);
+  }
+  var tnRootN = 0;
+  function tnRootIs(sr) { sr._rxWS = 0; tnRoots.add(sr); tnRootN++; }
+  function rsxRules(rs) {
+    // (one sent before in this session: named by its number)
+    if (rs._rxS === rsxHostN && rs._rxD === rxOn) {
+      rsxOps.push('U\u0001' + rs._rxn);
+      rsxUse(rs);
+      if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
+      return;
+    }
+    var st = rsxSetOf(rs), nos = st.nos, recs = st.recs, base = st.n, ch = st.ch, lzm = st.lzm, lbs = st.lbs;
     rs._rxRec = recs; rs._rxN = base; rs._rxW = []; rs._rxF = Object.create(null); rs._rxH = new Map();
     rs._rxB = lbs;
     for (var ci = 0; ci < ch.length; ci += 2) rs._rxF[ch[ci]] = ch[ci + 1];
@@ -9994,9 +10030,9 @@
   var rxHoleDelta = false;
   var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(slot|option|optgroup|frame|frameset|math)$/;
+  var RX_HOLE_TAGS = /^(option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
-    if (e._sr || e._top || e._virt) return true;
+    if ((e._sr && e._sr._slotMode === 'manual') || e._top || e._virt) return true;
     // (an <svg> is drawn whole, its markup from its elements' styles)
     if (e.namespaceURI !== HTML_NS) { if (e.namespaceURI !== SVG_NS || (e.localName !== 'svg' && !e.ownerSVGElement)) return true; }
     else if (RX_HOLE_TAGS.test(e.localName)) return true;
@@ -10104,6 +10140,7 @@
     o = { _vars: vs };
     for (var k in j.p) o[k] = j.p[k];
     o._fontPx = j.f; o._fsKw = j.k;
+    if (j.b) Object.defineProperty(o, '_boxDep', { value: true, enumerable: false });
     if (j.c.length) { var cc = {}; for (var i = 0; i < j.c.length; i++) cc[j.c[i]] = true; Object.defineProperty(o, '_cc', { value: cc, enumerable: false, configurable: true, writable: true }); }
     Object.defineProperty(o, '_sid', { value: ++styleUid, enumerable: false });
     // (told to the host as a parent: by its own number, rxPs)
@@ -10116,10 +10153,12 @@
   // that styles it: the cascade of what webapi.js renders itself, and of
   // what an accessible name asks (axHidden)
   var rxOneOn = true;
-  // (the page's own rules style el and its parent in the flat tree is its
-  // parent: not in a shadow tree, no host, nor a host's child, cascade1)
+  // (a shadow tree whose slots are assigned by script, and its host's
+  // children: webapi.js's)
   function rxLight(el) {
-    return !shadowCount || (!el._sr && !(el.parentNode && el.parentNode._sr) && !shadowRootOf(el));
+    if (!shadowCount) return true;
+    for (var p = el; p; p = p.parentNode || p.host) if (p._sr ? p._sr._slotMode === 'manual' : p._slotMode === 'manual') return false;
+    return true;
   }
   function rxInlineOf(e) {
     var inl = '';
@@ -10147,6 +10186,11 @@
     var q = 'H\u0001' + el.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + rsxSession + '\u0001' + rxInlineOf(el) + '\u0001' + hint + '\u0001' + (svg ? '1' : '');
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
     rsxOps = [];
+    if (ans === '-transform %' && el._tn === tnS) {
+      rxBoxTell(el);
+      ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q);
+      rsxOps = [];
+    }
     if (typeof ans !== 'string' || ans.charAt(0) !== 'P') {
       // (a host that does not know this page: told again by the next Q or Z)
       var w1 = 'one: ' + (typeof ans === 'string' ? ans.slice(1, 60) : 'no answer');
@@ -10179,7 +10223,7 @@
   // form), '' for none of them; null when they are not to be had without
   // styling e anew: it is webapi.js's then, which styles it
   function rxRuns(e) {
-    var ab = e._ab, pel = e.parentNode && e.parentNode.nodeType === 1 ? e.parentNode : null;
+    var ab = e._ab, pel = flatParent(e);
     if (!ab || ab.gen !== styleGen || computedCache.gen !== styleGen || treePending.size || !pel || computedCache.map[pel.__id] !== ab.parent) return null;
     var c = computedCache.map[e.__id];
     if (c ? c !== ab.out : !e._abKeep) return null;
@@ -10198,7 +10242,8 @@
     if (e.nodeType === 1 && e._tn === tnS && !rxHole(e)) rxAxLate.push(e); else return;
     // (what is in these is not boxes of the page)
     if (e.namespaceURI !== HTML_NS || RX_CLOSED.test(e.localName)) return;
-    for (var i = 0; i < e._c.length; i++) if (e._c[i].nodeType === 1) rxAxWalk(e._c[i]);
+    var k = flatKids(e);
+    for (var i = 0; i < k.length; i++) if (k[i].nodeType === 1) rxAxWalk(k[i]);
   }
   var rxAxLate = [];
   function rxTellAx() {
@@ -10259,6 +10304,7 @@
       }
       ans = tf[0];
     }
+    if (!(tried && tried.has('b' + n.__id)) && /^-(?:::(?:before|after) )?transform %/.test(ans)) { rxBoxTell(n); if (!tried) tried = new Set(); tried.add('b' + n.__id); return rxRender(n, parentStyle, tried); }
     if (!tried && typeof ans === 'string' && ans.slice(0, 19) === '-property animation') { computedOf(n); rxSaw(n); if (rxRunning(n) && !rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
     if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
@@ -10276,7 +10322,7 @@
       for (var i = 0; i < hl.length; i++) {
         var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = tnMap.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
-        var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = null;
+        var pel = flatParent(el), pcs = null;
         if (pel) {
           pcs = computedCache.map[pel.__id];
           if (!pcs) {
@@ -10323,9 +10369,14 @@
     var any = false;
     for (var i = 0; i < hl.length; i++) {
       var hp = hl[i].split(','), el;
+      if (hp[5] === 'b') {
+        el = tnMap.get(+hp[0]);
+        if (el && !tried.has('b' + hp[0])) { tried.add('b' + hp[0]); rxBoxTell(el); any = true; }
+        continue;
+      }
       if ((!hp[2] && hp[5] !== 'a') || !(el = tnMap.get(+hp[0])) || tried.has(el) || !el.isConnected) continue;
       tried.add(el);
-      var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = pel ? computedCache.map[pel.__id] : null;
+      var pel = flatParent(el), pcs = pel ? computedCache.map[pel.__id] : null;
       if (!pel) continue;
       if (!pcs) {
         pcs = rxCsOf(+hp[1]);
@@ -10437,6 +10488,7 @@
       rxRegH = rsxHostN; rxRegG = regGen;
     }
     rsxHasTell();
+    rxScopes();
   }
   // (a restored page, or a host that let go of what it had: told again,
   // and nothing named by an earlier host's number)
@@ -12054,11 +12106,26 @@
     return transformPercents(el, tmp);
   }
   var pctTransforms = [];
+  function boxW(b) { return b[8] !== undefined ? b[8] : b[2]; }
+  function boxH(b) { return b[9] !== undefined ? b[9] : b[3]; }
+  function pctBoxOf(e) { var b = boxes[e.__id]; return b ? boxW(b) + ',' + boxH(b) : '0,0'; }
+  // e's style takes its border box: styled again when a layout gives it
+  // another one (the host told, when it styles it: B)
+  function pctTold(e) {
+    e._pctBox = pctBoxOf(e);
+    if (pctTransforms.indexOf(e) < 0) pctTransforms.push(e);
+  }
+  function rxBoxTell(e) {
+    pctTold(e);
+    e._rxBox = tnS;
+    rxSaw(e);
+    rsxOps.push('B\u0001' + e.__id + '\u0001' + e._pctBox.replace(',', '\u0001'));
+  }
   function transformPercents(el, out) {
     var px = function (k) { var m = /^(-?[\d.]+)px$/.exec(out[k] || ''); return m ? parseFloat(m[1]) : null; };
     var side = function (dim, a, b) {
       var v = px(dim);
-      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? bx[2] : bx[3]) : 0; }
+      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? boxW(bx) : boxH(bx)) : 0; }
       if (out['box-sizing'] !== 'border-box') v += (px('padding-' + a) || 0) + (px('padding-' + b) || 0) + (px('border-' + a + '-width') || 0) + (px('border-' + b + '-width') || 0);
       return v;
     };
@@ -12066,8 +12133,7 @@
     // (the size came from the last layout: __layout styles el again when
     // its box comes back another size)
     if (el && el.__id !== undefined && (px('width') === null || px('height') === null)) {
-      el._pctBox = w + ',' + h;
-      if (pctTransforms.indexOf(el) < 0) pctTransforms.push(el);
+      pctTold(el);
     }
     // (each argument's percentages of the box, then its calc() in px:
     // Tailwind's translate-x-[calc(100%-2px)] and -translate-x-1/2,
@@ -14200,7 +14266,7 @@
   function pseudoBox(n, cs, pe) {
     var d = n.ownerDocument || doc;
     if (d !== doc) return null;
-    var any = false, list = cascadeSheets(d);
+    var any = false, list = scopeSheets(n, d);
     for (var q = 0; q < list.length; q++) if (list[q]._pseudo && !list[q].disabled) { any = true; break; }
     if (!any) return null;
     var spec = cascade(n, pe);
@@ -14274,7 +14340,7 @@
       return null;
     }
     if (!t) return null;
-    var any = false, list = cascadeSheets(d);
+    var any = false, list = scopeSheets(n, d);
     for (var q = 0; q < list.length; q++) if (list[q]._pseudo && !list[q].disabled) { any = true; break; }
     if (!any || !cascade(n, pe)) return null;
     var m = pe === 'first-line' ? /^(\s*\S+)/.exec(t._data) : /^(\s*[\p{P}]*\s*[^\s\p{P}][\p{P}]*)/u.exec(t._data);
@@ -17823,10 +17889,16 @@
       }
     }
     if (m.boxes && pctTransforms.length) {
-      pctTransforms = pctTransforms.filter(function (e) { return e.isConnected; });
+      pctTransforms = pctTransforms.filter(function (e) {
+        if (e.isConnected) return true;
+        // (the host asks again)
+        if (e._rxBox === tnS) rsxOps.push('B\u0001' + e.__id + '\u0001-1\u0001-1');
+        e._rxBox = undefined;
+        return false;
+      });
       for (var pt = 0; pt < pctTransforms.length; pt++) {
         var pe = pctTransforms[pt], pb = boxes[pe.__id];
-        if (pb && pe._pctBox !== pb[2] + ',' + pb[3]) { dropComputed(pe); textChanged(pe); }
+        if (pb && pe._pctBox !== pctBoxOf(pe)) { if (pe._rxBox === tnS) rxBoxTell(pe); dropComputed(pe); textChanged(pe); }
       }
     }
     if (m.boxes && scrollers.length) clampScrolls();

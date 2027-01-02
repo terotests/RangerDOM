@@ -397,7 +397,7 @@ impl KeptSheet {
     pub fn flag(&self, i: usize, bits: &Vec<u8>) -> i64 {
         let m = self.media[i];
         let mut ok = m < 0 || ((m as usize) < bits.len() && bits[m as usize] == 49);
-        if !self.pes[i].is_empty() {
+        if !self.pes[i].is_empty() && self.pes[i] != "slotted" {
             let there = if self.pes[i] == "backdrop" { self.backdrop } else { self.pseudo };
             ok = ok && there;
         }
