@@ -495,60 +495,62 @@ fn name_byte(b: u8) -> bool {
 fn shape(t: &str) -> String {
     let b = bytes(t);
     let n = b.len();
-    // (escapes first: a name of nothing else)
-    let mut u: Vec<u8> = Vec::new();
-    let mut i = 0;
-    while i < n {
-        if b[i] != 92 || i + 1 >= n {
-            u.push(b[i]);
-            i += 1;
-            continue;
-        }
-        let mut k = i + 1;
-        while k < n && k < i + 7 && ((b[k] >= 48 && b[k] <= 57) || (b[k] >= 97 && b[k] <= 102) || (b[k] >= 65 && b[k] <= 70)) {
-            k += 1;
-        }
-        if k == i + 1 {
-            k += 1;
-        } else if k < n && (b[k] == 32 || (b[k] >= 9 && b[k] <= 13)) {
-            k += 1;
-        }
-        u.push(95);
-        i = k;
-    }
     let mut out = String::new();
-    i = 0;
-    while i < u.len() {
-        let c = u[i];
+    let mut i = 0;
+    // (the last character was a colon, not an escaped one)
+    let mut colon = false;
+    while i < n {
+        let c = b[i];
         if c == 43 || c == 126 {
             return String::new();
         }
-        if !name_byte(c) {
-            out.push(c as char);
+        if !name_byte(c) && !(c == 92 && i + 1 < n) {
+            out.push_str(&t[i..i + 1]);
+            colon = c == 58;
             i += 1;
             continue;
         }
+        // (an escape is a name's _; the letters of a pseudo-class are
+        // ASCII, 40 at most; only it and a word of two are read)
         let s = i;
-        let pc = s > 0 && u[s - 1] == 58;
         let mut w = String::new();
-        while i < u.len() && name_byte(u[i]) {
-            // (the letters of a pseudo-class are ASCII)
-            if u[i] < 128 && i < s + 40 {
-                w.push(u[i] as char);
+        let mut c0 = 0;
+        while i < n && (name_byte(b[i]) || (b[i] == 92 && i + 1 < n)) {
+            let esc = b[i] == 92;
+            if colon && c0 < 40 && (esc || b[i] < 128) {
+                w.push_str(if esc { "_" } else { &t[i..i + 1] });
             }
-            i += 1;
+            c0 += 1;
+            i = if esc { esc_end(&b, i) } else { i + 1 };
         }
-        let low = w.to_lowercase();
-        if low == "of" || (pc && low == "has") {
+        if (i - s == 2 && (b[s] == 111 || b[s] == 79) && (b[s + 1] == 102 || b[s + 1] == 70)) || (colon && w.to_lowercase() == "has") {
             return String::new();
         }
-        if pc {
+        if colon {
             out.push_str(&w);
         } else {
             out.push('_');
         }
+        colon = false;
     }
     out
+}
+
+/// where the escape at b[i] ends: a backslash and a character, or up to six
+/// hex digits and a space
+fn esc_end(b: &Vec<u8>, i: usize) -> usize {
+    let n = b.len();
+    let mut k = i + 1;
+    while k < n && k < i + 7 && ((b[k] >= 48 && b[k] <= 57) || (b[k] >= 97 && b[k] <= 102) || (b[k] >= 65 && b[k] <= 70)) {
+        k += 1;
+    }
+    if k == i + 1 {
+        return k + 1;
+    }
+    if k < n && (b[k] == 32 || (b[k] >= 9 && b[k] <= 13)) {
+        return k + 1;
+    }
+    k
 }
 
 /// how webapi.js expandShorthand takes a declaration: 0 as it is, 1 one to
