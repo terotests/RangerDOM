@@ -3203,7 +3203,7 @@
     showPopover() {
       if (!this.hasAttribute('popover')) throw new DOMException('Not a popover', 'NotSupportedError');
       if (this._popOpen) return;
-      this._popOpen = true; topAdd(this);
+      this._popOpen = true; tnStSaw(this); topAdd(this);
     }
     hidePopover() {
       if (!this._popOpen) return;
@@ -7360,6 +7360,32 @@
     }
     return false;
   }
+  // :has() of a selector of more than one compound: the first of them is
+  // what the combinator it starts with says to el, the others from there on
+  function hasRel(el, rel) {
+    var side = rel.rel === '+' || rel.rel === '~', q = rel._sub || subjectNeed(rel), st = [], c, i;
+    if (side) for (c = siblingElement(el, 1); c; c = siblingElement(c, 1)) st.push(c);
+    else for (i = 0; i < el._c.length; i++) st.push(el._c[i]);
+    while (st.length) {
+      var n = st.pop(), v;
+      if (n._attrs === undefined) continue;
+      if ((q.cls === null || ((v = attrOf(n, 'class')) !== null && v.indexOf(q.cls) >= 0)) && relFrom(n, rel, 0, el)) return true;
+      for (i = 0; i < n._c.length; i++) st.push(n._c[i]);
+    }
+    return false;
+  }
+  function relFrom(n, rel, k, el) {
+    var parts = rel.parts, a;
+    if (!matchCompound(n, parts[k].c, el)) return false;
+    var last = k + 1 >= parts.length, comb = last ? rel.rel || ' ' : parts[k].comb;
+    if (comb === '>') { a = n.parentNode; return last ? a === el : !!a && a.nodeType === 1 && relFrom(a, rel, k + 1, el); }
+    if (comb === ' ') {
+      for (a = n.parentNode; a && a.nodeType === 1; a = a.parentNode) if (last ? a === el : relFrom(a, rel, k + 1, el)) return true;
+      return false;
+    }
+    for (a = siblingElement(n, -1); a; a = comb === '~' ? siblingElement(a, -1) : null) if (last ? a === el : relFrom(a, rel, k + 1, el)) return true;
+    return false;
+  }
   function attrValue(el, name) {
     if (el.namespaceURI !== HTML_NS) {
       for (var i = 0; i < el._attrs.length; i++) if (el._attrs[i].name.toLowerCase() === name) return el._attrs[i]._v;
@@ -7462,7 +7488,8 @@
           var rk = rel._ck;
           if (rk === undefined) rk = rel._ck = relClassNeed(rel);
           if (rk !== null && el.ownerDocument === doc && !(shadowCount && inShadowScope(el)) && !docClasses()[rk]) continue;
-          if (rel.rel === '+' || rel.rel === '~') {
+          if (rel.parts.length > 1) found = hasRel(el, rel);
+          else if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
           } else if (rel.rel === '>') {
             for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk]._attrs !== undefined && matchComplex(el._c[hk], rel, el)) found = true;
@@ -7603,7 +7630,7 @@
   // inline style, what its attributes stand for, its scroll): tnLate those
   // where it may have changed, tnSpec those with a reason to be drawn here
   var tnLate = new Set(), tnSpec = new Set(), tnWhole = -1, tnSpecG = -1, tnBase = null;
-  function tnStop() { tnS = 0; rsxDoc = null; rsxRs = null; rsxOps = []; tnMap = null; tnLate = new Set(); tnSpec = new Set(); }
+  function tnStop() { tnS = 0; rsxDoc = null; rsxRs = null; rsxOps = []; tnMap = null; tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; }
   function tnOp(o) {
     rsxOps.push(o);
     // (nothing has asked for long: told anew when something does)
@@ -7611,6 +7638,38 @@
   }
   // something changed at or under n that the host's tree does not say
   function rxSaw(n) { if (n && tnS && rxOn) tnLate.add(n); }
+  // the elements of states only this side knows (y: a letter each, and the
+  // names of custom states), told when something changed since: c checked,
+  // i indeterminate, p placeholder shown, m modal, o an open popover; v, x
+  // valid or not, r, R in range or out of it (once a sheet reads those)
+  var tnSt = new Set(), tnStG = -1, tnStV = false, TN_ST = /^(input|textarea|select|button|form|fieldset|dialog)$/;
+  function tnStSaw(n) { if (n && tnS && n._tn === tnS) tnSt.add(n); }
+  function tnStOf(n) {
+    var ln = n.localName, o = '', P = matchPseudo;
+    if (ln === 'input' || ln === 'textarea') {
+      if (P(n, TN_SC)) o += 'c';
+      if (P(n, TN_SI)) o += 'i';
+      if (P(n, TN_SP)) o += 'p';
+    }
+    if (n._modal) o += 'm';
+    if (n._popOpen) o += 'o';
+    if (tnStV && ln !== 'dialog') {
+      if (P(n, TN_SV)) o += 'v'; else if (P(n, TN_SX)) o += 'x';
+      if (P(n, TN_SR)) o += 'r'; else if (P(n, TN_SO)) o += 'R';
+    }
+    if (n._internals) n._internals.states.forEach(function (v) { o += ' ' + rsxClean(String(v)) + ' '; });
+    return o;
+  }
+  var TN_SC = { n: 'checked' }, TN_SI = { n: 'indeterminate' }, TN_SP = { n: 'placeholder-shown' }, TN_SV = { n: 'valid' }, TN_SX = { n: 'invalid' }, TN_SR = { n: 'in-range' }, TN_SO = { n: 'out-of-range' };
+  function tnStTell() {
+    if (tnStG === generation || !tnS) return;
+    tnStG = generation;
+    tnSt.forEach(function (n) {
+      if (n._tn !== tnS) { tnSt.delete(n); return; }
+      var v = tnStOf(n);
+      if (v !== n._tnY) { n._tnY = v; rxSaw(n); rsxOps.push('y\u0001' + n.__id + '\u0001' + v); }
+    });
+  }
   function tnTree(n, f) {
     var at = n._attrs, k = n._c, html = n.namespaceURI === HTML_NS, ln = n.localName, late = n._tnH !== undefined;
     f.push('e', n.__id, html ? '' : n.namespaceURI === SVG_NS ? 's' : 'x', rsxClean(ln), at.length);
@@ -7621,6 +7680,7 @@
     }
     n._tn = tnS;
     tnMap.set(n.__id, n);
+    if ((html && TN_ST.test(ln)) || n._popOpen || n._internals) { n._tnY = ''; tnSt.add(n); tnStG = -1; }
     if (rxOn && (late || (html && RX_SAID.test(ln)) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; tnLate.add(n); }
     var sr = n._sr;
     if (sr) {
@@ -7656,7 +7716,7 @@
   }
   // the document's tree, after R
   function tnTell() {
-    tnS = rsxSession; tnDoc = doc; tnMap = new Map(); tnLate = new Set(); tnSpec = new Set(); tnWhole = rxWhole;
+    tnS = rsxSession; tnDoc = doc; tnMap = new Map(); tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; tnWhole = rxWhole;
     var f = ['+', doc.__id, 0];
     for (var i = 0; i < doc._c.length; i++) if (doc._c[i]._attrs !== undefined) tnTree(doc._c[i], f);
     rsxOps.push(f.join('\u0001'));
@@ -7699,6 +7759,7 @@
   }
   // what changed since the last render that the tree's changes do not say
   function tnFlush() {
+    tnStTell();
     var l = tnLate, seen = '', ids = new Set();
     tnLate = new Set();
     // (once a change: a page's render asks for many boxes)
@@ -8287,6 +8348,7 @@
   // and keeps where they differ.
   var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
   function rcssSheet(css, sheet) {
+    if (!tnStV && /:(in)?valid|-range\b/.test(css)) { tnStV = true; tnStG = -1; }
     var t0 = Date.now(), ans;
     // (K: the host keeps the selectors, for its matching: rsxSheet. Also
     // when rsx is off and may come on later in the page, rcssKeep)
@@ -9761,6 +9823,7 @@
     rsxPrep(rs);
     rsxHasTell();
     tnHas(el);
+    tnStTell();
     var q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
     rsxOps = [];
@@ -9768,7 +9831,7 @@
     // (a host that does not know this page: a new one, after a snapshot,
     // or one that let go of what it had)
     if (ans === '!') {
-      rsxStart(true); rsxRules(rs); rsxHasTell(); tnHas(el);
+      rsxStart(true); rsxRules(rs); rsxHasTell(); tnHas(el); tnStTell();
       q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q); rsxOps = [];
     }
@@ -17940,7 +18003,7 @@
       constructor(el) { this._el = el; this._s = new Set(); }
       get size() { return this._s.size; }
       has(v) { return this._s.has(v); }
-      add(v) { if (!this._s.has(v)) { this._s.add(v); changed(); } return this; }
+      add(v) { if (!this._s.has(v)) { this._s.add(v); tnStSaw(this._el); changed(); } return this; }
       delete(v) { var r = this._s.delete(v); if (r) changed(); return r; }
       clear() { if (this._s.size) { this._s.clear(); changed(); } }
       forEach(fn, self) { var t = this; this._s.forEach(function (v) { fn.call(self, v, v, t); }); }

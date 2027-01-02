@@ -189,6 +189,8 @@ pub struct El {
     pub pslot: usize,
     /// its own names' bits in the ancestor filter (type, id, classes)
     pub bits: Vec<i64>,
+    /// the states webapi.js told (treeState)
+    pub st: String,
 }
 
 impl El {
@@ -210,6 +212,7 @@ impl El {
             known: false,
             pslot: 0,
             bits: vec![0, 0, 0, 0],
+            st: String::new(),
         }
     }
     /// webapi.js attrOf: by the exact name
@@ -1250,6 +1253,11 @@ impl DomStyle {
                 "m" => {
                     if f.len() >= 4 {
                         self.rxOver(&f);
+                    }
+                }
+                "y" => {
+                    if f.len() >= 3 {
+                        self.treeState(num(f[1]), f[2]);
                     }
                 }
                 "a" => {
@@ -5517,6 +5525,54 @@ impl DomStyle {
         e.ancGen = gen;
     }
 
+    /// the same for a selector of :has() of the element in slot top: its
+    /// first compound is to top what the combinator it starts with says
+    fn relFrom(&self, at: usize, sel: &Sel, k: usize, top: usize) -> bool {
+        if at == 0 || !self.els[at].known {
+            return false;
+        }
+        if !self.hasOwn(at, sel, k) || !self.matchCompound(at, &sel.parts[k].items) {
+            return false;
+        }
+        let last = k + 1 >= sel.parts.len();
+        let comb = if last { sel.rel.clone() } else { sel.parts[k].comb.clone() };
+        if comb == ">" {
+            let p = self.els[at].pslot;
+            if last {
+                return p == top;
+            }
+            return self.relFrom(p, sel, k + 1, top);
+        }
+        if comb == " " {
+            let mut a = self.els[at].pslot;
+            while a > 0 && self.els[a].known {
+                if last {
+                    if a == top {
+                        return true;
+                    }
+                } else if self.relFrom(a, sel, k + 1, top) {
+                    return true;
+                }
+                a = self.els[a].pslot;
+            }
+            return false;
+        }
+        let sibs = self.prevSibs(at);
+        for &q in sibs.iter() {
+            if last {
+                if q == top {
+                    return true;
+                }
+            } else if self.relFrom(q, sel, k + 1, top) {
+                return true;
+            }
+            if comb == "+" {
+                return false;
+            }
+        }
+        false
+    }
+
     fn matchFrom(&self, at: usize, sel: &Sel, k: usize) -> bool {
         // (an element it was not told of: no match; webapi.js describes
         // every ancestor before it asks)
@@ -5798,6 +5854,60 @@ impl DomStyle {
         }
     }
 
+    /// :read-write: a text field that takes text, or edited content
+    fn writable(&self, at: usize) -> bool {
+        let t = self.els[at].tag.as_str();
+        let mut field = t == "textarea";
+        if t == "input" {
+            let ty = match self.els[at].attrSel("type") {
+                Some(v) => v.to_lowercase(),
+                None => String::new(),
+            };
+            let y = ty.as_str();
+            field = !(y == "checkbox" || y == "radio" || y == "button" || y == "submit" || y == "reset" || y == "image" || y == "file" || y == "hidden" || y == "range" || y == "color");
+        }
+        if field && self.els[at].attrSel("readonly").is_none() {
+            let mut off = self.els[at].attrSel("disabled").is_some();
+            let mut q = self.els[at].pslot;
+            while q != 0 && !off {
+                let e = &self.els[q];
+                off = e.tag == "fieldset" && e.attrSel("disabled").is_some();
+                q = e.pslot;
+            }
+            if !off {
+                return true;
+            }
+        }
+        let mut q = at;
+        while q != 0 {
+            let c = match self.els[q].attrSel("contenteditable") {
+                Some(v) => v.to_string(),
+                None => "-".to_string(),
+            };
+            if c.is_empty() || c == "true" {
+                return true;
+            }
+            if c == "false" {
+                return false;
+            }
+            q = self.els[q].pslot;
+        }
+        false
+    }
+
+    /// y: the states of an element only webapi.js knows
+    fn treeState(&mut self, id: i64, st: &str) {
+        let k = match self.slot.get(&id) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if k == 0 || self.els[k].st == st {
+            return;
+        }
+        self.els[k].st = st.to_string();
+        self.table.mark(k, C_SEL);
+    }
+
     fn matchPseudo(&self, at: usize, s: &Item) -> bool {
         let pc = s.pc;
         if pc == P_NOT {
@@ -5832,6 +5942,33 @@ impl DomStyle {
                 if e >= 0 {
                     return e == 1;
                 }
+            }
+            // (those webapi.js told of: treeState)
+            let st = &self.els[at].st;
+            if n == "checked" && t == "input" {
+                return st.contains('c');
+            }
+            if n == "indeterminate" {
+                return st.contains('i');
+            }
+            if n == "placeholder-shown" {
+                return st.contains('p');
+            }
+            if n == "modal" {
+                return st.contains('m');
+            }
+            if n == "popover-open" {
+                return st.contains('o');
+            }
+            if n == "valid" || n == "invalid" || n == "in-range" || n == "out-of-range" {
+                return st.contains(if n == "valid" { 'v' } else if n == "invalid" { 'x' } else if n == "in-range" { 'r' } else { 'R' });
+            }
+            if n == "state" {
+                let w = format!(" {} ", s.v);
+                return st.contains(&w);
+            }
+            if n == "read-write" || n == "read-only" {
+                return self.writable(at) == (n == "read-write");
             }
             self.sibMiss.borrow_mut().push(format!("selector for webapi.js :{}", n));
             return false;
@@ -5878,22 +6015,31 @@ impl DomStyle {
                         self.sibMiss.borrow_mut().push("relatives not told".to_string());
                         return false;
                     }
+                    let deep = rel.parts.len() > 1;
                     for &q in sibs.iter() {
-                        if self.matchFrom(q, rel, 0) {
+                        if self.relFrom(q, rel, 0, at) {
                             return true;
                         }
-                        if rel.rel == "+" {
+                        if deep {
+                            let mut ds: Vec<usize> = Vec::new();
+                            self.descendants(q, false, &mut ds);
+                            for &d in ds.iter() {
+                                if self.relFrom(d, rel, 0, at) {
+                                    return true;
+                                }
+                            }
+                        } else if rel.rel == "+" {
                             break;
                         }
                     }
                 } else {
                     let mut ds: Vec<usize> = Vec::new();
-                    if !self.descendants(at, rel.rel == ">", &mut ds) {
+                    if !self.descendants(at, rel.rel == ">" && rel.parts.len() < 2, &mut ds) {
                         self.sibMiss.borrow_mut().push("relatives not told".to_string());
                         return false;
                     }
                     for &d in ds.iter() {
-                        if self.matchFrom(d, rel, 0) {
+                        if self.relFrom(d, rel, 0, at) {
                             return true;
                         }
                     }
@@ -6275,7 +6421,8 @@ fn pcOf(n: &str, of: bool) -> i64 {
         "lang" => P_LANG,
         "disabled" => P_DISABLED,
         "enabled" => P_ENABLED,
-        "scope" | "empty" | "checked" | "indeterminate" | "read-only" | "read-write" | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "modal" | "popover-open" | "state" => P_JS,
+        "scope" => P_ROOT,
+        "empty" | "checked" | "indeterminate" | "read-only" | "read-write" | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "modal" | "popover-open" | "state" => P_JS,
         // the ones webapi.js's matchPseudo answers false for
         _ => P_FALSE,
     }
