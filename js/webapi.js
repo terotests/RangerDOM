@@ -1470,13 +1470,23 @@
   // ---- DOMException --------------------------------------------------------
 
   function DOMException(message, name) {
-    var e = new Error(message);
+    var e = new Error(message === undefined ? '' : String(message));
     Object.setPrototypeOf(e, DOMException.prototype);
-    e.name = name || 'Error';
+    e.name = name === undefined ? 'Error' : String(name);
     return e;
   }
   DOMException.prototype = Object.create(Error.prototype);
   DOMException.prototype.constructor = DOMException;
+  // the legacy codes (WebIDL 2.8.1): DOMException.SYNTAX_ERR, e.code
+  var DOM_CODES = ['INDEX_SIZE_ERR', 'IndexSizeError', 'DOMSTRING_SIZE_ERR', '', 'HIERARCHY_REQUEST_ERR', 'HierarchyRequestError', 'WRONG_DOCUMENT_ERR', 'WrongDocumentError', 'INVALID_CHARACTER_ERR', 'InvalidCharacterError', 'NO_DATA_ALLOWED_ERR', '', 'NO_MODIFICATION_ALLOWED_ERR', 'NoModificationAllowedError', 'NOT_FOUND_ERR', 'NotFoundError', 'NOT_SUPPORTED_ERR', 'NotSupportedError', 'INUSE_ATTRIBUTE_ERR', 'InUseAttributeError', 'INVALID_STATE_ERR', 'InvalidStateError', 'SYNTAX_ERR', 'SyntaxError', 'INVALID_MODIFICATION_ERR', 'InvalidModificationError', 'NAMESPACE_ERR', 'NamespaceError', 'INVALID_ACCESS_ERR', 'InvalidAccessError', 'VALIDATION_ERR', '', 'TYPE_MISMATCH_ERR', 'TypeMismatchError', 'SECURITY_ERR', 'SecurityError', 'NETWORK_ERR', 'NetworkError', 'ABORT_ERR', 'AbortError', 'URL_MISMATCH_ERR', 'URLMismatchError', 'QUOTA_EXCEEDED_ERR', 'QuotaExceededError', 'TIMEOUT_ERR', 'TimeoutError', 'INVALID_NODE_TYPE_ERR', 'InvalidNodeTypeError', 'DATA_CLONE_ERR', 'DataCloneError'];
+  var domCodeOf = Object.create(null);
+  for (var dci = 0; dci < DOM_CODES.length; dci += 2) {
+    var dcode = dci / 2 + 1;
+    Object.defineProperty(DOMException, DOM_CODES[dci], { value: dcode, enumerable: true });
+    Object.defineProperty(DOMException.prototype, DOM_CODES[dci], { value: dcode, enumerable: true });
+    if (DOM_CODES[dci + 1]) domCodeOf[DOM_CODES[dci + 1]] = dcode;
+  }
+  Object.defineProperty(DOMException.prototype, 'code', { get: function () { return domCodeOf[this.name] || 0; }, configurable: true });
 
   // ---- events --------------------------------------------------------------
 
@@ -7186,6 +7196,8 @@
       var ch = t.charAt(i);
       if (ch === '>' || ch === '+' || ch === '~') { comb = ch; i++; continue; }
       if (comps.length && !comb && ws) comb = ' ';
+      // (nothing follows a pseudo-element's compound, CSS Selectors 3.6.3)
+      if (pseudoEl) return null;
       var r = parseCompound(t, i);
       if (!r) return null;
       if (r.pseudoElement) pseudoEl = r.pseudoElement;
@@ -7271,6 +7283,8 @@
       var ch = t.charAt(i);
       var m;
       if (ch === '*') { i++; continue; }
+      // (after a pseudo-element only pseudo-classes, CSS Selectors 3.6.3)
+      if (pseudoElement && (ch === '#' || ch === '.' || ch === '[' || ch === '*')) return null;
       if (ch === '#') {
         m = IDENT.exec(t.slice(i + 1));
         if (!m) return null;
@@ -7308,18 +7322,30 @@
         if (dbl || /^(before|after|first-line|first-letter|placeholder|selection|marker|backdrop|file-selector-button)$|^-webkit-|^-moz-/.test(name)) {
           // (a pseudo-element or pseudo-class nobody knows makes the
           // whole selector invalid, CSS Selectors 3.9)
-          if (!KNOWN_PE.test(name)) return null;
+          if (!KNOWN_PE.test(name) || !pseudoArgOk(name, arg)) return null;
           pseudoElement = name;
           c.push(arg !== null ? { t: 'pseudoel', n: name, arg: arg.trim() } : { t: 'pseudoel', n: name });
           i = j; continue;
         }
         if (!KNOWN_PC.test(name)) return null;
+        // (a view transition's pseudo-elements take no pseudo-class but
+        // :only-child on the named ones, CSS View Transitions 1 3.2)
+        if (pseudoElement && pseudoElement.slice(0, 15) === 'view-transition' && (name !== 'only-child' || pseudoElement === 'view-transition')) return null;
         var s = { t: 'pseudo', n: name };
         if (name === 'not' || name === 'is' || name === 'where' || name === 'matches' || name === '-webkit-any' || name === 'has') {
           var subs = splitComma(arg || '');
           s.list = [];
           for (var k = 0; k < subs.length; k++) {
             var sub = name === 'has' ? parseRelative(subs[k]) : parseComplex(subs[k]);
+            // (a pseudo-element is no argument: it makes :not() and :has()
+            // invalid, and :is() leaves it out)
+            // (and :not() and :has() take no invalid selector, unlike
+            // the forgiving :is() and :where())
+            if (!sub && (name === 'not' || name === 'has') && subs[k].trim()) throw DOMException("'" + t + "' is not a valid selector.", 'SyntaxError');
+            if (sub && sub.pseudo) {
+              if (name === 'not' || name === 'has') throw DOMException("'" + t + "' is not a valid selector.", 'SyntaxError');
+              continue;
+            }
             if (sub) s.list.push(sub);
           }
           if (name === 'matches' || name === '-webkit-any') s.n = 'is';
@@ -7347,6 +7373,27 @@
     if (i === start) return null;
     return { c: c, end: i, pseudoElement: pseudoElement };
   }
+  // a pseudo-element's argument: ::view-transition takes none, the named
+  // ones (group, image-pair, old, new) a <pt-name-and-class-selector>:
+  // `*` or a name, then classes, `.a.b` (CSS View Transitions 2)
+  function pseudoArgOk(name, arg) {
+    if (name === 'view-transition') return arg === null;
+    if (!/^view-transition-(group|image-pair|old|new|group-children)$/.test(name)) return true;
+    if (arg === null) return false;
+    var a = arg.trim(), i = 0, m;
+    if (a.charAt(0) === '*') i = 1;
+    else if ((m = IDENT.exec(a))) { if (notCustomIdent(m[0])) return false; i = m[0].length; }
+    var any = i > 0;
+    while (i < a.length) {
+      if (a.charAt(i) !== '.') return false;
+      m = IDENT.exec(a.slice(i + 1));
+      if (!m || notCustomIdent(m[0])) return false;
+      i += 1 + m[0].length;
+      any = true;
+    }
+    return any;
+  }
+  function notCustomIdent(s) { return /^(initial|inherit|unset|revert|revert-layer|default)$/i.test(unescapeIdent(s)); }
   function parseRelative(text) {
     var t = text.trim();
     var comb = ' ';
@@ -8365,6 +8412,13 @@
       index = index === undefined ? 0 : index;
       var tmp = parseSheetText(String(text), this);
       if (!tmp.cssRules.length && !/^\s*@/.test(text)) throw DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", 'SyntaxError');
+      // (a style rule whose selector is invalid is no rule, CSS Syntax 9)
+      var one = tmp.cssRules.length === 1 ? tmp.cssRules[0] : null;
+      if (one && one.type === 1 && one.selectorText.indexOf('&') < 0) {
+        var selBad = one._rs === 0;
+        if (one._rs === undefined) { try { parseSelectorList(one.selectorText); } catch (e) { selBad = true; } }
+        if (selBad) throw DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", 'SyntaxError');
+      }
       Array.prototype.splice.apply(this.cssRules, [index, 0].concat(tmp.cssRules));
       this._later();
       return index;
