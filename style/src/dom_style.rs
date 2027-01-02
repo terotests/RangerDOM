@@ -902,6 +902,33 @@ impl DomStyle {
             let ok = self.valid.borrow_mut().ok(f[0], &value);
             return if ok { "1".to_string() } else { "0".to_string() };
         }
+        // (X name U+0001 value: a shorthand's longhands' values, U+0001
+        // between, "" when it is not taken apart here; Y name U+0001
+        // values: the shorthand's value for them; Z name: its longhands,
+        // spaces between, "" for a longhand)
+        if request.starts_with("\u{1}S\u{1}X\u{1}") {
+            let f: Vec<&str> = request[5..].split('\u{1}').collect();
+            if f.len() < 2 {
+                return String::new();
+            }
+            let value = f[1..].join("\u{1}");
+            let got = self.valid.borrow_mut().expand(f[0], &value);
+            return got.join("\u{1}");
+        }
+        if request.starts_with("\u{1}S\u{1}Y\u{1}") {
+            let f: Vec<&str> = request[5..].split('\u{1}').collect();
+            let mut vals: Vec<String> = Vec::new();
+            let mut i = 1;
+            while i < f.len() {
+                vals.push(f[i].to_string());
+                i += 1;
+            }
+            return self.valid.borrow_mut().serialize(f[0], &vals);
+        }
+        if request.starts_with("\u{1}S\u{1}Z\u{1}") {
+            let ls = self.valid.borrow_mut().longhands(&request[5..]);
+            return ls.join(" ");
+        }
         if request.starts_with("\u{1}S\u{1}W\u{1}") {
             let ok = self.valid.borrow_mut().supports(&request[5..]);
             return if ok { "1".to_string() } else { "0".to_string() };

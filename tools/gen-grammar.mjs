@@ -7,7 +7,8 @@
 //   node tools/gen-grammar.mjs --check  fail if it is out of date
 //
 // One line per grammar: "P name=syntax" (a property), "T name=syntax" (a
-// <type>), "F name()=syntax" (a function, <name()> in a grammar). A later
+// <type>), "F name()=syntax" (a function, <name()> in a grammar); "S" a
+// shorthand's longhands, "I" a property's initial value. A later
 // line of the same name wins: OVERRIDES below come last. The types CssValid
 // knows itself (<length>, <number>, <string>, ...) have no line.
 import fs from "node:fs";
@@ -77,6 +78,12 @@ for (const p of css.properties) {
   let syntax = p.syntax;
   if (!syntax && p.legacyAliasOf && byName.has(p.legacyAliasOf)) syntax = byName.get(p.legacyAliasOf).syntax;
   add("P", p.name, syntax);
+}
+// shorthands' longhands ("S name=a b c") and properties' initial values
+// ("I name=value"), for CssValid.expand and serialize
+for (const p of css.properties) {
+  if (p.longhands && p.longhands.length) { seen.set("S " + p.name, lines.length); lines.push("S " + p.name + "=" + p.longhands.join(" ")); }
+  if (typeof p.initial === "string" && p.initial && !/\s(individual|prose|agent|see|depends)\b|^see |^n\/a$|^as |^depends/i.test(p.initial)) { seen.set("I " + p.name, lines.length); lines.push("I " + p.name + "=" + p.initial); }
 }
 for (const o of OVERRIDES) {
   const sp = o.indexOf(" "), eq = o.indexOf("=");

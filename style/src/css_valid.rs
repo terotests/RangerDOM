@@ -1777,6 +1777,447 @@ impl CssValid {
         }
         C_BAD
     }
+
+    // ---- shorthands --------------------------------------------------------
+
+    /// a shorthand's longhands (the specs' list), none for a longhand
+    pub fn longhands(&mut self, name: &str) -> Vec<String> {
+        self.load();
+        let key = format!("S {}", name);
+        let mut out: Vec<String> = Vec::new();
+        match self.src.get(&key) {
+            Some(t) => {
+                for w in t.split(' ') {
+                    if !w.is_empty() {
+                        out.push(w.to_string());
+                    }
+                }
+            }
+            None => {}
+        }
+        out
+    }
+
+    /// a property's initial value as the specs write it ("" when they
+    /// give prose)
+    pub fn initial(&mut self, name: &str) -> String {
+        self.load();
+        let key = format!("I {}", name);
+        match self.src.get(&key) {
+            Some(t) => t.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// the value's components at its top level (a function or block with
+    /// what is in it is one; "/" one of its own); None for a list (a comma)
+    /// or what var() and its kind leave open
+    fn parts_of(&mut self, value: &str) -> Option<Vec<String>> {
+        if !self.tokenize(value) {
+            return None;
+        }
+        let n = self.toks.len();
+        let mut starts: Vec<usize> = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let k = self.toks[i].kind;
+            if k == T_COMMA {
+                return None;
+            }
+            if k == T_FUNC {
+                let t = self.toks[i].text.as_str();
+                if t == "var" || t == "env" || t == "attr" || t == "if" || t == "inherit" {
+                    return None;
+                }
+            }
+            starts.push(self.toks[i].at);
+            if k == T_FUNC || k == T_BLOCK || k == T_BRACKET {
+                i = self.toks[i].end + 1;
+            } else {
+                i += 1;
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut j = 0;
+        while j < starts.len() {
+            let a = starts[j];
+            let b = if j + 1 < starts.len() { starts[j + 1] } else { value.len() };
+            out.push(value[a..b].trim().to_string());
+            j += 1;
+        }
+        Some(out)
+    }
+
+    /// `name: value` as its longhands' values, in the order of
+    /// longhands(name); none when it is not a shorthand this knows how to
+    /// take apart (a list, var(), a grammar with more than spaces and "/"
+    /// in a form it does not know)
+    pub fn expand(&mut self, name0: &str, value: &str) -> Vec<String> {
+        let got = self.expand1(name0, value);
+        let mut out: Vec<String> = Vec::new();
+        for v in got.iter() {
+            out.push(canon_value(v));
+        }
+        out
+    }
+
+    fn expand1(&mut self, name0: &str, value: &str) -> Vec<String> {
+        let name = name0.to_ascii_lowercase();
+        let ls = self.longhands(&name);
+        let none: Vec<String> = Vec::new();
+        if ls.is_empty() {
+            return none;
+        }
+        let v = value.trim().to_string();
+        let lv = v.to_ascii_lowercase();
+        if css_wide(lv.as_str()) {
+            let mut all: Vec<String> = Vec::new();
+            for _l in ls.iter() {
+                all.push(lv.clone());
+            }
+            return all;
+        }
+        if !self.ok(&name, &v) {
+            return none;
+        }
+        let pp = self.parts_of(&v);
+        if pp.is_none() {
+            return none;
+        }
+        let parts = pp.unwrap();
+        if parts.is_empty() {
+            return none;
+        }
+        if name == "grid-row" || name == "grid-column" || name == "grid-area" {
+            return grid_lines(&parts, ls.len());
+        }
+        let key = format!("P {}", name);
+        let syn: String = match self.src.get(&key) {
+            Some(t) => t.clone(),
+            None => String::new(),
+        };
+        // <'x'>: every longhand the same (border-block, rule-color)
+        if syn.starts_with("<'") && syn.ends_with("'>") && !syn.contains(' ') {
+            let mut all: Vec<String> = Vec::new();
+            for _l in ls.iter() {
+                all.push(v.clone());
+            }
+            return all;
+        }
+        let mut slash = 0;
+        for p in parts.iter() {
+            if p == "/" {
+                slash += 1;
+            }
+        }
+        // container: name [ / type ]
+        if name == "container" && ls.len() == 2 && slash <= 1 {
+            let mut a: Vec<String> = Vec::new();
+            let mut b: Vec<String> = Vec::new();
+            let mut after = false;
+            for p in parts.iter() {
+                if p == "/" {
+                    after = true;
+                } else if after {
+                    b.push(p.clone());
+                } else {
+                    a.push(p.clone());
+                }
+            }
+            let mut out: Vec<String> = Vec::new();
+            out.push(a.join(" "));
+            out.push(if after { b.join(" ") } else { self.initial(&ls[1]) });
+            if out[0].is_empty() || out[1].is_empty() {
+                return none;
+            }
+            return out;
+        }
+        if slash > 0 {
+            return none;
+        }
+        // <'x'>{1,4}, <'a'> <'b'>?, [ ... ]{1,2}: one value after another,
+        // the ones left out taken from the ones given
+        let sides = syn.ends_with("{1,4}") && ls.len() == 4;
+        let pair = ls.len() == 2 && (syn.ends_with("{1,2}") || syn.starts_with(&format!("<'{}'> <'{}'>?", ls[0], ls[1])));
+        if sides || pair {
+            let mut groups: Vec<String> = Vec::new();
+            let second = if pair { ls[1].clone() } else { ls[0].clone() };
+            if !self.split_each(&ls[0], &second, &parts, 0, ls.len(), &mut groups) {
+                return none;
+            }
+            let g = groups.len();
+            let mut out: Vec<String> = Vec::new();
+            if pair {
+                out.push(groups[0].clone());
+                out.push(if g > 1 { groups[1].clone() } else { groups[0].clone() });
+                if !self.ok(&ls[1], &out[1]) {
+                    // (place-content: a baseline's other side is start)
+                    if g == 1 && name == "place-content" {
+                        out[1] = "start".to_string();
+                        return out;
+                    }
+                    return none;
+                }
+                return out;
+            }
+            let t = groups[0].clone();
+            let r = if g > 1 { groups[1].clone() } else { t.clone() };
+            let b = if g > 2 { groups[2].clone() } else { t.clone() };
+            let l = if g > 3 { groups[3].clone() } else { r.clone() };
+            out.push(t);
+            out.push(r);
+            out.push(b);
+            out.push(l);
+            return out;
+        }
+        // a || b || c, a b? ...: each longhand takes some of the
+        // components, the ones left out their initial values
+        if ls.len() > 8 || parts.len() > 8 {
+            return none;
+        }
+        let mut got: Vec<String> = Vec::new();
+        for _l in ls.iter() {
+            got.push(String::new());
+        }
+        if !self.assign(&ls, &parts, 0, &mut got) {
+            return none;
+        }
+        let mut k = 0;
+        while k < ls.len() {
+            if got[k].is_empty() {
+                let init = self.initial(&ls[k]);
+                if init.is_empty() {
+                    return none;
+                }
+                got[k] = init;
+            }
+            k += 1;
+        }
+        got
+    }
+
+    /// parts[from..] cut into at most `most` runs, the first a value of
+    /// `first`, the others of `prop`
+    fn split_each(&mut self, first: &str, prop: &str, parts: &Vec<String>, from: usize, most: usize, out: &mut Vec<String>) -> bool {
+        if from >= parts.len() {
+            return !out.is_empty();
+        }
+        if most == 0 {
+            return false;
+        }
+        // (the shortest run first: `baseline first baseline` is baseline,
+        // then first baseline)
+        let mut e = from + 1;
+        while e <= parts.len() {
+            let run = join_range(parts, from, e, " ");
+            let p = if out.is_empty() { first.to_string() } else { prop.to_string() };
+            if self.ok(&p, &run) {
+                out.push(run);
+                if self.split_each(first, prop, parts, e, most - 1, out) {
+                    return true;
+                }
+                let nl = out.len() - 1;
+                out.truncate(nl);
+            }
+            e += 1;
+        }
+        false
+    }
+
+    /// parts[from..] given to longhands not given one yet, a run each
+    fn assign(&mut self, ls: &Vec<String>, parts: &Vec<String>, from: usize, got: &mut Vec<String>) -> bool {
+        if from >= parts.len() {
+            return true;
+        }
+        let mut k = 0;
+        while k < ls.len() {
+            if got[k].is_empty() {
+                let mut e = parts.len();
+                while e > from {
+                    let run = join_range(parts, from, e, " ");
+                    if self.ok(&ls[k], &run) {
+                        got[k] = run;
+                        if self.assign(ls, parts, e, got) {
+                            return true;
+                        }
+                        got[k] = String::new();
+                    }
+                    e -= 1;
+                }
+            }
+            k += 1;
+        }
+        false
+    }
+
+    /// the shorthand's value for its longhands' values (in the order of
+    /// longhands(name)), "" when they do not make one (CSSOM 6.7.2):
+    /// what is left out is what the shorthand would give it
+    pub fn serialize(&mut self, name0: &str, vals0: &Vec<String>) -> String {
+        let name = name0.to_ascii_lowercase();
+        let mut vals: Vec<String> = Vec::new();
+        for v in vals0.iter() {
+            vals.push(canon_value(v));
+        }
+        let ls = self.longhands(&name);
+        if ls.is_empty() || ls.len() != vals.len() {
+            return String::new();
+        }
+        let mut wide = 0;
+        for v in vals.iter() {
+            if v.is_empty() {
+                return String::new();
+            }
+            if css_wide(v.to_ascii_lowercase().as_str()) {
+                wide += 1;
+            }
+        }
+        if wide > 0 {
+            let mut same = true;
+            for v in vals.iter() {
+                if *v != vals[0] {
+                    same = false;
+                }
+            }
+            return if wide == vals.len() && same { vals[0].clone() } else { String::new() };
+        }
+        let mut tries: Vec<String> = Vec::new();
+        if name == "grid-row" || name == "grid-column" || name == "grid-area" {
+            let n = vals.len();
+            let mut cut = n;
+            // (the last ones that the ones before give)
+            while cut > 1 {
+                let k = cut - 1;
+                let from = if n == 4 { if k == 3 { 1 } else if k == 2 { 0 } else { 0 } } else { 0 };
+                let implied = if is_grid_name(&vals[from]) { vals[from].clone() } else { "auto".to_string() };
+                if vals[k].to_ascii_lowercase() != implied.to_ascii_lowercase() {
+                    break;
+                }
+                cut -= 1;
+            }
+            tries.push(join_range(&vals, 0, cut, " / "));
+        } else if ls.len() == 4 && vals[1] == vals[3] {
+            if vals[0] == vals[2] {
+                if vals[0] == vals[1] {
+                    tries.push(vals[0].clone());
+                }
+                tries.push(format!("{} {}", vals[0], vals[1]));
+            }
+            tries.push(format!("{} {} {}", vals[0], vals[1], vals[2]));
+        } else if vals.len() >= 2 && vals[0] == vals[1] {
+            tries.push(vals[0].clone());
+        } else if name == "container" && vals.len() == 2 {
+            if vals[1] == "normal" {
+                tries.push(vals[0].clone());
+            }
+            tries.push(format!("{} / {}", vals[0], vals[1]));
+        }
+        // each value its initial one left out, then all of them
+        let mut some: Vec<String> = Vec::new();
+        let mut k = 0;
+        while k < ls.len() {
+            let init = self.initial(&ls[k]);
+            if init.is_empty() || vals[k] != init {
+                some.push(vals[k].clone());
+            }
+            k += 1;
+        }
+        if some.is_empty() {
+            some.push(vals[0].clone());
+        }
+        tries.push(some.join(" "));
+        tries.push(vals.join(" "));
+        for t in tries.iter() {
+            let back = self.expand(&name, t);
+            if back.len() == vals.len() {
+                let mut same = true;
+                let mut j = 0;
+                while j < vals.len() {
+                    if back[j] != vals[j] {
+                        same = false;
+                    }
+                    j += 1;
+                }
+                if same {
+                    return t.clone();
+                }
+            }
+        }
+        String::new()
+    }
+}
+
+/// grid-row, grid-column (start / end), grid-area (row-start / column-start
+/// / row-end / column-end): a line left out is the one it pairs with when
+/// that is a name, else auto (CSS Grid 8.4)
+fn grid_lines(parts: &Vec<String>, n: usize) -> Vec<String> {
+    let mut groups: Vec<String> = Vec::new();
+    let mut cur: Vec<String> = Vec::new();
+    for p in parts.iter() {
+        if p == "/" {
+            if cur.is_empty() {
+                let none: Vec<String> = Vec::new();
+                return none;
+            }
+            groups.push(cur.join(" "));
+            cur = Vec::new();
+        } else {
+            cur.push(p.clone());
+        }
+    }
+    if cur.is_empty() || groups.len() >= n {
+        let none: Vec<String> = Vec::new();
+        return none;
+    }
+    groups.push(cur.join(" "));
+    while groups.len() < n {
+        let k = groups.len();
+        let from = if n == 4 { if k == 3 { 1 } else { 0 } } else { 0 };
+        let v = if is_grid_name(&groups[from]) { groups[from].clone() } else { "auto".to_string() };
+        groups.push(v);
+    }
+    groups
+}
+
+/// a longhand's value as CSSOM writes it: `first baseline` is `baseline`
+/// (CSS Align 4.2)
+fn canon_value(v: &str) -> String {
+    let l = v.to_ascii_lowercase();
+    if l == "first baseline" {
+        return "baseline".to_string();
+    }
+    v.to_string()
+}
+
+/// v[a..b] joined with sep
+fn join_range(v: &Vec<String>, a: usize, b: usize, sep: &str) -> String {
+    let mut out = String::new();
+    let mut i = a;
+    while i < b {
+        if i > a {
+            out.push_str(sep);
+        }
+        out.push_str(&v[i]);
+        i += 1;
+    }
+    out
+}
+
+/// a <grid-line> that is only a <custom-ident>
+fn is_grid_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.is_empty() || s.contains(' ') {
+        return false;
+    }
+    let c = b[0];
+    if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 45 || c >= 128 || c == 92) {
+        return false;
+    }
+    if c == 45 && b.len() > 1 && b[1] >= 48 && b[1] <= 57 {
+        return false;
+    }
+    let l = s.to_ascii_lowercase();
+    l != "auto" && l != "span"
 }
 
 fn add_types(a: i64, b: i64) -> i64 {
