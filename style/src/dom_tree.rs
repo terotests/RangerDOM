@@ -40,6 +40,13 @@ pub struct Cs {
     pub vars: usize,
     /// one element's own, written over as its animations run (ownStyle)
     pub own: bool,
+    /// its transform or translate had percentages, of a border box of
+    /// bw by bh (webapi.js's _boxDep)
+    pub pct: bool,
+    pub bw: f64,
+    pub bh: f64,
+    /// its translate, when that had them
+    pub tr: String,
 }
 
 /// custom properties (computeStyle's _vars): the element's own over its
@@ -53,7 +60,7 @@ pub struct Vars {
 
 impl Cs {
     pub fn new() -> Cs {
-        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1, vars: 0, own: false }
+        Cs { order: Vec::new(), vals: Vec::new(), fontPx: 16.0, fsKw: true, cc: Vec::new(), ia: false, sent: -1, vars: 0, own: false, pct: false, bw: 0.0, bh: 0.0, tr: String::new() }
     }
     /// the value of name (-1 none)
     pub fn get(&self, n: usize) -> i64 {
@@ -68,7 +75,7 @@ impl Cs {
     }
     /// a copy (marked unsent)
     pub fn copy(&self) -> Cs {
-        Cs { order: self.order.clone(), vals: self.vals.clone(), fontPx: self.fontPx, fsKw: self.fsKw, cc: self.cc.clone(), ia: self.ia, sent: -1, vars: self.vars, own: false }
+        Cs { order: self.order.clone(), vals: self.vals.clone(), fontPx: self.fontPx, fsKw: self.fsKw, cc: self.cc.clone(), ia: self.ia, sent: -1, vars: self.vars, own: false, pct: self.pct, bw: self.bw, bh: self.bh, tr: self.tr.clone() }
     }
     pub fn has(&self, n: usize) -> bool {
         n < self.vals.len() && self.vals[n] != -2
@@ -185,6 +192,10 @@ pub struct DomTree {
     pub nZ: usize,
     pub nTransform: usize,
     pub nTranslate: usize,
+    /// the border box the last layout gave the element styled now (B), -1
+    /// not told
+    pub boxW: f64,
+    pub boxH: f64,
     pub nRotate: usize,
     pub nScale: usize,
     pub nBoxShadow: usize,
@@ -263,6 +274,8 @@ impl DomTree {
             nZ: 0,
             nTransform: 0,
             nTranslate: 0,
+            boxW: -1.0,
+            boxH: -1.0,
             nRotate: 0,
             nScale: 0,
             nBoxShadow: 0,
@@ -501,6 +514,9 @@ impl DomTree {
         key.push(if c.ia { 'a' } else { '-' });
         key.push_str(&c.vars.to_string());
         key.push('v');
+        if c.pct {
+            key.push_str(&format!("%{};", c.tr));
+        }
         for &n in c.cc.iter() {
             key.push_str(&n.to_string());
             key.push(',');
@@ -548,6 +564,9 @@ impl DomTree {
             i += 1;
         }
         out.push(']');
+        if c.pct {
+            out.push_str(",\"b\":1");
+        }
         // (its custom properties by number: what they are only the first
         // time in a session, "w")
         if c.vars != 0 {
@@ -975,6 +994,119 @@ impl DomTree {
         t == "transparent" || t == "currentcolor" || t == "currentColor" || self.named.contains_key(low)
     }
 
+    /// the px of a computed length (-1e9 none)
+    fn pxOf(&mut self, c: &Cs, name: &str) -> f64 {
+        let n = self.name(name);
+        let t = self.text(c.get(n));
+        if t.len() < 3 || !t.ends_with("px") {
+            return -1000000000.0;
+        }
+        let d = t[0..t.len() - 2].to_string();
+        if is_signed_number(&d) { parse_float(&d) } else { -1000000000.0 }
+    }
+
+    fn sideOf(&mut self, c: &Cs, dim: &str, a: &str, b: &str) -> f64 {
+        let mut v = self.pxOf(c, dim);
+        if v < -999999999.0 {
+            return v;
+        }
+        let bn = self.name("box-sizing");
+        if self.text(c.get(bn)) != "border-box" {
+            for n in [format!("padding-{}", a), format!("padding-{}", b), format!("border-{}-width", a), format!("border-{}-width", b)].iter() {
+                let p = self.pxOf(c, n);
+                if p > -999999999.0 {
+                    v += p;
+                }
+            }
+        }
+        v
+    }
+
+    /// webapi.js transformPercents' box: c's own lengths, else the last
+    /// layout's (boxW, boxH); false when that is not told (B)
+    pub fn boxOf(&mut self, c: &mut Cs) -> bool {
+        let mut w = self.sideOf(c, "width", "left", "right");
+        let mut h = self.sideOf(c, "height", "top", "bottom");
+        if w < -999999999.0 {
+            w = self.boxW;
+            if w < 0.0 {
+                return false;
+            }
+        }
+        if h < -999999999.0 {
+            h = self.boxH;
+            if h < 0.0 {
+                return false;
+            }
+        }
+        c.pct = true;
+        c.bw = w;
+        c.bh = h;
+        true
+    }
+
+    /// c's translate with percentages as a transform (Cs.tr)
+    pub fn translatePct(&mut self, c: &mut Cs, rootPx: f64, vw: f64, vh: f64) {
+        let tr = self.text(c.get(self.nTranslate));
+        c.tr = String::new();
+        if !tr.contains('%') {
+            return;
+        }
+        let t = translate_fn(&tr);
+        let r = self.transformPct(&t, c, rootPx, vw, vh);
+        c.tr = r;
+    }
+
+    /// webapi.js transformPercents: the percentages of each translation in
+    /// t of c's box, in px
+    pub fn transformPct(&mut self, t: &str, c: &Cs, rootPx: f64, vw: f64, vh: f64) -> String {
+        let bs: Vec<u8> = t.as_bytes().to_vec();
+        let ctx = Ctx::new(c.fontPx, rootPx, vw / 100.0, vh / 100.0);
+        let mut out = String::new();
+        let mut i: usize = 0;
+        loop {
+            let f = match t[i..].find("translate") {
+                Some(x) => i + x,
+                None => {
+                    break;
+                }
+            };
+            let mut o = f + 9;
+            while o < bs.len() && bs[o] != 40 {
+                o += 1;
+            }
+            let fx = t[f + 9..o].to_string();
+            if o >= bs.len() || !(fx.is_empty() || fx == "X" || fx == "Y" || fx == "3d") {
+                out.push_str(&t[i..f + 9]);
+                i = f + 9;
+                continue;
+            }
+            let close = find_close(&bs, o);
+            if close < 0 {
+                break;
+            }
+            let cu = close as usize;
+            out.push_str(&t[i..o + 1]);
+            let args = split_comma(&t[o + 1..cu]);
+            let mut k = 0;
+            for a in args.iter() {
+                let y = fx == "Y" || (fx != "X" && k > 0);
+                let r = pct_px(a.trim(), if y { c.bh } else { c.bw });
+                let low = r.to_lowercase();
+                let r2 = if low.contains("calc(") || low.contains("min(") || low.contains("max(") || low.contains("clamp(") { self.calcLengths(&r, &ctx, false) } else { r };
+                if k > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(&r2);
+                k += 1;
+            }
+            out.push(')');
+            i = cu + 1;
+        }
+        out.push_str(&t[i..]);
+        out
+    }
+
     fn fail(&mut self, why: &str) {
         if !self.bad {
             self.bad = true;
@@ -1224,11 +1356,26 @@ impl DomTree {
             let ndv = self.value(&nd);
             out.set(self.nDisplay, ndv);
         }
-        // (a translation's percentages need the box: webapi.js's)
-        let tf = out.get(self.nTransform);
-        if tf >= 0 && self.values[tf as usize].contains('%') {
-            self.fail("transform %");
-            return 0;
+        // (a translation's percentages are of the element's border box)
+        let tf = self.text(out.get(self.nTransform));
+        let tl = self.text(out.get(self.nTranslate));
+        if tf.contains('%') || tl.contains('%') {
+            if !self.boxOf(&mut out) {
+                self.fail("transform %");
+                return 0;
+            }
+            if tf.contains('%') {
+                let t = self.transformPct(&tf, &out, rootPx, vw, vh);
+                if self.bad {
+                    return 0;
+                }
+                let tv = self.value(&t);
+                out.set(self.nTransform, tv);
+            }
+            self.translatePct(&mut out, rootPx, vw, vh);
+            if self.bad {
+                return 0;
+            }
         }
         // currentcolor in colours
         let col = if out.get(self.nColor) >= 0 { self.text(out.get(self.nColor)) } else { "rgb(0, 0, 0)".to_string() };
@@ -1440,15 +1587,15 @@ impl DomTree {
         }
         let mut out: Vec<String> = Vec::new();
         if hasT {
-            if tr.contains('%') {
+            if !c.tr.is_empty() {
+                out.push(c.tr.clone());
+            } else if tr.contains('%') {
                 return "%".to_string();
-            }
-            let t = split_value(&tr);
-            if t.len() > 2 {
-                out.push(format!("translate3d({}, {}, {})", t[0], t[1], t[2]));
-            } else if !t.is_empty() {
-                let y = if t.len() > 1 { t[1].clone() } else { "0px".to_string() };
-                out.push(format!("translate({}, {})", t[0], y));
+            } else {
+                let f = translate_fn(&tr);
+                if !f.is_empty() {
+                    out.push(f);
+                }
             }
         }
         if hasR {
@@ -3387,6 +3534,50 @@ pub fn js_num(x: f64) -> String {
 }
 
 /// webapi.js fmtPx
+/// translate's value as a transform function
+fn translate_fn(tr: &str) -> String {
+    let t = split_value(tr);
+    if t.is_empty() {
+        return String::new();
+    }
+    if t.len() > 2 {
+        return format!("translate3d({}, {}, {})", t[0], t[1], t[2]);
+    }
+    let y = if t.len() > 1 { t[1].clone() } else { "0px".to_string() };
+    format!("translate({}, {})", t[0], y)
+}
+
+/// each percentage in a of side, in px
+fn pct_px(a: &str, side: f64) -> String {
+    let bs: Vec<u8> = a.as_bytes().to_vec();
+    let mut out = String::new();
+    let mut last: usize = 0;
+    let mut i: usize = 0;
+    while i < bs.len() {
+        let c = bs[i];
+        let dg = (c >= 48 && c <= 57) || c == 46;
+        if !dg && !(c == 45 && i + 1 < bs.len() && ((bs[i + 1] >= 48 && bs[i + 1] <= 57) || bs[i + 1] == 46)) {
+            i += 1;
+            continue;
+        }
+        let e = number_end(&bs, i);
+        if e <= i {
+            i += 1;
+            continue;
+        }
+        if e < bs.len() && bs[e] == 37 {
+            out.push_str(&a[last..i]);
+            out.push_str(&fmt_px(parse_float(&a[i..e]) / 100.0 * side));
+            last = e + 1;
+            i = e + 1;
+        } else {
+            i = e;
+        }
+    }
+    out.push_str(&a[last..]);
+    out
+}
+
 pub fn fmt_px(n: f64) -> String {
     format!("{}px", js_num(js_round(n * 1000.0) / 1000.0))
 }

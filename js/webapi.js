@@ -10121,6 +10121,7 @@
     o = { _vars: vs };
     for (var k in j.p) o[k] = j.p[k];
     o._fontPx = j.f; o._fsKw = j.k;
+    if (j.b) Object.defineProperty(o, '_boxDep', { value: true, enumerable: false });
     if (j.c.length) { var cc = {}; for (var i = 0; i < j.c.length; i++) cc[j.c[i]] = true; Object.defineProperty(o, '_cc', { value: cc, enumerable: false, configurable: true, writable: true }); }
     Object.defineProperty(o, '_sid', { value: ++styleUid, enumerable: false });
     // (told to the host as a parent: by its own number, rxPs)
@@ -10166,6 +10167,11 @@
     var q = 'H\u0001' + el.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + rsxSession + '\u0001' + rxInlineOf(el) + '\u0001' + hint + '\u0001' + (svg ? '1' : '');
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
     rsxOps = [];
+    if (ans === '-transform %' && el._tn === tnS) {
+      rxBoxTell(el);
+      ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q);
+      rsxOps = [];
+    }
     if (typeof ans !== 'string' || ans.charAt(0) !== 'P') {
       // (a host that does not know this page: told again by the next Q or Z)
       var w1 = 'one: ' + (typeof ans === 'string' ? ans.slice(1, 60) : 'no answer');
@@ -10279,6 +10285,7 @@
       }
       ans = tf[0];
     }
+    if (!(tried && tried.has('b' + n.__id)) && /^-(?:::(?:before|after) )?transform %/.test(ans)) { rxBoxTell(n); if (!tried) tried = new Set(); tried.add('b' + n.__id); return rxRender(n, parentStyle, tried); }
     if (!tried && typeof ans === 'string' && ans.slice(0, 19) === '-property animation') { computedOf(n); rxSaw(n); if (rxRunning(n) && !rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
     if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
@@ -10343,6 +10350,11 @@
     var any = false;
     for (var i = 0; i < hl.length; i++) {
       var hp = hl[i].split(','), el;
+      if (hp[5] === 'b') {
+        el = tnMap.get(+hp[0]);
+        if (el && !tried.has('b' + hp[0])) { tried.add('b' + hp[0]); rxBoxTell(el); any = true; }
+        continue;
+      }
       if ((!hp[2] && hp[5] !== 'a') || !(el = tnMap.get(+hp[0])) || tried.has(el) || !el.isConnected) continue;
       tried.add(el);
       var pel = flatParent(el), pcs = pel ? computedCache.map[pel.__id] : null;
@@ -12075,11 +12087,26 @@
     return transformPercents(el, tmp);
   }
   var pctTransforms = [];
+  function boxW(b) { return b[8] !== undefined ? b[8] : b[2]; }
+  function boxH(b) { return b[9] !== undefined ? b[9] : b[3]; }
+  function pctBoxOf(e) { var b = boxes[e.__id]; return b ? boxW(b) + ',' + boxH(b) : '0,0'; }
+  // e's style takes its border box: styled again when a layout gives it
+  // another one (the host told, when it styles it: B)
+  function pctTold(e) {
+    e._pctBox = pctBoxOf(e);
+    if (pctTransforms.indexOf(e) < 0) pctTransforms.push(e);
+  }
+  function rxBoxTell(e) {
+    pctTold(e);
+    e._rxBox = tnS;
+    rxSaw(e);
+    rsxOps.push('B\u0001' + e.__id + '\u0001' + e._pctBox.replace(',', '\u0001'));
+  }
   function transformPercents(el, out) {
     var px = function (k) { var m = /^(-?[\d.]+)px$/.exec(out[k] || ''); return m ? parseFloat(m[1]) : null; };
     var side = function (dim, a, b) {
       var v = px(dim);
-      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? bx[2] : bx[3]) : 0; }
+      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? boxW(bx) : boxH(bx)) : 0; }
       if (out['box-sizing'] !== 'border-box') v += (px('padding-' + a) || 0) + (px('padding-' + b) || 0) + (px('border-' + a + '-width') || 0) + (px('border-' + b + '-width') || 0);
       return v;
     };
@@ -12087,8 +12114,7 @@
     // (the size came from the last layout: __layout styles el again when
     // its box comes back another size)
     if (el && el.__id !== undefined && (px('width') === null || px('height') === null)) {
-      el._pctBox = w + ',' + h;
-      if (pctTransforms.indexOf(el) < 0) pctTransforms.push(el);
+      pctTold(el);
     }
     // (each argument's percentages of the box, then its calc() in px:
     // Tailwind's translate-x-[calc(100%-2px)] and -translate-x-1/2,
@@ -17844,10 +17870,16 @@
       }
     }
     if (m.boxes && pctTransforms.length) {
-      pctTransforms = pctTransforms.filter(function (e) { return e.isConnected; });
+      pctTransforms = pctTransforms.filter(function (e) {
+        if (e.isConnected) return true;
+        // (the host asks again)
+        if (e._rxBox === tnS) rsxOps.push('B\u0001' + e.__id + '\u0001-1\u0001-1');
+        e._rxBox = undefined;
+        return false;
+      });
       for (var pt = 0; pt < pctTransforms.length; pt++) {
         var pe = pctTransforms[pt], pb = boxes[pe.__id];
-        if (pb && pe._pctBox !== pb[2] + ',' + pb[3]) { dropComputed(pe); textChanged(pe); }
+        if (pb && pe._pctBox !== pctBoxOf(pe)) { if (pe._rxBox === tnS) rxBoxTell(pe); dropComputed(pe); textChanged(pe); }
       }
     }
     if (m.boxes && scrollers.length) clampScrolls();

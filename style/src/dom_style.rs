@@ -382,6 +382,10 @@ pub struct RxEl {
     pub byJs: bool,
     pub overCs: usize,
     pub overVal: Vec<i64>,
+    /// its border box in the last layout (B: told when its style needs
+    /// it), -1 not told
+    pub bw: f64,
+    pub bh: f64,
 }
 
 impl RxEl {
@@ -442,6 +446,8 @@ impl RxEl {
             svgFrom: Vec::new(),
             over: Vec::new(),
             overOn: false,
+            bw: -1.0,
+            bh: -1.0,
             overOnly: false,
             cs0: 0,
             byJs: false,
@@ -1318,6 +1324,19 @@ impl DomStyle {
                         let k = self.slotOf(num(f[1]));
                         self.rxEl(k);
                         self.rx[k].cv = f[2].to_string();
+                        self.rx[k].patchOk = false;
+                        self.rx[k].dirty = true;
+                        self.rx[k].overOnly = false;
+                        self.rxTick += 1;
+                        self.rxTouchUp(k);
+                    }
+                }
+                "B" => {
+                    if f.len() >= 4 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        self.rx[k].bw = parse_float(f[2]);
+                        self.rx[k].bh = parse_float(f[3]);
                         self.rx[k].patchOk = false;
                         self.rx[k].dirty = true;
                         self.rx[k].overOnly = false;
@@ -2640,6 +2659,15 @@ impl DomStyle {
             }
             i += 1;
         }
+        let tr = self.tree.text(out.get(self.tree.nTranslate));
+        if tr.contains('%') {
+            self.rxBoxOf(at);
+            if self.tree.boxOf(&mut out) {
+                self.tree.translatePct(&mut out, self.rxRootPx, self.rxVw, self.rxVh);
+            }
+        } else {
+            out.tr = String::new();
+        }
         // (another number when what its children take from it changed: what
         // is kept by the number of a parent's style is not theirs then)
         if below {
@@ -3161,16 +3189,13 @@ impl DomStyle {
         }
         let ps = self.rxPeStyle(hits, cs);
         if ps == 0 {
-            return "!style".to_string();
+            return if self.tree.why == "transform %" { "!transform %".to_string() } else { "!style".to_string() };
         }
         let c = self.tree.style(ps);
         let d = self.tree.text(c.get(self.tree.nDisplay));
         let content = self.tree.text(c.get(self.tree.nContent)).trim().to_string();
         if d == "none" || content.is_empty() || content == "none" || content == "normal" {
             return String::new();
-        }
-        if self.tree.text(c.get(self.tree.nTransform)).contains('%') {
-            return "!translate %".to_string();
         }
         let pieces = content_pieces(&content);
         let mut cts = counts(&pieces);
@@ -3554,6 +3579,7 @@ impl DomStyle {
         if !self.rxSpec(at, id, &mut spec) {
             return 0;
         }
+        self.rxBoxOf(at);
         if self.csHit != 0 {
             return self.csHit;
         }
@@ -3564,11 +3590,17 @@ impl DomStyle {
         }
         if root {
             self.rxRootPx = self.tree.styles[cs].fontPx;
-        } else {
+        } else if !self.tree.styles[cs].pct {
             let key = self.csKey.clone();
             self.csAt.insert(key, cs);
         }
         cs
+    }
+
+    fn rxBoxOf(&mut self, at: usize) {
+        let has = at < self.rx.len();
+        self.tree.boxW = if has { self.rx[at].bw } else { -1.0 };
+        self.tree.boxH = if has { self.rx[at].bh } else { -1.0 };
     }
 
     /// rxStyle for a hole: with its inline style and its hints, i
@@ -3644,7 +3676,7 @@ impl DomStyle {
             return true;
         }
         if self.tree.oneTransform(&c) == "%" {
-            self.tree.why = "translate %".to_string();
+            self.tree.why = "transform %".to_string();
             return false;
         }
         let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nMask, self.tree.nWebkitMask, self.tree.nAnimation, self.tree.nAnimationName];
@@ -5700,7 +5732,7 @@ impl DomStyle {
             let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
             let bs = if base != 0 { base.to_string() } else { String::new() };
             // (an animation webapi.js has not started: rxStarts)
-            let starts = if hk < self.rx.len() && self.rx[hk].why.starts_with("property animation") { "a" } else { "" };
+            let starts = if hk >= self.rx.len() { "" } else if self.rx[hk].why.starts_with("property animation") { "a" } else if needs_box(&self.rx[hk].why) { "b" } else { "" };
             if own != 0 {
                 let ia = if self.tree.styles[own].ia { "1" } else { "" };
                 holes.push_str(&format!("{},{},{},{},{},{}", hid, hcs, bs, own, ia, starts));
@@ -7422,6 +7454,11 @@ fn jsWhy(sel: &Sel) -> String {
         return " (state)".to_string();
     }
     String::new()
+}
+
+/// a hole that is one for its border box not being told (B)
+fn needs_box(why: &str) -> bool {
+    why == "transform %" || why == "::before transform %" || why == "::after transform %"
 }
 
 /// an inline value rxPatch takes: none that depends on more than the
