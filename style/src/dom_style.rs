@@ -56,8 +56,9 @@
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{Complex, CssParse, SelItem};
 use crate::dom_nodes::NodeTable;
-use crate::dom_tree::{flat_calc, is_nan, parse_float, parse_int, Cs, Ctx, DomTree};
+use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
+use crate::svg_text::{attr_in, current_color, escape_attr, escape_text, js_num2, only_px, put_own, svg_axis, svg_own_ratio, svg_paint, svg_painted, svg_used_size, view_box};
 use ranger::cell::RefCell;
 use rangerdom_json::{JsonNodes, JsonParser, JsonValue};
 use std::collections::HashMap;
@@ -336,6 +337,29 @@ pub struct RxEl {
     /// its ::before and ::after boxes as JSON ("" none)
     pub pb: String,
     pub pa: String,
+    /// more members of its node, as JSON (what it shows is not of its
+    /// style: a picture's pixels, "t" drawn as another tag)
+    pub more: String,
+    /// an SVG element's attributes, for its picture's markup
+    pub attrs: Vec<(String, String)>,
+    /// what it adds to its picture's markup (the outer <svg>: all of it)
+    pub svg: String,
+    /// an <svg> left to webapi.js: the styles elements in it had before
+    /// (rxBases), until it has drawn it
+    pub svgFrom: Vec<(i64, usize)>,
+    /// the values its running animations and transitions give it now
+    /// (name, value), over its style; overOn: webapi.js runs some
+    pub over: Vec<(usize, String)>,
+    pub overOn: bool,
+    /// nothing but those changed since it was styled
+    pub overOnly: bool,
+    /// its style without them, and the one made with them (its own, used
+    /// again each frame) and its values
+    pub cs0: usize,
+    /// webapi.js drew it last: the style its transitions go from is there
+    pub byJs: bool,
+    pub overCs: usize,
+    pub overVal: Vec<i64>,
 }
 
 impl RxEl {
@@ -378,6 +402,17 @@ impl RxEl {
             patched: Vec::new(),
             pb: String::new(),
             pa: String::new(),
+            more: String::new(),
+            attrs: Vec::new(),
+            svg: String::new(),
+            svgFrom: Vec::new(),
+            over: Vec::new(),
+            overOn: false,
+            overOnly: false,
+            cs0: 0,
+            byJs: false,
+            overCs: 0,
+            overVal: Vec::new(),
         }
     }
 }
@@ -579,6 +614,12 @@ pub struct DomStyle {
     pub ext: Rc<RefCell<JsonNodes>>,
     /// a node a hole's delta named that the host does not keep
     holeMiss: bool,
+    /// why the <svg> being drawn is webapi.js's ("" it is not), and the
+    /// styles elements in one had before, for their transitions
+    svgBad: String,
+    /// why the elements webapi.js was left with were, and how often (T)
+    holeWhy: HashMap<String, i64>,
+    rxBases: Vec<(i64, usize)>,
     jsonMemo: HashMap<String, Rc<RefCell<JsonValue>>>,
     rxHoles: Vec<(i64, usize)>,
     handleN: i64,
@@ -664,6 +705,9 @@ impl DomStyle {
             psMap: HashMap::new(),
             ext: Rc::new(RefCell::new(JsonNodes::new())),
             holeMiss: false,
+            svgBad: String::new(),
+            holeWhy: HashMap::new(),
+            rxBases: Vec::new(),
             jsonMemo: HashMap::new(),
             rxHoles: Vec::new(),
             handleN: 0,
@@ -958,7 +1002,11 @@ impl DomStyle {
                     out = "rsx1".to_string();
                 }
                 "T" => {
-                    out = format!("{{\"queries\":{},\"elements\":{},\"rules\":{},\"sets\":{},\"walks\":{},\"styles\":{}}}", self.queries, self.slot.len(), self.rs.borrow().rules.len(), self.sets.len(), self.walks, self.tree.styles.len());
+                    let mut hw = String::new();
+                    for (k, n) in self.holeWhy.iter() {
+                        hw.push_str(&format!("{}{}:{}", if hw.is_empty() { "" } else { "," }, JsonValue::quote(k), n));
+                    }
+                    out = format!("{{\"queries\":{},\"elements\":{},\"rules\":{},\"sets\":{},\"walks\":{},\"styles\":{},\"left\":{{{}}}}}", self.queries, self.slot.len(), self.rs.borrow().rules.len(), self.sets.len(), self.walks, self.tree.styles.len(), hw);
                 }
                 "N" => {
                     if f.len() >= 9 {
@@ -1147,6 +1195,17 @@ impl DomStyle {
                         }
                     }
                 }
+                "m" => {
+                    if f.len() >= 3 {
+                        self.rxOver(&f);
+                    }
+                }
+                "z" => {
+                    if f.len() >= 4 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                    }
+                }
                 "a" => {
                     if f.len() >= 3 {
                         let k = self.slotOf(num(f[1]));
@@ -1155,6 +1214,7 @@ impl DomStyle {
                             self.rx[k].ax = f[2].to_string();
                             self.rx[k].patchOk = false;
                             self.rx[k].dirty = true;
+                            self.rx[k].overOnly = false;
                             self.rxTick += 1;
                             self.rxTouchUp(k);
                         }
@@ -1416,6 +1476,7 @@ impl DomStyle {
         let mut guard = 0;
         while q != 0 && q < self.rx.len() && guard < 100000 {
             self.rx[q].dirty = true;
+            self.rx[q].overOnly = false;
             if n > 0 {
                 let t = self.rxUpOf(q);
                 if t != 0 {
@@ -1519,6 +1580,7 @@ impl DomStyle {
             return;
         }
         self.rx[k].dirty = true;
+        self.rx[k].overOnly = false;
         self.rxHasUp(k);
         let p = self.els[k].pslot;
         if p == 0 || p >= self.rx.len() || !self.rs.borrow().sib {
@@ -1577,12 +1639,24 @@ impl DomStyle {
             }
         }
         let inl = self.declsOf(f[3]);
+        let hint = if f.len() > 8 { self.declsOf(f[8]) } else { Vec::new() };
+        let low = f.len() > 9 && f[9] == "1";
+        let more = if f.len() > 10 { f[10].to_string() } else { String::new() };
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        if f.len() > 11 && !f[11].is_empty() {
+            for d in f[11].split('\u{3}') {
+                let p: Vec<&str> = d.split('\u{2}').collect();
+                if p.len() > 1 {
+                    attrs.push((p[0].to_string(), p[1].to_string()));
+                }
+            }
+        }
         // (told again as it was: only what is under it changed, its
         // holes webapi.js gives may have)
         self.rxTick += 1;
         let same = {
             let r = &self.rx[k];
-            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7]
+            r.told && r.kids == kids && r.inline == inl && r.a == f[4] && (f[5] == "?" || r.ax == f[5]) && r.sc == f[6] && r.flags == f[7] && r.hint == hint && r.low == low && r.more == more && r.attrs == attrs
         };
         let was = self.emptyOf(k);
         if !same {
@@ -1599,7 +1673,12 @@ impl DomStyle {
             }
             r.sc = f[6].to_string();
             r.flags = f[7].to_string();
+            r.hint = hint;
+            r.low = low;
+            r.more = more;
+            r.attrs = attrs;
             r.dirty = true;
+            r.overOnly = false;
             r.told = true;
             r.own = false;
         }
@@ -1625,7 +1704,85 @@ impl DomStyle {
                 self.rx[ks].touch = self.rxTick;
             }
         }
+        // (no m after it: nothing runs on it)
+        if self.rx[k].overOn && !(f.len() > 12 && f[12] == "1") {
+            self.rx[k].overOn = false;
+            self.rx[k].over = Vec::new();
+            self.rx[k].overOnly = false;
+            self.rx[k].dirty = true;
+            self.rx[k].overOnly = false;
+        }
         self.rxTouchUp(k);
+    }
+
+    /// m: what the running animations and transitions of an element give
+    /// it now (webapi.js runs them): name, value, 1 for a value it has none of
+    fn rxOver(&mut self, f: &Vec<&str>) {
+        let k = self.slotOf(num(f[1]));
+        self.rxEl(k);
+        let mut over: Vec<(usize, String)> = Vec::new();
+        if !f[2].is_empty() {
+            for d in f[2].split('\u{3}') {
+                let p: Vec<&str> = d.split('\u{2}').collect();
+                if p.len() > 1 {
+                    over.push((self.tree.name(p[0]), p[1].to_string()));
+                }
+            }
+        }
+        let r = &mut self.rx[k];
+        r.over = over;
+        r.overOnly = r.overOn && (!r.dirty || r.overOnly);
+        r.overOn = true;
+        r.dirty = true;
+        self.rxTick += 1;
+        self.rxTouchUp(k);
+    }
+
+    /// the style cs with the values its animations give it now, in the
+    /// element's own style (written over each frame: none of a value or a
+    /// style an animation went through is kept). What its children take
+    /// from it changed: they are styled again.
+    fn rxOverStyle(&mut self, at: usize, cs: usize) -> usize {
+        let over = self.rx[at].over.clone();
+        if over.is_empty() {
+            return cs;
+        }
+        let mut out = self.tree.style(cs).copy();
+        let mut below = self.rx[at].overCs == 0 || self.rx[at].cs != self.rx[at].overCs || self.rx[at].cs0 != cs;
+        let was = if self.rx[at].overCs != 0 { self.tree.style(self.rx[at].overCs) } else { Rc::new(Cs::new()) };
+        let mut i = 0;
+        while i < over.len() {
+            let n = over[i].0;
+            let t = over[i].1.clone();
+            let known = self.tree.known(&t);
+            let v = if known >= 0 {
+                known
+            } else if (n < self.tree.inherited.len() && self.tree.inherited[n]) || n == self.tree.nDisplay {
+                self.tree.value(&t)
+            } else {
+                while self.rx[at].overVal.len() <= i {
+                    let id = self.tree.ownValue();
+                    self.rx[at].overVal.push(id);
+                }
+                let id = self.rx[at].overVal[i];
+                self.tree.values[id as usize] = t;
+                id
+            };
+            out.set(n, v);
+            if (n < self.tree.inherited.len() && self.tree.inherited[n] && was.get(n) != v) || (n == self.tree.nDisplay && was.get(n) != v) {
+                below = true;
+            }
+            i += 1;
+        }
+        // (another number when what its children take from it changed: what
+        // is kept by the number of a parent's style is not theirs then)
+        if below {
+            self.rx[at].overCs = self.tree.ownStyle();
+        }
+        let id = self.rx[at].overCs;
+        out.own = true;
+        self.tree.styles[id] = Rc::new(out);
+        id
     }
 
     /// G: inline properties set on an element told before, and nothing
@@ -1686,6 +1843,7 @@ impl DomStyle {
             self.rx[k].a = f[3].to_string();
         }
         self.rx[k].dirty = true;
+        self.rx[k].overOnly = false;
         self.rxTick += 1;
         self.rxTouchUp(k);
     }
@@ -1721,8 +1879,10 @@ impl DomStyle {
         // with content it is made once the element's own style is, rxBox:
         // Tailwind's `*, ::before, ::after` rules reach every element's)
         let pes = ["before", "after", "first-letter", "first-line", "marker"];
+        // (P: a replaced element has no boxes of its own, nor an <svg>)
+        let noPe = self.one || self.rx[at].flags.contains('P') || !self.els[at].html;
         for pe in pes.iter() {
-            if self.one {
+            if noPe {
                 break;
             }
             if !self.rs.borrow().pes.contains_key(*pe) {
@@ -1783,7 +1943,11 @@ impl DomStyle {
         for &(n, v, p) in inl.iter() {
             key.push_str(&format!(";{},{}{}", n, v, if p { "!" } else { "" }));
         }
-        if self.one && !self.oneHint.is_empty() {
+        if !self.one {
+            self.oneHint = self.rx[at].hint.clone();
+            self.oneLow = self.rx[at].low;
+        }
+        if !self.oneHint.is_empty() {
             key.push_str(if self.oneLow { "<" } else { ">" });
             for &(n, v, _p) in self.oneHint.iter() {
                 key.push_str(&format!(";{},{}", n, v));
@@ -1817,7 +1981,7 @@ impl DomStyle {
         let mut imp: Vec<i64> = Vec::new();
         // (what attributes stand for: under the author's rules, an SVG
         // element's under all, as presentationalHints has it)
-        let mut hint = self.one && !self.oneHint.is_empty();
+        let mut hint = !self.oneHint.is_empty();
         if hint && self.oneLow {
             self.rxHints(spec);
             hint = false;
@@ -1881,10 +2045,11 @@ impl DomStyle {
             return String::new();
         }
         if self.els[at].parent == 0 || self.rx[at].flags.contains('L') {
-            return "!in a picture".to_string();
+            return String::new();
         }
         let mut spec = Cs::new();
         let none: Vec<(usize, i64, bool)> = Vec::new();
+        self.oneHint = Vec::new();
         self.rxDeclsOf(hits, &none, &mut spec);
         let ct = self.tree.text(spec.get(self.tree.nContent));
         let ct0 = ct.trim();
@@ -2084,7 +2249,7 @@ impl DomStyle {
 
     /// whether DomTree draws an element of computed style cs as webapi.js
     /// would (the parts of renderNode it does)
-    fn rxDrawable(&mut self, cs: usize) -> bool {
+    fn rxDrawable(&mut self, cs: usize, over: bool) -> bool {
         let c = self.tree.style(cs);
         let d = self.tree.text(c.get(self.tree.nDisplay));
         if !(d == "block" || d == "inline" || d == "inline-block" || d == "flex" || d == "inline-flex" || d == "grid" || d == "inline-grid" || d == "flow-root" || d == "list-item" || d == "-webkit-box" || d == "-webkit-inline-box" || d == "none") {
@@ -2111,8 +2276,12 @@ impl DomStyle {
             self.tree.why = "translate %".to_string();
             return false;
         }
-        let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nAnimation, self.tree.nAnimationName, self.tree.nMask, self.tree.nWebkitMask];
+        let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nMask, self.tree.nWebkitMask, self.tree.nAnimation, self.tree.nAnimationName];
         for &n in none_or_absent.iter() {
+            // (webapi.js told what its animations give it, m)
+            if over && (n == self.tree.nAnimation || n == self.tree.nAnimationName) {
+                continue;
+            }
             let v = c.get(n);
             if v >= 0 && self.tree.values[v as usize] != "none" {
                 self.tree.why = format!("property {}", self.tree.names[n]);
@@ -2146,10 +2315,16 @@ impl DomStyle {
         let again = force || self.rx[at].dirty || self.rx[at].pcs != pcs || self.rx[at].ep != self.rxEp || self.rx[at].state == 0;
         let samePcs = self.rx[at].pcs == pcs;
         let sameEp = self.rx[at].ep == self.rxEp;
+        let moved = self.rx[at].walked != self.rx[at].touch;
         self.rx[at].walked = self.rx[at].touch;
         self.rx[at].fresh = true;
         self.rx[at].complete = false;
         let mut cs = self.rx[at].cs;
+        // (an <svg> with something in it changed: tried again; not while
+        // webapi.js has yet to draw it, as a walk given up leaves it)
+        if !again && self.rx[at].why.starts_with("svg: ") && (self.rx[at].got || moved) {
+            self.rx[at].why = String::new();
+        }
         if again {
             self.rx[at].dirty = false;
             self.rx[at].pcs = pcs;
@@ -2158,11 +2333,14 @@ impl DomStyle {
             // (only inline values G set, under the same parent style and
             // rules: the last style with those values)
             let pc0 = self.rx[at].cs;
-            let canPatch = !force && self.rx[at].patchOk && !self.rx[at].patch.is_empty() && self.rx[at].state == 1 && pc0 != 0 && samePcs && sameEp && self.rx[at].pb.is_empty() && self.rx[at].pa.is_empty();
+            let canPatch = !force && !self.rx[at].overOn && self.rx[at].patchOk && !self.rx[at].patch.is_empty() && self.rx[at].state == 1 && pc0 != 0 && samePcs && sameEp && self.rx[at].pb.is_empty() && self.rx[at].pa.is_empty();
             let mut pcsx: usize = 0;
             if canPatch {
                 pcsx = self.rxPatch(at, pc0);
             }
+            // (only what its animations give it moved on: its own style holds)
+            let onlyOver = pcsx == 0 && !force && self.rx[at].overOnly && self.rx[at].cs0 != 0 && samePcs && sameEp && self.rx[at].state == 1 && self.rx[at].pb.is_empty() && self.rx[at].pa.is_empty();
+            self.rx[at].overOnly = false;
             self.rx[at].patched = Vec::new();
             if pcsx != 0 {
                 let ps = self.rx[at].patch.clone();
@@ -2172,7 +2350,12 @@ impl DomStyle {
             }
             self.rx[at].patch = Vec::new();
             self.rx[at].patchOk = true;
-            cs = if pcsx != 0 { pcsx } else if self.rx[at].told { self.rxStyle(at, id, pcs) } else { 0 };
+            cs = if pcsx != 0 { pcsx } else if onlyOver { self.rx[at].cs0 } else if self.rx[at].told { self.rxStyle(at, id, pcs) } else { 0 };
+            if onlyOver {
+                self.rxPe = String::new();
+                self.rxPb = Vec::new();
+                self.rxPa = Vec::new();
+            }
             // (one with a pseudo-element box: an inline is not told apart
             // from one holding a block)
             let mut pe = if pcsx != 0 { String::new() } else { self.rxPe.clone() };
@@ -2200,32 +2383,62 @@ impl DomStyle {
                 cs = 0;
             }
             self.rx[at].base = 0;
-            let drawn = self.rx[at].state == 1;
+            // (transitions run, and its own style changed: webapi.js finds
+            // what they go to now)
+            let was0 = self.rx[at].cs0;
+            let turned = cs != 0 && self.rxTurns(at, cs);
+            let from = if self.rx[at].byJs { 0 } else { was0 };
+            let over = self.rx[at].overOn && !turned;
+            let cs0 = cs;
+            if cs != 0 && over {
+                cs = self.rxOverStyle(at, cs);
+            }
+            self.rx[at].cs0 = cs0;
             self.rx[at].cs = cs;
             if cs == 0 {
                 let w = if self.rx[at].told { self.tree.why.clone() } else { "not described".to_string() };
                 self.rx[at].why = w;
-            } else if !self.rxDrawable(cs) {
+            } else if turned {
+                // (from one style to another: webapi.js runs the transitions
+                // from the one drawn here, base)
+                self.rx[at].why = "transition".to_string();
+                self.rx[at].base = from;
+            } else if !self.rxDrawable(cs, over) {
                 let w = self.tree.why.clone();
                 self.rx[at].why = w;
             } else if !pe.is_empty() && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) != "none" {
                 self.rx[at].why = pe;
-            } else if drawn && pc0 != 0 && pc0 != cs && self.tree.transits(cs) && self.tree.transitStarts(pc0, cs) {
-                // (from one style to another: webapi.js runs the transitions
-                // from the one drawn here, base)
-                self.rx[at].why = "transition".to_string();
-                self.rx[at].base = pc0;
+            }
+        }
+        let svgRoot = !self.els[at].html && self.els[at].tag == "svg";
+        if cs != 0 && svgRoot && self.rx[at].why.is_empty() && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) != "none" {
+            self.svgBad = String::new();
+            self.rxBases = Vec::new();
+            let t = self.rxSvg(at, cs, at);
+            if self.svgBad.is_empty() {
+                self.rx[at].svg = t;
+            } else {
+                // (tried again once something in it changed)
+                let w = self.svgBad.clone();
+                self.rx[at].why = format!("svg: {}", w);
+                self.rx[at].svgFrom = self.rxBases.clone();
+                self.rxByJs(at);
             }
         }
         if cs == 0 || !self.rx[at].why.is_empty() {
+            self.rx[at].byJs = true;
             self.rx[at].state = 3;
             self.rx[at].got = false;
             self.rxHoles.push((id, pcs));
+            if at == self.rxRootAt {
+                self.rxBases = self.rx[at].svgFrom.clone();
+            }
             return 3;
         }
         let c = self.tree.style(cs);
         if self.tree.text(c.get(self.tree.nDisplay)) == "none" {
             self.rx[at].state = 2;
+            self.rx[at].byJs = false;
             self.rx[at].complete = true;
             return 2;
         }
@@ -2233,13 +2446,15 @@ impl DomStyle {
         // under it styled first)
         if at == self.rxRootAt && self.tree.text(c.get(self.tree.nDisplay)) == "inline" {
             self.rx[at].fresh = true;
+            self.rx[at].byJs = true;
             self.rx[at].state = 3;
             self.rx[at].why = "inline root".to_string();
             self.rx[at].dirty = true;
+            self.rx[at].overOnly = false;
             return 3;
         }
         let kids = self.rx[at].kids.clone();
-        let leaf = self.rx[at].flags.contains('L');
+        let leaf = svgRoot || self.rx[at].flags.contains('L');
         // (a box of many children with virtual rows: webapi.js renders it,
         // none of them styled here first)
         // (O: webapi.js found its children all absolutely placed, which no
@@ -2253,9 +2468,11 @@ impl DomStyle {
                 }
             }
             if ne >= 32 {
+                self.rx[at].byJs = true;
                 self.rx[at].state = 3;
                 self.rx[at].why = "many children".to_string();
                 self.rx[at].dirty = true;
+                self.rx[at].overOnly = false;
                 self.rx[at].got = false;
                 self.rxHoles.push((id, pcs));
                 return 3;
@@ -2297,6 +2514,8 @@ impl DomStyle {
                         let hc = if self.els[ks].known && !self.rx[ks].opaque { self.rxHoleStyle(ks, kid, cs) } else { 0 };
                         let r = &mut self.rx[ks];
                         r.cs = hc;
+                        r.cs0 = hc;
+                        r.byJs = true;
                         r.pcs = cs;
                         r.ep = self.rxEp;
                         r.walked = r.touch;
@@ -2364,10 +2583,12 @@ impl DomStyle {
         }
         if !ok {
             self.rxHoles.truncate(holes0);
+            self.rx[at].byJs = true;
             self.rx[at].state = 3;
             self.rx[at].why = why;
             // (styled again next walk: its children's holes went with it)
             self.rx[at].dirty = true;
+            self.rx[at].overOnly = false;
             self.rx[at].got = false;
             self.rxHoles.push((id, pcs));
             return 3;
@@ -2410,7 +2631,221 @@ impl DomStyle {
         }
         self.rx[at].order = codes;
         self.rx[at].state = 1;
+        self.rx[at].byJs = false;
         1
+    }
+
+    /// webapi.js serializeSvg: the markup of the SVG element in slot at, of
+    /// style cs, in the picture of the outer <svg> in slot root, with the
+    /// paint the cascade gives each shape; "" what it does not draw. What
+    /// only webapi.js draws (its text, a pattern, a marker, a
+    /// preserveAspectRatio of its own) goes in svgBad (the first of it: the
+    /// rest is styled all the same, for its transitions later).
+    fn rxSvg(&mut self, at: usize, cs: usize, root: usize) -> String {
+        let outer = at == root;
+        let c = self.tree.style(cs);
+        if self.tree.text(c.get(self.tree.nDisplay)) == "none" {
+            return String::new();
+        }
+        let tag = self.els[at].tag.clone();
+        let attrs = self.rx[at].attrs.clone();
+        let fill = self.svgValue(&c, "fill");
+        if !outer && fill.starts_with("url(") && self.rx[root].flags.contains('p') {
+            self.svgNo("pattern");
+        }
+        if tag == "path" || tag == "line" || tag == "polyline" {
+            if self.svgValue(&c, "marker-start").contains("url(") || self.svgValue(&c, "marker-end").contains("url(") {
+                self.svgNo("marker");
+            }
+            for a in attrs.iter() {
+                if a.0.starts_with("marker-") && a.1.contains("url(") {
+                    self.svgNo("marker");
+                }
+            }
+        }
+        let mut color = self.tree.text(c.get(self.tree.nColor));
+        if color.is_empty() {
+            color = "rgb(0, 0, 0)".to_string();
+        }
+        let mut out = format!("<{}", tag);
+        let mut sized = false;
+        if outer && attr_in(&attrs, "viewBox") < 0 {
+            let w = svg_used_size(&self.svgValue(&c, "width"), &attrs, "width", 300.0);
+            let h = svg_used_size(&self.svgValue(&c, "height"), &attrs, "height", 150.0);
+            if !is_nan(w) && !is_nan(h) {
+                out.push_str(&format!(" width=\"{}\" height=\"{}\"", js_num(w), js_num(h)));
+                sized = true;
+            }
+        }
+        if outer && svg_own_ratio(&attrs) {
+            self.svgNo("preserveAspectRatio");
+        }
+        let paint = svg_paint(tag == "stop");
+        for a in attrs.iter() {
+            if a.0 == "class" || a.0 == "style" || svg_painted(&a.0) {
+                continue;
+            }
+            if sized && (a.0 == "width" || a.0 == "height") {
+                continue;
+            }
+            let mut v = a.1.clone();
+            let axis = if outer { 0 } else { svg_axis(&a.0) };
+            if axis != 0 && v.trim_end().ends_with('%') {
+                // (of the picture's own size, its viewBox)
+                let vb = view_box(&self.rx[root].attrs);
+                let tot = if vb.len() != 4 {
+                    self.svgNo("length in %");
+                    1.0
+                } else if axis == 1 { vb[2] } else if axis == 2 { vb[3] } else { ((vb[2] * vb[2] + vb[3] * vb[3]) / 2.0).sqrt() };
+                let pf = parse_float(&v);
+                v = js_num2((if is_nan(pf) { 0.0 } else { pf }) / 100.0 * tot);
+            }
+            out.push_str(&format!(" {}=\"{}\"", a.0, escape_attr(&current_color(&v, &color))));
+        }
+        for p in paint.iter() {
+            let mut v = self.svgValue(&c, p);
+            if v.is_empty() {
+                continue;
+            }
+            if v.to_lowercase() == "currentcolor" {
+                v = color.clone();
+            }
+            out.push_str(&format!(" {}=\"{}\"", p, escape_attr(&v)));
+        }
+        out.push('>');
+        let kids = self.rx[at].kids.clone();
+        for &code in kids.iter() {
+            let kid = code / 4;
+            if code % 4 == 1 {
+                if let Some(t) = self.texts.get(&kid) {
+                    out.push_str(&escape_text(t));
+                }
+                continue;
+            }
+            let ks = self.slotOf(kid);
+            let t = self.rxSvgKid(ks, kid, cs, root);
+            out.push_str(&t);
+        }
+        out.push_str(&format!("</{}>", tag));
+        out
+    }
+
+    fn svgNo(&mut self, why: &str) {
+        if self.svgBad.is_empty() {
+            self.svgBad = why.to_string();
+        }
+    }
+
+    /// (webapi.js draws the <svg> in slot at: what is in it too)
+    fn rxByJs(&mut self, at: usize) {
+        let kids = self.rx[at].kids.clone();
+        for &code in kids.iter() {
+            if code % 4 == 0 {
+                let ks = self.slotOf(code / 4);
+                self.rxEl(ks);
+                self.rx[ks].byJs = true;
+                self.rx[ks].state = 0;
+                self.rxByJs(ks);
+            }
+        }
+    }
+
+    /// whether the transitions of the element in slot at have to be looked
+    /// at, its own style going to cs: some run, or may start from the style
+    /// it was drawn with (webapi.js knows that one when it drew it)
+    fn rxTurns(&self, at: usize, cs: usize) -> bool {
+        let r = &self.rx[at];
+        let was = r.cs0;
+        if was == cs {
+            return false;
+        }
+        if r.byJs {
+            return self.tree.transits(cs) || !r.over.is_empty();
+        }
+        if r.state != 1 || was == 0 {
+            return false;
+        }
+        if !r.over.is_empty() && (self.tree.transits(cs) || self.tree.transits(was)) {
+            return true;
+        }
+        self.tree.transits(cs) && self.tree.transitStarts(was, cs)
+    }
+
+    fn svgValue(&mut self, c: &Rc<Cs>, n: &str) -> String {
+        let k = self.tree.name(n);
+        self.tree.text(c.get(k))
+    }
+
+    /// an element in an <svg>: its style, as rxA's, and its markup
+    fn rxSvgKid(&mut self, at: usize, id: i64, pcs: usize, root: usize) -> String {
+        self.rxEl(at);
+        if self.els[at].html {
+            self.svgNo("HTML in it");
+            return String::new();
+        }
+        let t = self.els[at].tag.clone();
+        if t == "title" || t == "desc" || t == "style" || t == "script" || t == "pattern" || t == "marker" {
+            return String::new();
+        }
+        if t == "text" {
+            self.svgNo("text");
+            return String::new();
+        }
+        if !self.rx[at].told {
+            self.svgNo("not described");
+            return String::new();
+        }
+        if self.rx[at].flags.contains('X') {
+            self.svgNo("running");
+        }
+        let same = {
+            let r = &self.rx[at];
+            !r.dirty && r.pcs == pcs && r.ep == self.rxEp && r.state == 1
+        };
+        if same && self.rx[at].walked == self.rx[at].touch {
+            return self.rx[at].svg.clone();
+        }
+        if !same {
+            let cs0 = self.rxStyle(at, id, pcs);
+            if cs0 == 0 {
+                let w = self.tree.why.clone();
+                self.svgNo(&w);
+                return String::new();
+            }
+            let over = self.rx[at].overOn;
+            if self.rxTurns(at, cs0) {
+                self.svgNo("transition");
+                if !self.rx[at].byJs {
+                    self.rxBases.push((id, self.rx[at].cs0));
+                }
+            }
+            for &n in [self.tree.nAnimation, self.tree.nAnimationName].iter() {
+                let v = self.tree.styles[cs0].get(n);
+                if !over && v >= 0 && self.tree.values[v as usize] != "none" {
+                    self.svgNo("animation");
+                }
+            }
+            let cs = if over { self.rxOverStyle(at, cs0) } else { cs0 };
+            let r = &mut self.rx[at];
+            r.cs0 = cs0;
+            r.cs = cs;
+            r.pcs = pcs;
+            r.ep = self.rxEp;
+            r.dirty = false;
+            r.overOnly = false;
+            r.patch = Vec::new();
+            r.patchOk = false;
+            r.why = String::new();
+        }
+        let cs = self.rx[at].cs;
+        let s = self.rxSvg(at, cs, root);
+        let r = &mut self.rx[at];
+        r.state = 1;
+        r.byJs = false;
+        r.complete = true;
+        r.walked = r.touch;
+        r.svg = s.clone();
+        s
     }
 
     /// a parent style as webapi.js names it: one it told (C), or below 0
@@ -2476,6 +2911,7 @@ impl DomStyle {
     fn markSent(&mut self, cs: usize) {
         let c = self.tree.styles[cs].clone();
         let mut n = c.copy();
+        n.own = c.own;
         n.sent = self.session;
         self.tree.styles[cs] = Rc::new(n);
     }
@@ -2533,6 +2969,7 @@ impl DomStyle {
             return;
         }
         self.rx[k].dirty = true;
+        self.rx[k].overOnly = false;
         self.rx[k].touch = self.rxTick;
         let kids = self.rx[k].kids.clone();
         for &code in kids.iter() {
@@ -2771,6 +3208,30 @@ impl DomStyle {
                 }
             }
         }
+        // (an <svg> with one side set takes the other from its viewBox,
+        // svgRatioSide)
+        if !self.els[at].html && self.els[at].tag == "svg" {
+            let nW = self.tree.name("width");
+            let nH = self.tree.name("height");
+            let wt = self.tree.text(c.get(nW));
+            let ht = self.tree.text(c.get(nH));
+            let wpx = only_px(&wt);
+            let hpx = only_px(&ht);
+            let vb = view_box(&self.rx[at].attrs);
+            if vb.len() == 4 && is_nan(wpx) != is_nan(hpx) {
+                if !is_nan(wpx) && (ht.is_empty() || ht == "auto") {
+                    put_own(&mut names, &mut vals, nH, format!("{}px", js_num2(wpx * vb[3] / vb[2])));
+                } else if !is_nan(hpx) && (wt.is_empty() || wt == "auto") {
+                    put_own(&mut names, &mut vals, nW, format!("{}px", js_num2(hpx * vb[2] / vb[3])));
+                }
+            }
+        }
+        // (a text field's width of its size in characters, renderNode)
+        let fi = self.rx[at].flags.find('I');
+        if fi.is_some() {
+            let size = parse_float(&self.rx[at].flags[fi.unwrap() + 1..]);
+            self.rxFieldWidth(&c, &p, hasP, size, &mut names, &mut vals);
+        }
         let mut extra: Vec<String> = Vec::new();
         let mut xv: Vec<String> = Vec::new();
         let mut bsi: i64 = -1;
@@ -2845,6 +3306,41 @@ impl DomStyle {
         }
         out.push('}');
         out
+    }
+
+    /// renderNode's width of a text field of `size` characters: with an
+    /// auto width, in a line; a percentage in a flex row as wide as its
+    /// content takes it for its least width
+    fn rxFieldWidth(&mut self, c: &Rc<Cs>, p: &Rc<Cs>, hasP: bool, size: f64, names: &mut Vec<usize>, vals: &mut Vec<String>) {
+        let w = self.svgValue(c, "width");
+        let pd = if hasP { self.tree.text(p.get(self.tree.nDisplay)) } else { String::new() };
+        let fg = pd.contains("flex") || pd.contains("grid");
+        let pos = self.tree.text(c.get(self.tree.nPosition));
+        let auto = w.is_empty() || w == "auto";
+        let line = auto && self.tree.text(c.get(self.tree.nDisplay)) == "inline-block" && (pos.is_empty() || pos == "static" || pos == "relative") && !fg;
+        let mut least = false;
+        if !line && w.ends_with('%') && (pd == "flex" || pd == "inline-flex") {
+            let pw = self.svgValue(p, "width");
+            let mw = self.svgValue(c, "min-width");
+            least = (pw.is_empty() || pw == "auto") && !self.svgValue(p, "flex-direction").contains("column") && (mw.is_empty() || mw == "auto");
+        }
+        if !line && !least {
+            return;
+        }
+        let fs0 = parse_float(&self.svgValue(c, "font-size"));
+        let fs = if is_nan(fs0) || fs0 == 0.0 { 13.333 } else { fs0 };
+        let mono = self.svgValue(c, "font-family").contains("monospace");
+        let mut fw = fs * (0.6 * size + (if mono { 0.75 } else { 1.275 }));
+        if self.svgValue(c, "box-sizing") == "border-box" {
+            for n in ["padding-left", "padding-right", "border-left-width", "border-right-width"].iter() {
+                let v = parse_float(&self.svgValue(c, n));
+                if !is_nan(v) {
+                    fw += v;
+                }
+            }
+        }
+        let n = self.tree.name(if line { "width" } else { "min-width" });
+        put_own(names, vals, n, format!("{}px", js_num2(fw)));
     }
 
     /// the id of html's first body child (0 none)
@@ -2954,6 +3450,7 @@ impl DomStyle {
             None => return,
         };
         self.rx[k].got = true;
+        self.rx[k].svgFrom = Vec::new();
         self.rx[k].complete = true;
         if self.rx[k].holeText == t && (self.rx[k].node.is_some() || t.is_empty()) {
             return;
@@ -3080,6 +3577,7 @@ impl DomStyle {
         let ia = self.tree.styles[cs].ia;
         let r = &self.rx[at];
         let own = format!("{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}", sText, r.a, r.ax, if ia { "1" } else { "" }, r.sc, self.els[at].tag);
+        let own = format!("{}\u{1}{}\u{1}{}", own, r.more, r.svg);
         let codes = r.order.clone();
         let mut kidNodes: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
         let pb = self.rx[at].pb.clone();
@@ -3141,6 +3639,7 @@ impl DomStyle {
                         }
                         self.rx[ks].holeBad = true;
                         self.rx[at].dirty = true;
+                        self.rx[at].overOnly = false;
                         all = false;
                     }
                     kidNodes.push(n);
@@ -3157,6 +3656,7 @@ impl DomStyle {
                     }
                     self.rx[ks].holeBad = true;
                     self.rx[at].dirty = true;
+                    self.rx[at].overOnly = false;
                     all = false;
                 }
                 kidNodes.push(n);
@@ -3194,7 +3694,7 @@ impl DomStyle {
         }
         let o = JsonValue::mkObj();
         o.borrow_mut().put("i", JsonValue::mkInt(id));
-        let tag = self.els[at].tag.clone();
+        let tag = if self.els[at].html { self.els[at].tag.clone() } else { format!("svg:{}", self.els[at].tag) };
         o.borrow_mut().put("t", JsonValue::mkStr(tag));
         let sv = match self.rxJson(&sText) {
             Some(v) => v,
@@ -3215,6 +3715,21 @@ impl DomStyle {
         let sc = self.rx[at].sc.clone();
         if let Some(scv) = self.rxJson(&sc) {
             o.borrow_mut().put("sc", scv);
+        }
+        if !self.rx[at].svg.is_empty() {
+            let sv = self.rx[at].svg.clone();
+            o.borrow_mut().put("svg", JsonValue::mkStr(sv));
+        }
+        if !self.rx[at].more.is_empty() {
+            let mp = JsonParser::parse(self.rx[at].more.clone());
+            let mv = mp.borrow_mut().value();
+            if mp.borrow().ok && mv.borrow().kind == 5 {
+                let ks = mv.borrow().keys.clone();
+                for mk in ks.iter() {
+                    let v = mv.borrow().get(mk);
+                    o.borrow_mut().put(mk, v);
+                }
+            }
         }
         if !kidNodes.is_empty() {
             let arr = JsonValue::mkArr();
@@ -3271,6 +3786,7 @@ impl DomStyle {
             return "-not described".to_string();
         }
         self.rxHoles = Vec::new();
+        self.rxBases = Vec::new();
         self.holeJson = HashMap::new();
         self.rxRootAt = at;
         let st = self.rxA(at, pcs, false);
@@ -3281,7 +3797,7 @@ impl DomStyle {
             if base != 0 {
                 return format!("-{}\u{1}{}\u{1}{}", w, base, self.tree.styleJson(base, self.session));
             }
-            return format!("-{}", w);
+            return format!("-{}{}", w, self.basesText());
         }
         if st == 2 {
             return "0".to_string();
@@ -3299,12 +3815,23 @@ impl DomStyle {
         let mut holes = String::new();
         let mut styles = String::new();
         let hl = self.rxHoles.clone();
+        self.rxBases = Vec::new();
         let mut sent: Vec<usize> = Vec::new();
         for &(hid, hcs) in hl.iter() {
             if !holes.is_empty() {
                 holes.push(';');
             }
             let hk = self.slotOf(hid);
+            let fr = self.rx[hk].svgFrom.clone();
+            for &b in fr.iter() {
+                self.rxBases.push(b);
+            }
+            let hw = if self.rx[hk].why.is_empty() || !self.rx[hk].told { format!("<{}>", self.els[hk].lower) } else { self.rx[hk].why.clone() };
+            let hn = match self.holeWhy.get(&hw) {
+                Some(&q) => q + 1,
+                None => 1,
+            };
+            self.holeWhy.insert(hw, hn);
             let base = if hk < self.rx.len() && self.rx[hk].why == "transition" { self.rx[hk].base } else { 0 };
             // (its own style under that parent, when it is known in full)
             let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
@@ -3329,10 +3856,23 @@ impl DomStyle {
             // (Rc: marked sent through a fresh copy)
             let c = self.tree.styles[s].clone();
             let mut n = c.copy();
+            n.own = c.own;
             n.sent = self.session;
             self.tree.styles[s] = Rc::new(n);
         }
-        format!("H\u{1}{}\u{1}{}", holes, styles)
+        format!("H\u{1}{}\u{1}{}{}", holes, styles, self.basesText())
+    }
+
+    /// the styles elements in an <svg> left to webapi.js had, as the end of
+    /// an answer: id, style, its JSON
+    fn basesText(&mut self) -> String {
+        let l = self.rxBases.clone();
+        let mut out = String::new();
+        for &(id, cs) in l.iter() {
+            out.push_str(if out.is_empty() { "\u{1}" } else { "\u{3}" });
+            out.push_str(&format!("{}\u{2}{}\u{2}{}", id, cs, self.tree.styleJson(cs, self.session)));
+        }
+        out
     }
 
     /// K: the walk's nodes from element id, the holes' JSON put in: its

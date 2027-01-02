@@ -17,6 +17,7 @@ mod dom_nodes;
 mod dom_style;
 mod dom_tree;
 mod html_parse;
+mod svg_text;
 
 pub use css_parse::CssParse;
 pub use dom_style::DomStyle;

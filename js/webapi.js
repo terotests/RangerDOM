@@ -9818,13 +9818,15 @@
   var rxHoleDelta = false;
   var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, b: 0, x: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(input|textarea|select|img|iframe|canvas|video|audio|object|embed|template|picture|source|table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th|slot|dialog|option|optgroup|frame|frameset|math)$/;
+  var RX_HOLE_TAGS = /^(canvas|table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th|slot|dialog|option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
-    if (e.namespaceURI !== HTML_NS || RX_HOLE_TAGS.test(e.localName) || e._sr || e._top || e._virt || e._tr || e._ab || e._anims || (e._waapi && e._waapi.length) || e.__s3d) return true;
-    // (presentational hints: buildSpec's, not the host's)
-    var at = e._attrs;
-    for (var i = 0; i < at.length; i++) if (HINT_ATTRS[at[i].name.toLowerCase()]) return true;
-    return false;
+    if (e._sr || e._top || e._virt) return true;
+    // (an <svg> is drawn whole, its markup from its elements' styles)
+    if (e.namespaceURI !== HTML_NS) { if (e.namespaceURI !== SVG_NS || (e.localName !== 'svg' && !e.ownerSVGElement)) return true; }
+    else if (RX_HOLE_TAGS.test(e.localName)) return true;
+    // (running animations: told as the values they give it, once webapi.js
+    // has its style to run them from)
+    return rxRunning(e) && rxRuns(e) === null;
   }
   // rules' declarations as buildSpec puts them (expanded), for the host:
   // name, value, important, and whether it takes the name away
@@ -9906,7 +9908,8 @@
   function rxCsOf(n, json) {
     if (rxCsH !== rsxHostN) { rxCs = new Map(); rxVars = new Map(); rxCsH = rsxHostN; }
     var o = rxCs.get(n);
-    if (o) return o;
+    // (sent again: a style written over, an animated element's own)
+    if (o && (json === undefined || json.slice(0, 7) !== '{"o":1,')) return o;
     if (json === undefined) return null;
     var j = JSON.parse(json);
     var vs = rxNoVars;
@@ -10000,17 +10003,46 @@
     if (k._rxB >= 0) k._rxB = -1;
     rsxOps.push('i\u0001' + k.__id + '\u0001' + rxInlineOf(k) + '\u0001' + rxHintOf(k, html) + '\u0001' + (svg ? '1' : ''));
   }
-  // renderNode's attributes of an element the host renders
-  function rxAttrs(n) {
-    var a = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
-      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
+  // what the host is told of an element it renders besides its children
+  // and its inline style: its attributes as renderNode has them (a), what
+  // those stand for (hint), more members of its node (more), an SVG
+  // element's attributes (at), and flags: L its children are not rendered,
+  // P no ::before or ::after, I a text field's size, p an <svg> with a
+  // pattern
+  var RX_LEAF = /^(input|textarea|select|img|br|hr|iframe|video|audio)$/;
+  function rxAttrs(n) { var a = nodeAttrs(n); return a ? JSON.stringify(a) : ''; }
+  function rxFacts(n) {
+    var html = n.namespaceURI === HTML_NS, l = n.localName, f = '', more = '', at = '', a = n.ownerSVGElement ? null : nodeAttrs(n);
+    if (html) {
+      var o = { t: l }, pic = nodePicture(n, o, a);
+      if (pic && o.a) a = o.a;
+      delete o.a;
+      if (o.t === l) delete o.t;
+      for (var k in o) { more = JSON.stringify(o); break; }
+      if (pic || l === 'textarea' || l === 'select' || l === 'template') f += 'L';
+      if (pic || RX_LEAF.test(l)) f += 'P';
+      if (l === 'input' && /^(text|search|tel|url|email|password|number)$/.test(n.type)) { var z = parseInt(n.getAttribute('size'), 10); f += 'I' + (z > 0 ? z : 20); }
+    } else {
+      for (var i = 0; i < n._attrs.length; i++) at += (at ? '\u0003' : '') + rsxClean(n._attrs[i].name) + '\u0002' + rsxClean(n._attrs[i]._v);
+      if (l === 'svg' && !n.ownerSVGElement && n.querySelector('pattern')) f += 'p';
     }
-    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
-    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
-    return a ? JSON.stringify(a) : '';
+    return { a: a ? JSON.stringify(a) : '', f: f, more: more, at: at, hint: rxHintOf(n, html), low: html ? '' : '1' };
   }
+  // the values e's running animations and transitions give it now (m's
+  // form), '' for none of them; null when they are not to be had without
+  // styling e anew: it is webapi.js's then, which styles it
+  function rxRuns(e) {
+    var ab = e._ab, pel = e.parentNode && e.parentNode.nodeType === 1 ? e.parentNode : null;
+    if (!ab || ab.gen !== styleGen || computedCache.gen !== styleGen || treePending.size || !pel || computedCache.map[pel.__id] !== ab.parent) return null;
+    var c = computedCache.map[e.__id];
+    if (c ? c !== ab.out : !e._abKeep) return null;
+    c = computedOf(e);
+    if (e._ab !== ab || c !== ab.out || !c._dfrom || c._dfrom.base !== ab.base) return e._ab ? null : '';
+    var out = '';
+    for (var k in c._dfrom.keys) if (typeof c[k] === 'string') out += (out ? '\u0003' : '') + rsxClean(k) + '\u0002' + rsxClean(c[k]);
+    return out;
+  }
+  function rxRunning(e) { return !!(e._tr || e._ab || e._anims || (e._waapi && e._waapi.length)); }
   // what changed under e since the host was told (B, X), e and all under
   // it that changed (_rv, as renderJson keeps its JSON by); its element
   // children noted for the holes
@@ -10045,11 +10077,18 @@
       }
     }
     rsxDescribe(e);
+    var fx = rxFacts(e), svg = e.namespaceURI !== HTML_NS, leaf = fx.f.indexOf('L') >= 0, run = '';
+    if (rxRunning(e)) {
+      run = rxRuns(e);
+      // (in an <svg>: the whole of it is webapi.js's then)
+      if (run === null) { run = ''; fx.f += 'X'; }
+      rxRunL.push(e.__id, run);
+    }
     var src = flatKids(e), kids = '', walk = null;
     // (a box of many with virtual rows: the host renders none of it, see
     // rxA; its children are not told)
     var many = false;
-    if (virtOn && src.length >= 32) { var ne = 0; for (var m = 0; m < src.length; m++) if (src[m].nodeType === 1) ne++; many = ne >= 32; }
+    if (virtOn && !svg && !leaf && src.length >= 32) { var ne = 0; for (var m = 0; m < src.length; m++) if (src[m].nodeType === 1) ne++; many = ne >= 32; }
     // (a box whose children are all absolutely placed has no virtual rows,
     // virtWindow: its children are told, and the host checks that they
     // still are, O)
@@ -10067,7 +10106,8 @@
         if (kids) kids += ',';
         // (the holes by number, for the host's list of them: only those, as
         // anything kept here stays in the page's heap and its snapshot)
-        if (rxHole(k)) { kids += (k._sr ? 'H' : 'h') + k.__id; rsxDescribe(k); if (rsxRs._rxHas) rsxUnder(k); rxTellHole(k); rxEls.set(k.__id, k); }
+        if (leaf) { kids += 'h' + k.__id; rsxDescribe(k); if (rsxRs._rxHas) rsxUnder(k); }
+        else if (svg ? k.namespaceURI === HTML_NS : rxHole(k)) { kids += (k._sr ? 'H' : 'h') + k.__id; rsxDescribe(k); if (rsxRs._rxHas) rsxUnder(k); rxTellHole(k); rxEls.set(k.__id, k); }
         else { kids += 'e' + k.__id; if (!many) (walk || (walk = [])).push(k); }
       }
     }
@@ -10076,13 +10116,14 @@
     // a name from its content asks for the styles in it, which the host can
     // tell once it knows them)
     rxAxLate.push(e);
-    rsxOps.push('B\u0001' + e.__id + '\u0001' + kids + '\u0001' + inl + '\u0001' + rsxClean(rxAttrs(e)) + '\u0001?\u0001' + (e.scrollTop || e.scrollLeft ? '[' + e.scrollLeft + ',' + e.scrollTop + ']' : '') + '\u0001' + (outKids ? 'O' : ''));
+    rsxOps.push('B\u0001' + e.__id + '\u0001' + kids + '\u0001' + inl + '\u0001' + rsxClean(fx.a) + '\u0001?\u0001' + (e.scrollTop || e.scrollLeft ? '[' + e.scrollLeft + ',' + e.scrollTop + ']' : '') + '\u0001' + (outKids ? 'O' : '') + fx.f + '\u0001' + fx.hint + '\u0001' + fx.low + '\u0001' + rsxClean(fx.more) + '\u0001' + fx.at + '\u0001' + (rxRunL.length ? '1' : ''));
+    if (rxRunL.length) { rsxOps.push('m\u0001' + rxRunL[0] + '\u0001' + rxRunL[1]); rxRunL.length = 0; }
     rxN.b++;
     e._rxB = textStamp;
     if (sc !== '0,0' || e._rxBS !== undefined) e._rxBS = sc;
     if (walk) for (var w = 0; w < walk.length; w++) rxTell(walk[w]);
   }
-  var rxAxLate = [];
+  var rxAxLate = [], rxRunL = [];
   function rxTellAx() {
     var l = rxAxLate;
     rxAxLate = [];
@@ -10140,6 +10181,7 @@
       if (tb) { n._trBase = tb; delete computedCache.map[n.__id]; }
       ans = tf[0];
     }
+    if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
     if (ans === '0') { rxN.rx++; return ''; }
     var f = ans.split('\u0001'), h;
@@ -10150,6 +10192,7 @@
       rxFindAll(n, hl);
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
+      if (f[3]) rxBasesTake(n, f[3]);
       for (var i = 0; i < hl.length; i++) {
         var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
@@ -10192,6 +10235,15 @@
     rxN.rx++;
     rxUsed = true;
     return '{"rx":' + h + '}';
+  }
+  // (elements in an <svg> under n that were drawn with other styles before:
+  // their transitions go from those)
+  function rxBasesTake(n, t) {
+    t.split('\u0003').forEach(function (x) {
+      var p = x.split('\u0002'), tb = rxCsOf(+p[1], p[2]), el = null;
+      if (tb) eachElement(n, function (e) { if (e.__id === +p[0]) el = e; });
+      if (el && el._rxTB !== tb) { el._rxTB = el._trBase = tb; delete computedCache.map[el.__id]; }
+    });
   }
   // (the holes of an answer the list does not have, boxes the host could
   // not draw: found in one walk of what is under n)
@@ -12855,6 +12907,81 @@
     }
     return true;
   }
+  // the attributes and the state of a control that n's node carries (a),
+  // null for none
+  function nodeAttrs(n) {
+    var a = null;
+    for (var i = 0; i < n._attrs.length; i++) {
+      var an = n._attrs[i].name;
+      // (data-expected-* and data-offset-*: WPT check-layout's answers, which
+      // css-layout.mjs checks a page Chromium cannot lay out against)
+      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
+    }
+    if (n.localName === 'input' || n.localName === 'textarea' || n.localName === 'select') {
+      if (!a) a = {};
+      a.value = n.localName === 'select' ? (n.selectedOptions[0] ? n.selectedOptions[0].text : '') : n.type === 'password' ? n.value.replace(/./g, '\u2022') : n.value;
+      if (n.type === 'checkbox' || n.type === 'radio') a.checked = n.checked;
+      if (n.disabled) a.disabled = true;
+      // the text before the caret, and before each end of the selection,
+      // where the host draws them (prefixes: the host counts its own units)
+      // what Chromium shows for the types it draws itself (en-US): a
+      // date's own format, a range's thumb, a file's button text, a
+      // list box's options
+      if (n.localName === 'input') {
+        var ity = n.type;
+        if (ity === 'range') { var rgb0 = rangeBounds(n); a.rf = rgb0[1] > rgb0[0] ? (parseFloat(n.value) - rgb0[0]) / (rgb0[1] - rgb0[0]) : 0; }
+        else if (/^(date|time|datetime-local|month|week)$/.test(ity)) { a.value = dateShown(ity, n.value); a.picker = ity === 'time' ? 'clock' : 'calendar'; if (!n.value) { a.placeholder = a.value; a.value = ''; } }
+        else if (ity === 'file') { var fl0 = n._files || []; a.value = fl0.length ? (fl0.length === 1 ? fl0[0].name : fl0.length + ' files') : 'No file chosen'; }
+      }
+      if (n.localName === 'select' && (n.multiple || n.size > 1)) a.opts = n.options.map(function (o) { return [o.text, o.selected ? 1 : 0]; });
+      if (doc && doc._active === n && isTextControl(n) && !/^(date|time|datetime-local|month|week)$/.test(n.type) && !(n.readOnly && n._ss === n._se)) {
+        var ss = Math.min(n._ss, a.value.length), se = Math.min(n._se, a.value.length);
+        a.caret = a.value.slice(0, n._sd === 'backward' ? ss : se);
+        if (ss < se) a.sel = [a.value.slice(0, ss), a.value.slice(0, se)];
+      }
+    }
+    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
+    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
+    return a;
+  }
+  // what a picture shows, in its node o (a: its attributes): the URL of one
+  // an <object>, an <embed> or a <picture> gives, null otherwise
+  function nodePicture(n, o, a) {
+    if (!PICTURE_TAGS.test(n.localName)) return null;
+    // a picture an <object> or <embed> shows, or an <img>'s <picture>
+    // source: drawn as an <img> (the fallback content is not)
+    var picUrl = null;
+    if ((n.localName === 'object' || n.localName === 'embed') && n.namespaceURI === HTML_NS) {
+      var du = n.getAttribute(n.localName === 'object' ? 'data' : 'src');
+      if (du && /^data:image\//i.test(du.trim())) picUrl = du.trim();
+    }
+    if (n.localName === 'img' && (!a || !a.src) && n.parentNode && n.parentNode.localName === 'picture') {
+      for (var pi = 0; pi < n.parentNode._c.length && !picUrl; pi++) {
+        var ps = n.parentNode._c[pi];
+        if (ps === n) break;
+        if (ps.nodeType !== 1 || ps.localName !== 'source') continue;
+        var sset = (ps.getAttribute('srcset') || '').trim().split(/\s*,\s+|\s+/)[0];
+        if (sset && /^data:image\//i.test(sset)) picUrl = sset;
+      }
+    }
+    if (picUrl) { if (!a) a = o.a = {}; a.src = picUrl; o.t = 'img'; }
+    var isImg = o.t === 'img';
+    if (isImg && a && a.src) a.src = resolveURL(a.src);
+    // an SVG picture as a data: URL: its shapes' lengths in % of the
+    // viewBox (else the root's size), which the host's SVG parser does not
+    // resolve
+    if (isImg && a && typeof a.src === 'string' && /^data:image\/svg\+xml/i.test(a.src)) a.src = svgUrlPercents(a.src);
+    // a PNG in a data: URL (mfiles:three's frames) is drawn as a canvas's
+    // pixels are: the picture goes in "png", the window decodes it once
+    if (isImg && a && typeof a.src === 'string' && a.src.indexOf('data:image/png;base64,') === 0) { o.png = a.src; a.src = 'data:image/png;base64,'; }
+    // a .tsx document's <scene3d> the window's page draws on the GPU
+    // (desktop/uix/js/tsx.js): the scene's JSON (a string, so a frame's
+    // change goes as splices), the size it is drawn at, its textures (the
+    // same list from frame to frame, so not sent again)
+    if (isImg && n.__s3d) { o.s3d = n.__s3d.j; o.s3w = n.__s3d.w; o.s3h = n.__s3d.h; o.s3t = n.__s3d.t; }
+    return picUrl;
+  }
+  var PICTURE_TAGS = /^(img|object|embed)$/;
   function renderNode(n, parentStyle, asJson) {
     if (n.nodeType === 3) {
       if (!n._data) return null;
@@ -12970,38 +13097,7 @@
       s['min-width'] = (Math.round(fw2 * 100) / 100) + 'px';
       sMod = true;
     }
-    var a = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
-      // (data-expected-* and data-offset-*: WPT check-layout's answers, which
-      // css-layout.mjs checks a page Chromium cannot lay out against)
-      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
-    }
-    if (n.localName === 'input' || n.localName === 'textarea' || n.localName === 'select') {
-      if (!a) a = {};
-      a.value = n.localName === 'select' ? (n.selectedOptions[0] ? n.selectedOptions[0].text : '') : n.type === 'password' ? n.value.replace(/./g, '\u2022') : n.value;
-      if (n.type === 'checkbox' || n.type === 'radio') a.checked = n.checked;
-      if (n.disabled) a.disabled = true;
-      // the text before the caret, and before each end of the selection,
-      // where the host draws them (prefixes: the host counts its own units)
-      // what Chromium shows for the types it draws itself (en-US): a
-      // date's own format, a range's thumb, a file's button text, a
-      // list box's options
-      if (n.localName === 'input') {
-        var ity = n.type;
-        if (ity === 'range') { var rgb0 = rangeBounds(n); a.rf = rgb0[1] > rgb0[0] ? (parseFloat(n.value) - rgb0[0]) / (rgb0[1] - rgb0[0]) : 0; }
-        else if (/^(date|time|datetime-local|month|week)$/.test(ity)) { a.value = dateShown(ity, n.value); a.picker = ity === 'time' ? 'clock' : 'calendar'; if (!n.value) { a.placeholder = a.value; a.value = ''; } }
-        else if (ity === 'file') { var fl0 = n._files || []; a.value = fl0.length ? (fl0.length === 1 ? fl0[0].name : fl0.length + ' files') : 'No file chosen'; }
-      }
-      if (n.localName === 'select' && (n.multiple || n.size > 1)) a.opts = n.options.map(function (o) { return [o.text, o.selected ? 1 : 0]; });
-      if (doc && doc._active === n && isTextControl(n) && !/^(date|time|datetime-local|month|week)$/.test(n.type) && !(n.readOnly && n._ss === n._se)) {
-        var ss = Math.min(n._ss, a.value.length), se = Math.min(n._se, a.value.length);
-        a.caret = a.value.slice(0, n._sd === 'backward' ? ss : se);
-        if (ss < se) a.sel = [a.value.slice(0, ss), a.value.slice(0, se)];
-      }
-    }
-    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
-    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
+    var a = nodeAttrs(n);
     // (a cell over collapsed columns spans only the others; one wholly
     // in them is dropped above)
     if (cs.display === 'table-cell' && n._colCut) { if (!a) a = {}; a.colspan = String(n._colCut); }
@@ -13017,37 +13113,7 @@
       svgTexts(n, o);
       return o;
     }
-    // a picture an <object> or <embed> shows, or an <img>'s <picture>
-    // source: drawn as an <img> (the fallback content is not)
-    var picUrl = null;
-    if ((n.localName === 'object' || n.localName === 'embed') && n.namespaceURI === HTML_NS) {
-      var du = n.getAttribute(n.localName === 'object' ? 'data' : 'src');
-      if (du && /^data:image\//i.test(du.trim())) picUrl = du.trim();
-    }
-    if (n.localName === 'img' && (!a || !a.src) && n.parentNode && n.parentNode.localName === 'picture') {
-      for (var pi = 0; pi < n.parentNode._c.length && !picUrl; pi++) {
-        var ps = n.parentNode._c[pi];
-        if (ps === n) break;
-        if (ps.nodeType !== 1 || ps.localName !== 'source') continue;
-        var sset = (ps.getAttribute('srcset') || '').trim().split(/\s*,\s+|\s+/)[0];
-        if (sset && /^data:image\//i.test(sset)) picUrl = sset;
-      }
-    }
-    if (picUrl) { if (!a) a = {}; a.src = picUrl; o.t = 'img'; }
-    var isImg = o.t === 'img';
-    if (isImg && a && a.src) a.src = resolveURL(a.src);
-    // an SVG picture as a data: URL: its shapes' lengths in % of the
-    // viewBox (else the root's size), which the host's SVG parser does not
-    // resolve
-    if (isImg && a && typeof a.src === 'string' && /^data:image\/svg\+xml/i.test(a.src)) a.src = svgUrlPercents(a.src);
-    // a PNG in a data: URL (mfiles:three's frames) is drawn as a canvas's
-    // pixels are: the picture goes in "png", the window decodes it once
-    if (isImg && a && typeof a.src === 'string' && a.src.indexOf('data:image/png;base64,') === 0) { o.png = a.src; a.src = 'data:image/png;base64,'; }
-    // a .tsx document's <scene3d> the window's page draws on the GPU
-    // (desktop/uix/js/tsx.js): the scene's JSON (a string, so a frame's
-    // change goes as splices), the size it is drawn at, its textures (the
-    // same list from frame to frame, so not sent again)
-    if (isImg && n.__s3d) { o.s3d = n.__s3d.j; o.s3w = n.__s3d.w; o.s3h = n.__s3d.h; o.s3t = n.__s3d.t; }
+    var picUrl = nodePicture(n, o, a);
     var kids = [];
     var src = n.localName === 'template' || picUrl ? [] : flatKids(n);
     if (/^(input|textarea|select|img|br|hr|iframe|canvas|video|audio|svg:?)$/.test(n.localName) && n.namespaceURI === HTML_NS) src = n.localName === 'select' ? [] : src;
@@ -17688,6 +17754,7 @@
     },
     // computed styles and render nodes in Rust (RX, needs rsx on);
     // rxCheck(true) renders each frame again without it and compares,
+    // rxCheck(1) from the next frame on, what is styled kept;
     // rxCheck() gives what differed and the counts
     rx: function (on) {
       if (on === undefined) return rxOn;
@@ -17708,7 +17775,7 @@
     // (the selectors DomStyle leaves to webapi.js for el)
     rxLeft: function (el) { var q = rsxOn ? rsxQuery(el, scopeRuleSet(doc, null), '') : null; return q ? q.check.map(function (w) { return w.r.sel.text || JSON.stringify(w.r.sel).slice(0, 120); }) : null; },
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },
-    rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
+    rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on === true) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
     // a sheet's text read by the host (CssParse): on when the host answers;
     // rcssCheck(true) reads each sheet in webapi.js too, rcssCheck() gives
     // where the two differed and the counts
