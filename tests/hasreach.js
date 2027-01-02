@@ -38,5 +38,9 @@
   // an element with the class a :root:has() looks for
   var z = document.createElement('i'); z.className = 'zz'; document.body.appendChild(z);
   o.push(getComputedStyle($('ex')).color, same());
+  // Tailwind's group-has-*: the :has() above the subject in an :is() of the
+  // subject's own compound
+  $('gu').className = 'on';
+  o.push(getComputedStyle($('gi')).color, same());
   return o.join(',');
 })()

@@ -19,7 +19,12 @@
 ; and reads back what changed: `changed` and `snapshot` (the document as
 ; HTML, every element with data-rd="<id>", the id `input` targets take),
 ; `messages` (what the page asked of the host, JSON: open a URL, fetch one,
-; console lines, errors) and `dueIn` (when to tick next).
+; console lines, errors) and `dueIn` (when to tick next). A host that only
+; wants the finished page calls `settle` in place of waiting and ticking.
+;
+; What a realm costs before it has a page can be paid ahead: `setup` runs
+; its scripts, `saved` gives the result as text and `restore` makes another
+; realm from it.
 ;
 ; The realm itself reaches nothing: no network, no files, no windows. What
 ; the page asks for comes out as messages, and the host decides.
@@ -36,6 +41,8 @@ class DomRealm {
     def failed:int 0
     def errors:[string]
     def started:boolean false
+    ; the realm's own scripts have run (setup, restore)
+    def prepared:boolean false
     ; the inline scripts runInline ran (their element ids): runScripts
     ; leaves them out
     def ranEarly:[string]
@@ -110,17 +117,54 @@ class DomRealm {
         this.open(html url width height)
     }
 
-    ; The realm's own scripts, before any page is in it. A host that answers
-    ; __hostSync sets its function and turns on what it reads for the page
-    ; (`__webdom.rhtml(true)`, rcss, rsx) between setup and open.
+    ; The realm's own scripts, before any page is in it: most of what a new
+    ; realm costs (webapi.js is 1 MB of text). A host may run it ahead of
+    ; time, or restore a realm where it has run; it runs once. A host that
+    ; answers __hostSync sets its function and turns on what it reads for
+    ; the page (`__webdom.rhtml(true)`, rcss, rsx) between setup and open.
     fn setup:void () {
+        if prepared {
+            return
+        }
         this.exec((DomScripts.prelude()))
         this.exec((DomScripts.webapi()))
         this.exec((DomScripts.host()))
+        prepared = true
+    }
+
+    ; The realm after `setup` as text, for `restore`; "" once it has a page, so
+    ; that no page's state goes into another's realm.
+    fn saved:string () {
+        if (started || (prepared == false)) {
+            return ""
+        }
+        return (engine.snapshot())
+    }
+
+    ; This realm prepared from the text another one's `saved` gave, in a
+    ; fraction of the time `setup` takes. False, and the realm as new,
+    ; when the text is not one this build of the engine reads. The engine
+    ; is a new one: what the host sets on it (vm.regs, its __hostSync
+    ; function) is set after this.
+    fn restore:boolean (text:string) {
+        if (started || ((strlen text) == 0)) {
+            return false
+        }
+        engine = (Engine.from_snapshot(text))
+        if ((strlen engine.error) > 0) {
+            engine = (Engine.new_())
+            prepared = false
+            return false
+        }
+        prepared = true
+        return true
     }
 
     ; The page, after setup.
     fn open:void (html:string url:string width:double height:double) {
+        ; (the page's clock, performance.now, starts with the page, not when
+        ; the realm was made ready)
+        this.exec("__resume()")
         ; (the markup set as a global string, not quoted into a script: the
         ; lexer took 170 ms of yle.fi's 540 KB)
         engine.set_string("__rdHtml" html)
@@ -231,6 +275,43 @@ class DomRealm {
             return 0
         }
         return (to_int (unwrap d))
+    }
+
+    ; The page's own work run to its end without waiting for its timers: the
+    ; clock jumps to the next one that is due, again and again, and Date
+    ; with it (webapi.js __calm). For a host nobody watches and with no
+    ; answer on its way to the page. True when the page is done: it has not
+    ; changed, and will not, for `quiet` ms of its time (a place that
+    ; changes for ever does not count). False when the host has to go on
+    ; first: messages to answer, or the page to lay out.
+    fn settle:boolean (quiet:double) {
+        def spent:double 0.0
+        while true {
+            def next:double (this.calm(quiet spent))
+            if (next < 0.0) {
+                return (next > -1.5)
+            }
+            spent = (spent + next)
+            engine.vm.clock_ahead = (engine.vm.clock_ahead + next)
+            this.tick(next)
+        }
+        return false
+    }
+
+    ; Whether the page is done as it is now (after a render, which starts
+    ; the transitions of what changed).
+    fn settled:boolean (quiet:double) {
+        def next:double (this.calm(quiet -1.0))
+        return ((next < 0.0) && (next > -1.5))
+    }
+
+    fn calm:double (quiet:double spent:double) {
+        def r:string (this.value(("__calm(" + (to_string quiet) + ", " + (to_string spent) + ")")))
+        def d@(optional):double (str2double r)
+        if (null? d) {
+            return -2.0
+        }
+        return (unwrap d)
     }
 
     ; ms until a timer is due, -1 when none is waiting.

@@ -472,7 +472,8 @@ impl DomPaint {
     /// written over its style and "sa" as its style attribute, its
     /// children and everything else M's, under the number N. A box whose
     /// transform or opacity alone changed is sent as these few bytes, not
-    /// its whole render.
+    /// its whole render. Any other member of the delta ("c", put together
+    /// by DomPage, "a", "sc"...) is written over M's.
     pub fn patchedNode(base: &Rc<RefCell<JsonValue>>, d: &Rc<RefCell<JsonValue>>) -> Rc<RefCell<JsonValue>> {
         let out: Rc<RefCell<JsonValue>> = DomPaint::copyObj(base);
         out.borrow_mut().put("n", d.borrow().get("n"));
@@ -491,6 +492,15 @@ impl DomPaint {
             let at: Rc<RefCell<JsonValue>> = DomPaint::copyObj(&base.borrow().get("a"));
             at.borrow_mut().put("style", d.borrow().get("sa"));
             out.borrow_mut().put("a", at);
+        }
+        let dn: i64 = d.borrow().keys.len() as i64;
+        for i in 0..dn {
+            let k: String = d.borrow().keys[i as usize].clone();
+            if k == "n" || k == "m" || k == "ps" || k == "sa" {
+                continue;
+            }
+            let v: Rc<RefCell<JsonValue>> = d.borrow().items[i as usize].clone();
+            out.borrow_mut().put(&k, v);
         }
         out
     }

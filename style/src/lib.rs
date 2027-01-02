@@ -11,10 +11,15 @@
 
 #![allow(non_snake_case)]
 
+mod box_kids;
+mod box_text;
+mod css_keep;
 mod css_parse;
+mod dom_nodes;
 mod dom_style;
 mod dom_tree;
 mod html_parse;
+mod svg_text;
 
 pub use css_parse::CssParse;
 pub use dom_style::DomStyle;

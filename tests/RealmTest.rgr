@@ -2,13 +2,16 @@
 ; DomRealm, driven as a host drives it: plain DOM scripts, React 18 (its UMD
 ; builds, tests/react/), events, timers, fetch, links and forms.
 ;
-;   realm_test <dir with tests/react>
+;   realm_test <dir with tests/react> [restored]
 Import "../src/DomRealm.rgr"
 
 class RealmTest {
     def fails:int 0
     def passes:int 0
     def dir:string "."
+    ; a prepared realm's text (DomRealm.saved): the tests' realms start
+    ; from it when it is set
+    def base:string ""
 
     fn check:void (name:string ok:boolean) {
         if ok {
@@ -29,8 +32,18 @@ class RealmTest {
         return (unwrap c)
     }
 
-    fn realm:DomRealm (html:string) {
+    fn made:DomRealm () {
         def r (new DomRealm())
+        if ((strlen base) > 0) {
+            if ((r.restore(base)) == false) {
+                this.check("a realm restored from a saved one" false)
+            }
+        }
+        return r
+    }
+
+    fn realm:DomRealm (html:string) {
+        def r:DomRealm (this.made())
         r.start(html "https://example.com/app/" 800.0 600.0)
         return r
     }
@@ -64,9 +77,30 @@ class RealmTest {
         this.check("classList and attribute names after changes from both sides" ((r.eval("(function(){ var e=document.createElement('div'); var c=e.classList; var o=[]; c.add('a','b'); o.push(e.className); e.className='x  y z'; o.push(c.length, c.contains('y')); c.toggle('y'); o.push(e.className); c.toggle('q', true); c.toggle('q', true); o.push(e.className); e.setAttribute('class','m'); c.remove('m'); o.push(e.getAttribute('class')); e.removeAttribute('class'); c.add(); o.push(e.getAttribute('class')); c.add('k'); var l=[]; c.forEach(function(t){l.push(t)}); o.push(l.join()); e.setAttribute('DATA-X','1'); o.push(e.getAttribute('data-x'), e.getAttribute('Data-X')); try { c.add('a b'); o.push('no'); } catch (x) { o.push(x.name); } try { e.setAttribute('a b', 1); o.push('no'); } catch (x) { o.push(x.name); } var s=document.createElementNS('http://www.w3.org/2000/svg','svg'); s.setAttribute('viewBox','0 0 1 1'); o.push(s.getAttribute('viewBox'), s.getAttribute('viewbox')); return o.join('|'); })()")) == "a b|3|true|x z|x z q|||k|1|1|InvalidCharacterError|InvalidCharacterError|0 0 1 1|"))
     }
 
+    ; setup, saved and restore; the text in `base` for the tests after
+    fn savedRealm:void () {
+        def p (new DomRealm())
+        this.check("nothing to save before the realm is prepared" ((p.saved()) == ""))
+        p.setup()
+        def text:string (p.saved())
+        this.check("a prepared realm is saved" ((strlen text) > 1000000))
+        this.check("its text is ASCII source, not code points" ((strlen text) < 2600000))
+        p.start("<html><body><p id=a>first</p></body></html>" "https://one.example/" 800.0 600.0)
+        this.check("a realm with a page is not saved" ((p.saved()) == ""))
+        def bad (new DomRealm())
+        this.check("a text that is no realm is refused" ((bad.restore("no realm")) == false))
+        bad.start("<html><body><p>still works</p></body></html>" "https://one.example/" 800.0 600.0)
+        this.check("and the realm starts without it" ((this.text(bad "p")) == "still works"))
+        base = text
+        def q:DomRealm (this.made())
+        q.start("<html><body><p id=b>second</p></body></html>" "https://two.example/" 800.0 600.0)
+        this.check("a restored realm has its own page only" ((q.eval("document.getElementById('a') + ' ' + document.getElementById('b').textContent + ' ' + location.href")) == "null second https://two.example/"))
+        this.check("and its clock starts with the page" ((q.eval("performance.now() < 5000 && Math.abs(Date.now() - performance.timeOrigin) < 5000")) == "true"))
+    }
+
     fn react:void () {
         def html:string "<html><head><script src=\"react.js\"></script><script src=\"react-dom.js\"></script></head><body><div id=\"root\"></div><script src=\"app.js\"></script></body></html>"
-        def r (new DomRealm())
+        def r:DomRealm (this.made())
         r.addScript("https://example.com/app/react.js" (this.file("tests/react/react.production.min.js")))
         r.addScript("https://example.com/app/react-dom.js" (this.file("tests/react/react-dom.production.min.js")))
         def app:string ""
@@ -165,6 +199,77 @@ class RealmTest {
         r.runScripts()
         def got (r.eval((this.file("tests/endless.js"))))
         this.check(("endless animations of boxes alike, __endless (" + got + ")") (got == "true,rgb(50, 0, 0),rgb(0, 100, 0),true,rgb(25, 0, 0),rgb(0, 50, 0),true,false,true,false,true"))
+    }
+
+    ; A page's script run, and settled as a headless host does it; `expr` of it.
+    fn settledPage:string (name:string expr:string) {
+        def r:DomRealm (this.realm("<html><body><p id=o></p></body></html>"))
+        r.runScripts()
+        r.exec((this.file("tests/settle.js")))
+        r.exec(("(0, eval)(settleCases." + name + ")"))
+        def rounds:int 0
+        while (((r.settle(500.0)) == false) && (rounds < 100)) {
+            rounds = (rounds + 1)
+        }
+        this.check(("settle: " + name + " is done") (rounds < 100))
+        return (r.eval(expr))
+    }
+
+    ; settle: the page's timers without the wait (webapi.js __calm)
+    fn settling:void () {
+        def text:string "document.getElementById('o').textContent"
+        this.check("settle: a chain of timers runs to its end" ((this.settledPage("chain" text)) == "5"))
+        this.check("settle: a far timer is not waited for" ((this.settledPage("far" text)) == ""))
+        def clock:string (this.settledPage("clock" text))
+        this.check(("settle: Date goes with the timers (" + clock + ")") (clock == "ok"))
+        def n:string (this.settledPage("ticker" "window.n > 15 && window.n < 35 ? 'ok' : String(window.n)"))
+        this.check(("settle: an endless ticker ends the wait (" + n + ")") (n == "ok"))
+        def p:string (this.settledPage("poll" "window.n < 15 ? 'ok' : String(window.n)"))
+        this.check(("settle: writing the same is no change (" + p + ")") (p == "ok"))
+        def l:string (this.settledPage("list" "String(document.getElementById('o').childNodes.length)"))
+        this.check(("settle: a list that fills up is waited for (" + l + ")") (l == "30"))
+        this.settledPage("spin" "''")
+        ; a fetch: the host goes on before the page is done
+        def r:DomRealm (this.realm("<html><body></body></html>"))
+        r.runScripts()
+        r.settle(500.0)
+        r.exec("setTimeout(function () { fetch('/a').then(function (x) { return x.text(); }).then(function (t) { document.body.textContent = t; }); }, 300)")
+        this.check("settle: a fetch stops it" ((r.settle(500.0)) == false))
+        this.check("settle: the fetch is asked for" ((indexOf (r.messages()) "fetch") >= 0))
+        ; an animation that ends is run to its end, an endless one is not
+        def a:DomRealm (this.realm("<html><head><style>@keyframes k{from{opacity:0.2}to{opacity:1}} #e{animation:k 1s infinite} #f{animation:k 1s forwards}</style></head><body><p id=e></p></body></html>"))
+        a.runScripts()
+        a.exec("__render()")
+        this.check("settle: an endless animation is as done as it gets" (a.settle(500.0)))
+        a.exec("document.body.insertAdjacentHTML('beforeend', '<p id=f></p>'); __render()")
+        this.check("settle: an animation that ends is not done at once" ((a.settled(500.0)) == false))
+        def rounds:int 0
+        ; (as a host goes: a step, its render, and asked again after it)
+        def done:boolean false
+        while ((done == false) && (rounds < 20)) {
+            done = (a.settle(500.0))
+            a.exec("__render()")
+            if done {
+                done = (a.settled(500.0))
+            }
+            rounds = (rounds + 1)
+        }
+        def op:string (a.eval("getComputedStyle(document.getElementById('f')).opacity"))
+        this.check(("settle: it is at its end (" + op + ")") (op == "1"))
+    }
+
+    ; Keyframes that name one end or the middle only (Tailwind's spin and
+    ; pulse) go from and to the style's own value, its initial one when it
+    ; sets none; and a page that puts its own JSON.stringify in place (as
+    ; core-js does) is not asked for a render's text.
+    fn partKeyframes:void () {
+        def r:DomRealm (this.realm("<html><head><style>@keyframes spin{to{transform:rotate(360deg)}} @keyframes pulse{50%{opacity:.5}} .s{animation:spin 1000ms linear infinite} .p{animation:pulse 2000ms linear infinite}</style></head><body><i id=a class=s></i><i id=b class=p></i></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/part-keyframes.js"))))
+        this.check(("keyframes of one end or the middle (" + got + ")") (got == "rotate(0deg),1,rotate(90deg),0.875,rotate(252deg),0.65"))
+        r.exec("globalThis.__asked = 0; JSON.stringify = function () { __asked++; return '0' }")
+        def asked (r.eval("__render(); String(__asked)"))
+        this.check(("a page's own JSON.stringify is not asked by a render (" + asked + ")") (asked == "0"))
     }
 
     ; A Promise polyfill that schedules with queueMicrotask (core-js's) in
@@ -279,6 +384,16 @@ class RealmTest {
         def got (r.eval("var o = [], b = document.body, $ = function (i) { return document.getElementById(i); }, cs = function (i, p) { return getComputedStyle($(i)).getPropertyValue(p); }, k = function () { __render(); o.push(__styleCheck() === ''); }; k(); var s = document.createElement('style'); s.textContent = 'body[data-lock]{overflow:hidden;--gap:4px}.lock-x{color:rgb(2,2,2)}[data-v]::-webkit-scrollbar{display:none}'; document.head.appendChild(s); k(); o.push(cs('lx', 'color'), cs('u', 'padding-left')); b.setAttribute('data-lock', ''); k(); o.push(cs('u', 'padding-left')); b.style.pointerEvents = 'none'; k(); o.push(cs('lx', 'pointer-events')); b.style.pointerEvents = ''; b.removeAttribute('data-lock'); k(); o.push(cs('lx', 'pointer-events'), cs('u', 'padding-left')); var tr = document.createElement('tr'); tr.id = 'tr2'; tr.innerHTML = '<td>2</td>'; $('tb').appendChild(tr); k(); o.push(cs('tr2', 'color'), $('tb').firstChild.style.color === '' && getComputedStyle($('tb').firstChild).color); $('hx').appendChild(document.createElement('b')); k(); o.push(cs('hx', 'padding-top')); document.head.removeChild(s); k(); o.push(cs('lx', 'color')); document.documentElement.style.color = 'rgb(3,3,3)'; k(); o.push(cs('u', 'color')); o.join()"))
         this.check(("a <style> for some elements, an inherited change, :has() ancestors, an escaped class name (" + got + ")") (got == "true,true,rgb(2, 2, 2),1px,true,4px,true,none,true,auto,1px,true,rgb(7, 7, 7),rgb(0, 0, 0),true,5px,true,rgb(0, 0, 0),true,rgb(3, 3, 3)"))
     }
+    ; a <style> with @font-face and @supports rules is as scoped as their
+    ; own rules; the engine's own UTF-8 or webapi.js's, alike
+    fn scopedAtRules:void () {
+        def r:DomRealm (this.realm("<html><body><p id=a class=a>a</p><p id=b class=b>b</p></body></html>"))
+        r.runScripts()
+        def got (r.eval("var o = [], a = document.getElementById('a'), b = document.getElementById('b'), c = function (e) { return getComputedStyle(e).color; }, k = function () { __render(); o.push(__styleCheck() === '', c(a), c(b)); }; k(); var add = function (t) { var s = document.createElement('style'); s.textContent = t; document.head.appendChild(s); return s; }; add('@font-face{font-family:F;src:url(f.woff)}.a{color:rgb(1,1,1)}'); k(); var s = add('@supports (display:grid){.b{color:rgb(2,2,2)}}@supports (display:nonsense){*{color:rgb(9,9,9)}}'); k(); document.head.removeChild(s); k(); o.join()"))
+        this.check(("a <style> with @font-face and @supports (" + got + ")") (got == "true,rgb(0, 0, 0),rgb(0, 0, 0),true,rgb(1, 1, 1),rgb(0, 0, 0),true,rgb(1, 1, 1),rgb(2, 2, 2),true,rgb(1, 1, 1),rgb(0, 0, 0)"))
+        def enc (r.eval("var d = new TextDecoder(), t = String.fromCharCode(97, 228, 8364, 0xd83d, 0xde00, 122), u = new TextEncoder().encode(t), f = ''; try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([97, 255])); } catch (e) { f = e.name; } [u.length, u instanceof Uint8Array, d.decode(u) === t, d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 98])), new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 98])).length, d.decode(new Uint8Array([97, 255, 98])) === String.fromCharCode(97, 0xfffd, 98), new TextEncoder().encode(String.fromCharCode(0xd800)).join('.'), f].join()"))
+        this.check(("TextEncoder and TextDecoder (" + enc + ")") (enc == "11,true,true,b,2,true,239.191.189,TypeError"))
+    }
     fn detachedImage:void () {
         def r:DomRealm (this.realm("<html><body><p>i</p></body></html>"))
         r.runScripts()
@@ -322,10 +437,17 @@ class RealmTest {
         this.check(("a11y: roles, names and states from HTML and ARIA (" + got + ")") (got == "navigation:Main|link:Home|text:no href|main:|heading:Title:lv=1|heading:Sub:lv=4|paragraph:Some text|button:Save disk|img:disk|button:Close|button:Bold:pr=2|text:Name|textbox:Name:v=Ann,rq=1|text:Agree|checkbox:Agree:ck=2|slider:Volume:vn=3|combobox:Fruit:hp=listbox,v=Pear|option:Apple|option:Pear:se=2|tablist:|tab:One:se=2|tab:Two|button:Menu:ex=1,hp=menu|text:Search box|textbox:Search box:d=type here|list:|listitem:One|table:|rowgroup:|row:|columnheader:H|row:|cell:C"))
     }
     fn hasReach:void () {
-        def r:DomRealm (this.realm("<html><head><style>.btn{color:rgb(1,1,1)} .btn:hover{color:rgb(0,0,255)} :root:has(.zz) .excal{color:rgb(9,0,0)} :where([data-slot=sa]:has(>[data-slot=sb])) .pe{padding-right:3px} :is(.fr > *){border-radius:4px} :is(.fr > *):has(+[data-slot=fp]){border-radius:0} .cal:has([data-week=w0]:hover) [data-week=w0]{background-color:rgb(1,2,3)} .f1 span:hover{color:red}</style></head><body><button id=btn class=btn>Products<svg id=chev width=10 height=10></svg></button><div class=cal><span id=w0a data-week=w0>1</span><span id=w0b data-week=w0>2</span></div><div id=sa data-slot=sa><p id=pe class=pe>p</p></div><div id=fr class=fr><div id=fc>c</div></div><div id=ex class=excal>e</div><div id=filler></div></body></html>"))
+        def r:DomRealm (this.realm("<html><head><style>.btn{color:rgb(1,1,1)} .btn:hover{color:rgb(0,0,255)} :root:has(.zz) .excal{color:rgb(9,0,0)} :where([data-slot=sa]:has(>[data-slot=sb])) .pe{padding-right:3px} :is(.fr > *){border-radius:4px} :is(.fr > *):has(+[data-slot=fp]){border-radius:0} .cal:has([data-week=w0]:hover) [data-week=w0]{background-color:rgb(1,2,3)} .f1 span:hover{color:red} .gi:is(:where(.grp):has(.on) *){color:rgb(7,0,0)}</style></head><body><button id=btn class=btn>Products<svg id=chev width=10 height=10></svg></button><div class=cal><span id=w0a data-week=w0>1</span><span id=w0b data-week=w0>2</span></div><div id=sa data-slot=sa><p id=pe class=pe>p</p></div><div id=fr class=fr><div id=fc>c</div></div><div id=ex class=excal>e</div><div class=grp><p><u id=gu>u</u></p><p><span id=gi class=gi>g</span></p></div><div id=filler></div></body></html>"))
         r.runScripts()
         def got (r.eval((this.file("tests/hasreach.js"))))
-        this.check(("a :has() above the subject reaches only what it can (" + got + ")") (got == "true,true,rgb(0, 0, 255),rgb(0, 0, 255),true,rgb(1, 2, 3),true,rgba(0, 0, 0, 0),true,3px,true,0px,true,rgb(9, 0, 0),true"))
+        this.check(("a :has() above the subject reaches only what it can (" + got + ")") (got == "true,true,rgb(0, 0, 255),rgb(0, 0, 255),true,rgb(1, 2, 3),true,rgba(0, 0, 0, 0),true,3px,true,0px,true,rgb(9, 0, 0),true,rgb(7, 0, 0),true"))
+    }
+    fn partStyle:void () {
+        def r:DomRealm (this.realm("<html><head></head><body></body></html>"))
+        r.runScripts()
+        def src (this.file("tests/partstyle.js"))
+        def got (r.eval((src + "(11, 24)")))
+        this.check(("random changes on a page styled in part leave no old style (" + got + ")") ((indexOf got "seed") < 0 && ((indexOf got "ok ") == 0)))
     }
     fn streams:void () {
         def r:DomRealm (this.realm("<html><body></body></html>"))
@@ -369,9 +491,16 @@ class RealmTest {
         def got (r.eval((this.file("tests/insertrule.js"))))
         this.check(("insertRule and deleteRule anywhere in a sheet (" + got + ")") (got == "rgb(255, 0, 0),rgb(0, 0, 255),rgb(0, 0, 255),3,rgb(255, 0, 0),rgb(1, 2, 3)"))
     }
+    fn query:void () {
+        def r:DomRealm (this.realm("<html><body><div id=q></div></body></html>"))
+        r.runScripts()
+        def got (r.eval((this.file("tests/query.js"))))
+        this.check(("querySelectorAll finds what matches() does (" + got + ")") (got == "same,4,p,null,true"))
+    }
     fn run:void () {
         this.html()
         this.insertRule()
+        this.query()
         this.plainDom()
         this.react()
         this.timers()
@@ -380,6 +509,8 @@ class RealmTest {
         this.errors()
         this.promisePolyfill()
         this.endlessAnimations()
+        this.settling()
+        this.partKeyframes()
         this.parser()
         this.shadow()
         this.keptStyles()
@@ -391,6 +522,7 @@ class RealmTest {
         this.windowScroll()
         this.styleElement()
         this.scopedStyles()
+        this.scopedAtRules()
         this.detachedImage()
         this.movedRender()
         this.movedPatch()
@@ -398,11 +530,15 @@ class RealmTest {
         this.focus()
         this.a11y()
         this.hasReach()
+        this.partStyle()
         this.streams()
         this.lazyStyle()
         this.gridTrackCalc()
         this.overlay()
         this.wire()
+        if ((strlen base) == 0) {
+            this.savedRealm()
+        }
         print ("passed " + (to_string passes) + ", failed " + (to_string fails))
     }
 
@@ -410,6 +546,11 @@ class RealmTest {
         def t (new RealmTest())
         if ((shell_arg_cnt) > 0) {
             t.dir = (shell_arg 0)
+        }
+        ; `realm_test <dir> restored`: every test in a realm made from a
+        ; saved one
+        if ((shell_arg_cnt) > 1) {
+            t.savedRealm()
         }
         t.run()
     }

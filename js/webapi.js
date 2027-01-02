@@ -30,6 +30,8 @@
 //   __layout(json)        the boxes the host laid out: {"id": [x, y, w, h]}
 //                         and {"viewport": [w, h]}
 //   __input(json)         an event from the user, see hostInput
+//   __calm(quiet, spent)  how far to move the clock for the page's next work
+//                         when nobody watches it, or that the page is done
 //   __suspend()           before a snapshot of a page that is to go on
 //                         later: its clock is noted
 //   __resume(keep)        the realm was started from a snapshot taken
@@ -43,6 +45,10 @@
   // the engine's own Promise for everything in here: a page's polyfill may
   // replace the global one, and schedule through what this file provides
   var Promise = G.Promise;
+  // and its own JSON: core-js writes a JSON.stringify in script over an
+  // engine's without JSON.rawJSON, and each node's text went through it
+  // (yle.fi: over half of every render)
+  var JSON = { parse: G.JSON.parse, stringify: G.JSON.stringify };
 
   var HTML_NS = 'http://www.w3.org/1999/xhtml';
   var SVG_NS = 'http://www.w3.org/2000/svg';
@@ -62,7 +68,7 @@
   // (rxWhole: a change that names no element, RX tells the host the
   // whole page again, rxTell)
   var rxWhole = 0;
-  function changed() { generation++; styleGen++; sheetGen++; ancEpoch++; sigEpoch++; rsxChg++; rxWhole++; }
+  function changed() { generation++; styleGen++; sheetGen++; ancEpoch++; sigEpoch++; rxWhole++; }
   // bumped with styleGen, and alone when a <style> came, went or changed
   // with rules that only some elements can match (styleSheetChanged): what
   // is read from the sheets (their list, rule sets, selectorReach, the
@@ -71,12 +77,13 @@
   // registered custom properties (@property, CSS.registerProperty): name ->
   // { inh, init }; the first registration of a name stands, the API's over
   // a rule's
-  var regProps = null, regNoInherit = false;
+  var regProps = null, regNoInherit = false, regGen = 0;
   function registerProp(name, inh, init, api) {
     var had = regProps && regProps[name], iv = init === undefined || init === null ? undefined : String(init).trim();
     if (had && had.api && !api) return false;
     if (had && had.inh === !!inh && had.init === iv) { had.api = had.api || !!api; return false; }
     (regProps || (regProps = {}))[name] = { inh: !!inh, init: iv, api: !!api };
+    regGen++;
     regNoInherit = false;
     for (var k in regProps) if (!regProps[k].inh) regNoInherit = true;
     changed();
@@ -92,7 +99,7 @@
   // the order they went in; rendered after everything else, each a box of
   // the initial containing block
   var topLayer = [], topNow = null;
-  function topAdd(el) { if (topLayer.indexOf(el) < 0 && overlayLingers(el)) { changed(); return; } var i = topLayer.indexOf(el); if (i >= 0) topLayer.splice(i, 1); topLayer.push(el); el._top = true; changed(); }
+  function topAdd(el) { if (topLayer.indexOf(el) < 0 && overlayLingers(el)) { changed(); return; } var i = topLayer.indexOf(el); if (i >= 0) topLayer.splice(i, 1); topLayer.push(el); el._top = true; rxSaw(el); changed(); }
   // (an element whose overlay transitions stays in the top layer until the
   // transition ends, CSS Position 4, 3.2: the end is not reached here)
   function overlayLingers(el) {
@@ -118,21 +125,17 @@
   function attrChanged(el, name, was, now) {
     if (parsing) return;
     if (name === 'class' && now && docClsCache.set) docClsAdd(el);
-    // (what DomStyle was told of it: the attribute names, and the values
-    // of class, id and the ones its selectors read; a style attribute's
-    // new text is not)
-    if (name !== undefined && (was === null || now === null || was === undefined || now === undefined || name === 'class' || name === 'id' || (rsxSa !== null && rsxSa[name] === 1) || (rsxSa !== null && rsxSa[name.toLowerCase()] === 1))) { el._av = (el._av || 0) + 1; rsxChg++; }
     if (name === 'class' || name === 'id' || name === undefined) ancEpoch++;
     if (name !== 'style') sigEpoch++;
     var conn = el.isConnected;
-    if (shadowCount && conn && inShadowScope(el)) { changed(); if (name === 'slot' || name === 'name') scheduleSlots(name === 'slot' ? assignedSlotOf(el) : null); return; }
+    if (shadowCount && conn && inShadowScope(el)) { rxSaw(el); changed(); if (name === 'slot' || name === 'name') scheduleSlots(name === 'slot' ? assignedSlotOf(el) : null); return; }
     // an element not in the page (React sets a new element's attributes
     // before it inserts it): nothing shown changes; what it kept goes
     if (!conn && doc && el.ownerDocument === doc) {
       // (el._es: el or something under it was styled at some time, see
       // computedOf. A grid builds each row out of the page, attribute by
       // attribute: nothing there is kept, and each change walked the row.)
-      if (computedCache.gen === styleGen && (el._es || shadowCount)) { dropStyle(el); eachElement(el, dropStyle); }
+      if (computedCache.gen === styleGen && (el._es || shadowCount)) { dropStyle(el); dropUnder(el, dropStyle); }
       return;
     }
     // (the root's inline style too: what matches stays, what its children
@@ -146,16 +149,12 @@
     // el._tf0: what el._rv was before the first of such changes in a row;
     // a render of el from then on has only el's transform to change,
     // movedJson)
-    // (el._rxIP: inline properties set on el since the host was last told
-    // of it, and nothing else at or under el: rxTell sends only those, G)
-    if (rxOn && name === 'style' && el._styleSync && el._styleChg) {
-      var rp = el._rxIP;
-      if (!rp || rp.v !== el._rv) rp = el._rxIP = { v: 0, p0: el._rv || 0, n: {} };
-      for (var rpi = 0; rpi < el._styleChg.length; rpi++) rp.n[el._styleChg[rpi]] = 1;
-      rp.v = textStamp;
-    }
     if (name === 'style' && el._styleSync && el._styleChg && el._styleChg.length === 1 && (el._styleChg[0] === 'transform' || el._styleChg[0] === 'opacity')) { if (el._rv !== el._tfv || el._tfn !== el._styleChg[0]) { el._tf0 = el._rv || 0; el._tfn = el._styleChg[0]; } el._tfv = textStamp; }
+    rxSaw(el);
     for (var p = el; p; p = p.parentNode) p._rv = textStamp;
+    // (that it has a style attribute is of its signature when a selector
+    // reads it, sigOf)
+    if (name === 'style' && (was === null || now === null) && (featureIndex(), fxCache.styleRead)) sigEpoch++;
     if (computedCache.gen !== styleGen) return;
     // an SVG shape's geometry (a path's d, a circle's r...) that no
     // selector reads: no style changes, only the drawing (el drawn again,
@@ -182,9 +181,7 @@
       // (nothing under el takes a style from it: el is styled when it is
       // next asked for, not here. 500 boxes moved by their transform each
       // frame were each styled twice a frame)
-      var kidEl = !!el._sr;
-      for (var ke = 0; ke < el._c.length && !kidEl; ke++) kidEl = el._c[ke].nodeType === 1;
-      if (!kidEl) { hasReached(el.parentNode); return; }
+      if (!styledUnder(el)) { hasReached(el.parentNode); return; }
       // (an inline style names no selector's feature: only what el's
       // children take from it can change under it)
       // (and the same rules match them as before, unless a selector reads
@@ -192,16 +189,16 @@
       // viewport after the first layout, which matched 210 elements again)
       if (!(old && (ownStyleOnly(old, computedOf(el), el) || kidsKept(el, old, computedOf(el), fxCache.styleRead ? dropStyle : dropComputed)))) {
         if (old && !fxCache.styleRead) inheritDown(el, old, computedOf(el));
-        else eachElement(el, fxCache.styleRead ? dropStyle : dropComputed);
+        else dropUnder(el, fxCache.styleRead ? dropStyle : dropComputed);
       }
     }
     // :lang() and :dir() follow the attribute down the tree, a disabled
     // fieldset's :disabled its controls
-    else if (name === 'lang' || name === 'dir' || name === 'xml:lang' || (name === 'disabled' && /^(fieldset|optgroup)$/.test(el.localName))) eachElement(el, dropStyle);
+    else if (name === 'lang' || name === 'dir' || name === 'xml:lang' || (name === 'disabled' && /^(fieldset|optgroup)$/.test(el.localName))) dropUnder(el, dropStyle);
     // (what the attribute does to the selectors under el is the features'
     // part below: here only what they take from el's style)
-    else if (!old) eachElement(el, dropStyle);
-    else if (!(sameBelow(el, old, computedOf(el)) || kidsKept(el, old, computedOf(el), dropStyle))) inheritDown(el, old, computedOf(el));
+    else if (!old) dropUnder(el, dropStyle);
+    else if (styledUnder(el) && !(sameBelow(el, old, computedOf(el)) || kidsKept(el, old, computedOf(el), dropStyle))) inheritDown(el, old, computedOf(el));
     // what the features' sets reach: the descendants that can be a
     // selector's subject under el, the following siblings
     if (name !== 'style') invalidateFeatures(el, changedFeatures(name, was, now));
@@ -219,10 +216,31 @@
   var VALIDATION_ATTRS = { required: 1, pattern: 1, min: 1, max: 1, step: 1, type: 1, multiple: 1, disabled: 1, readonly: 1, value: 1, checked: 1 };
   // e keeps a style or the rules that matched it: noted on it and on what
   // it is in (_es), so a subtree never styled is known by its root
-  function styledNow(e) { for (; e && !e._es; e = e.parentNode) e._es = true; }
+  // (a host's shadow root and the host too)
+  function styledNow(e) { for (; e && !e._es; e = e.parentNode || e.host) e._es = true; }
+  // the elements under root that keep a style (_es), each given to drop
+  // (dropStyle, dropComputed). On a page that DomStyle styles and renders
+  // few do: those are all a change in webapi.js goes through, not the page.
+  // (dropStyle leaves nothing under root with a style: _es goes)
+  function dropUnder(root, drop) {
+    var k = root._c;
+    for (var i = 0; i < k.length; i++) {
+      var c = k[i];
+      if (c._es !== true) continue;
+      drop(c);
+      if (c._c.length) dropUnder(c, drop);
+      if (drop === dropStyle) c._es = false;
+    }
+  }
+  // something under e keeps a style (its shadow tree too)
+  function styledUnder(e) {
+    if (e._sr && e._sr._es) return true;
+    for (var k = e._c, i = 0; i < k.length; i++) if (k[i]._es === true) return true;
+    return false;
+  }
   // (and not from its style without animations: e._abKeep, animRestyle)
   // (a host's shadow tree takes its style from it: dropped with it)
-  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropStyle); }
+  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) dropUnder(e._sr, dropStyle); }
   // the style e had when it was dropped, until it has one again: what is
   // under it was styled from that one (styling a child styles its parent
   // first), so restyle and inheritDown compare with it. Without it, an
@@ -232,15 +250,17 @@
   function oldStyle(e) { return computedCache.map[e.__id] || (e._ocg === styleGen ? e._ocs : undefined); }
   // e's computed style goes, the rules that matched it stay (cascade1's
   // _hm): for a change that alters no selector's answer for e
-  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropComputed); }
+  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) dropUnder(e._sr, dropComputed); }
   // e styled again; what is under it too unless e's style changed only in
   // what its children do not take from it
   function restyle(e) {
     var old = oldStyle(e);
     dropStyle(e);
+    // (nothing under it was styled from it: it is styled when next asked for)
+    if (!styledUnder(e)) return true;
     if (old && (sameBelow(e, old, computedOf(e)) || kidsKept(e, old, computedOf(e), dropStyle))) return true;
     if (old) inheritDown(e, old, computedOf(e));
-    else eachElement(e, dropStyle);
+    else dropUnder(e, dropStyle);
     return false;
   }
   // el's style went from a to b and what matches under el is as it was
@@ -253,12 +273,12 @@
   // each matched all 2 500 elements of the page again.
   function inheritDown(el, a, b) {
     var kids = el._sr ? null : el._c;
-    if (!kids || shadowNear(el)) { eachElement(el, dropStyle); return; }
+    if (!kids || shadowNear(el)) { dropUnder(el, dropStyle); return; }
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i];
       if (c._attrs === undefined) continue;
       var cc = oldStyle(c), pc = c._pc;
-      if (!cc || pc || c._ab) { dropStyle(c); eachElement(c, dropStyle); continue; }
+      if (!cc || pc || c._ab) { dropStyle(c); dropUnder(c, dropStyle); continue; }
       dropComputed(c);
       var nc = computedOf(c);
       // (alike: what is under c keeps its styles, and its renders take
@@ -281,7 +301,7 @@
     // (its inline style just set, to be patched, patchedStyle: kept;
     // Motion sets each box's start value, then animates it)
     if (!old && e._pc) {
-      eachElement(e, dropStyle);
+      dropUnder(e, dropStyle);
       return false;
     }
     // (its first animation: the style it has is the one without)
@@ -294,13 +314,9 @@
     e._rj = null; e._pc = null;
     e._abKeep = true;
     // (nothing under it takes a style from it: no element, no shadow tree)
-    if (!e._sr) {
-      var kid = false;
-      for (var ki = 0; ki < e._c.length && !kid; ki++) kid = e._c[ki]._attrs !== undefined;
-      if (!kid) return true;
-    }
+    if (!styledUnder(e)) return true;
     if (sameBelow(e, old, computedOf(e))) return true;
-    eachElement(e, dropStyle);
+    dropUnder(e, dropStyle);
     return false;
   }
   // a computed style's copy, its hidden properties too (_sid new)
@@ -310,7 +326,7 @@
     var names = Object.getOwnPropertyNames(c);
     for (var i = 0; i < names.length; i++) {
       var n = names[i];
-      if (n === '_sid' || Object.prototype.propertyIsEnumerable.call(c, n)) continue;
+      if (n === '_sid' || n === '_rxH' || n === '_rxN' || Object.prototype.propertyIsEnumerable.call(c, n)) continue;
       Object.defineProperty(out, n, { value: c[n], enumerable: false, configurable: true, writable: true });
     }
     Object.defineProperty(out, '_sid', { value: ++styleUid, enumerable: false });
@@ -345,14 +361,14 @@
       var c = el._c[i];
       if (c.nodeType !== 1) continue;
       var cc = map[c.__id];
-      if (!cc) { dropStyle(c); eachElement(c, dropStyle); continue; }
+      if (!cc) { dropStyle(c); dropUnder(c, dropStyle); continue; }
       var took = false;
       for (var k in UNSHOWN) if (a[k] !== b[k] && cc[k] === a[k]) took = true;
       if (!took) { if (c._rj && c._rj.ps === a) c._rj.ps = b; continue; }
       // c renders again (its kept JSON holds its children's); what is
       // under it as sameBelow says
       dropStyle(c);
-      if (!sameBelow(c, cc, computedOf(c))) eachElement(c, dropStyle);
+      if (!sameBelow(c, cc, computedOf(c))) dropUnder(c, dropStyle);
     }
     return true;
   }
@@ -391,7 +407,7 @@
       if (c.nodeType !== 1) continue;
       var cc = map[c.__id], rj = c._rj;
       drop(c);
-      if (!cc) { eachElement(c, drop); continue; }
+      if (!cc) { dropUnder(c, drop); continue; }
       var nc = computedOf(c);
       if (nc === cc || sameStyle(cc, nc, c)) {
         // (a text field's width in a flex row follows the row's, renderNode)
@@ -399,7 +415,7 @@
         continue;
       }
       // (its own box only: the same question for its children)
-      if (!kidsKept(c, cc, nc, drop)) eachElement(c, drop);
+      if (!kidsKept(c, cc, nc, drop)) dropUnder(c, drop);
     }
     return true;
   }
@@ -414,7 +430,7 @@
   function treeChanged(p, c, gone, at) {
     if (parsing) return;
     if (c && c.nodeType === 1 && docClsCache.set) docClsAdd(c, true);
-    ancEpoch++; sigEpoch++; rsxChg++;
+    ancEpoch++; sigEpoch++;
     // (a styled element put under ones never styled: they hold one now)
     if (c && c._es) for (var es = p; es && !es._es; es = es.parentNode) es._es = true;
     if (shadowCount && (p.nodeType === 11 && p.host || inShadowScope(p))) { changed(); scheduleSlots(p._sr && (c || gone) ? assignedSlotOf(c || gone) : null); return; }
@@ -426,9 +442,10 @@
     if (!reach) { changed(); return; }
     generation++;
     textStamp++;
+    rxSaw(p);
     for (var q = p; q; q = q.parentNode) q._rv = textStamp;
     if (computedCache.gen !== styleGen) return;
-    if (c && c.nodeType === 1 && (c._es || shadowCount)) { dropStyle(c); eachElement(c, dropStyle); }
+    if (c && c.nodeType === 1 && (c._es || shadowCount)) { dropStyle(c); dropUnder(c, dropStyle); }
     // what the change does to p's other children is found once for all the
     // changes to p before the next style is read (flushTree): a loop that
     // puts in or takes out 1 000 rows went through all the rows each time
@@ -490,6 +507,18 @@
     return o;
   }
   var treePending = new Map(), treeFlushing = false;
+  // k's place among its siblings (kidPositions done), as :nth-child() and
+  // the others count it; _posS: the one its style was found with
+  function placeOf(k) { return k._posE + ',' + k._posT + ',' + k._posEE + ',' + k._posTE; }
+  // el is styled now, where it is. (Not only noted when its parent's
+  // changes are worked out: after a restyle of the whole page they are not,
+  // and a child back in its old place kept the style of the place between)
+  function styledAt(el) {
+    if (reachCache.gen !== sheetGen) { el._posS = undefined; return; }
+    if (!reachCache.counted || !el.parentNode) return;
+    kidPositions(el.parentNode);
+    el._posS = placeOf(el);
+  }
   // the changes to the children of each parent since the last style read:
   // p styled again, and the children the change can reach: those after it
   // for + and ~, the first and last ones and those next to a change for
@@ -518,13 +547,14 @@
         if (k.nodeType !== 1) continue;
         var edge = !edges || edges.indexOf(k) >= 0;
         if (st && reachCache.counted) {
-          var pos = k._posE + ',' + k._posT + ',' + k._posEE + ',' + k._posTE;
+          var pos = placeOf(k);
           edge = k._posS !== pos;
           k._posS = pos;
         }
+        if (k._es !== true) continue;
         var sib = false;
         if (r.sibItems.length && (r.whole || i >= r.from)) for (var sj = 0; sj < r.sibItems.length && !sib; sj++) sib = r.sibItems[sj].deep || keyFits(k, r.sibItems[sj].keys);
-        if ((st === 2 && edge) || sib) { dropStyle(k); eachElement(k, dropStyle); }
+        if ((st === 2 && edge) || sib) { dropStyle(k); dropUnder(k, dropStyle); }
         else if (st && edge) restyle(k);
       }
       hasReached(p.nodeType === 1 ? p.parentNode : null);
@@ -637,6 +667,8 @@
     if (reachCache.has !== 2 || computedCache.gen !== styleGen) return;
     var hk = reachCache.hasKeys, sk = hk.sibOn ? hk.sib : null, top = null, some = null, kidsOf = null;
     for (var a = el; a && a.nodeType === 1; a = a.parentNode) {
+      // (nothing under it has a style to go)
+      if (!styledUnder(a)) { if (hasKeyHit(a, hk)) restyle(a); continue; }
       if (hasKeyHit(a, hk)) top = a;
       // (`.step:has(~ .on) .line`: the compound is a sibling of what
       // changed, or of something above it, so the parent's subtree)
@@ -654,7 +686,7 @@
         else if (sub) (some || (some = [])).push({ at: a, keys: sub });
       }
     }
-    if (top) { dropStyle(top); eachElement(top, dropStyle); }
+    if (top) { dropStyle(top); dropUnder(top, dropStyle); }
     if (kidsOf) for (var ko = 0; ko < kidsOf.length; ko++) {
       var kp = kidsOf[ko];
       if (top && (top === kp || top.contains(kp))) continue;
@@ -664,19 +696,28 @@
     for (var i = 0; i < some.length; i++) {
       var at = some[i].at, keys = some[i].keys;
       if (top && (top === at || top.contains(at))) continue;
+      if (!styledUnder(at)) continue;
       // (`:root:has(.x) .excalidraw` on a page with no .excalidraw: each
       // change anywhere walked the whole page for one)
       if (!keysInDoc(keys)) continue;
-      var st = [];
+      var tk = tnKeyed(at, keys);
+      if (tk) {
+        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); dropUnder(tk[t0], dropStyle); undrawn(tk[t0], at); }
+        continue;
+      }
+      var st = [], ks = keySplit(keys);
       for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
       while (st.length) {
         var e = st.pop();
-        if (e._attrs === undefined) continue;
-        if (keyedBy(e, keys)) { dropStyle(e); eachElement(e, dropStyle); continue; }
+        if (e._es !== true) continue;
+        if (keyedIn(e, ks)) { dropStyle(e); dropUnder(e, dropStyle); undrawn(e, at); continue; }
         for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
       }
     }
   }
+  // e under top is drawn again: so is what it is in (top's own render goes
+  // by its _rv)
+  function undrawn(e, top) { for (var p = e.parentNode; p && p !== top; p = p.parentNode) p._rj = null; }
   function sibKeyHit(a, sk) {
     for (var k = 0; k < a._c.length; k++) if (a._c[k].nodeType === 1 && hasKeyHit(a._c[k], sk)) return true;
     return false;
@@ -685,15 +726,16 @@
   // the subjects it reaches }; what of it a matches, merged
   function hasKMatch(a, km) {
     var out = null;
-    // (one look with all of km's keys first: most elements have none)
-    var all = km._all;
-    if (!all) { all = {}; for (var k0 in km) all[k0] = 1; Object.defineProperty(km, '_all', { value: all, enumerable: false }); }
-    if (!keyedBy(a, all)) return null;
-    for (var key in km) {
-      if (!keyedBy(a, oneKey(key))) continue;
-      var v = km[key];
-      if (v === true) return true;
-      out = out ? mergeKeys(out, v) : v;
+    // (by what the element has, as keyedBy: most have none of km's)
+    function see(key) { var v = km[key]; if (v === undefined || out === true) return; out = v === true ? true : out ? mergeKeys(out, v) : v; }
+    see(a.localName);
+    if (a === doc.documentElement) see(':root');
+    var at = a._attrs;
+    for (var i = 0; i < at.length; i++) {
+      var n = at[i].name;
+      see('[' + n);
+      if (n === 'id' && at[i]._v) see('#' + at[i]._v);
+      else if (n === 'class') { classSet(a); var cl = a._clsD; for (var j = 0; j < cl.length; j++) see(cl[j]); }
     }
     return out;
   }
@@ -724,6 +766,15 @@
       var sel = rules[q].sel;
       if (!sel || !sel.parts) return null;
       var parts = sel.parts;
+      // (Tailwind's `.x:is(:where(.group):has(.y) *)`: above the subject,
+      // in a list of its own compound)
+      if (!sib) {
+        var up = hasOverSubject(parts[0].c), sk = up.length ? compoundKeys(parts[0].c) : null;
+        for (var ui = 0; ui < up.length; ui++) {
+          var uk = compoundKeys(up[ui]) || [':root'];
+          for (var uj = 0; uj < uk.length; uj++) out.push({ key: uk[uj], subj: sk });
+        }
+      }
       for (var k = sib ? 0 : 1; k < parts.length; k++) {
         var cs = [];
         hasCompounds(parts[k].c, cs, 0);
@@ -790,6 +841,37 @@
         for (var j = 0; j < p.list.length; j++) for (var k = 0; k < p.list[j].parts.length; k++) hasCompounds(p.list[j].parts[k].c, out, depth + 1);
     }
   }
+  // hasAnchorsParsed's keys into the page's
+  function takeAnchors(into, ap) {
+    for (var i = 0; i < ap.length; i++) {
+      var key = ap[i].key, km = into.k || (into.k = {}), sj = ap[i].subj;
+      if (ap[i].kids) { (into.kk || (into.kk = {}))[key] = 1; continue; }
+      if (sj === null || km[key] === true) km[key] = true;
+      else { var m = km[key] || (km[key] = {}); for (var q = 0; q < sj.length; q++) m[sj[q]] = 1; }
+    }
+  }
+  // t has a :has() in the list of an :is() or the like
+  function hasInList(t) {
+    if (!/:(is|where|matches)\(/i.test(t)) return false;
+    for (var i = 0, d = 0; i < t.length; i++) {
+      var c = t.charAt(i);
+      if (c === '(') d++;
+      else if (c === ')') d--;
+      else if (d > 0 && c === ':' && t.substr(i, 5).toLowerCase() === ':has(') return true;
+    }
+    return false;
+  }
+  // the compounds with a :has() above the subject in the :is() and :where()
+  // lists of the subject's compound c
+  function hasOverSubject(c) {
+    var out = [];
+    for (var i = 0; i < c.length; i++) {
+      var p = c[i];
+      if (p.t !== 'pseudo' || !p.list || (p.n !== 'is' && p.n !== 'where' && p.n !== 'matches')) continue;
+      for (var j = 0; j < p.list.length; j++) for (var k = 1; k < p.list[j].parts.length; k++) hasCompounds(p.list[j].parts[k].c, out, 1);
+    }
+    return out;
+  }
   function hasKeyHit(a, hk) {
     if (hk.tag[a.localName] === 1 || (a.id && hk.id[String(a.id).toLowerCase()] === 1)) return true;
     var cl = a.getAttribute('class');
@@ -800,31 +882,33 @@
   // keys (looseCompound). null when one has no tag, id or class, or a + or
   // ~ follows it (what it reaches is not under it): the page then.
   function hasAnchors(t, sib) {
-    var out = [], src = String(t).split('{')[0], sels = [], d = 0, from = 0, i;
-    for (i = 0; i < src.length; i++) {
-      var c = src.charAt(i);
-      if (c === '(' || c === '[') d++;
-      else if (c === ')' || c === ']') d--;
-      else if (c === ',' && d === 0) { sels.push(src.slice(from, i)); from = i + 1; }
+    // (by character codes and slices: Tailwind's has-[...] selectors are
+    // long, and reui.io's sheet has hundreds)
+    var out = [], src = String(t).split('{')[0], sels = [], d = 0, from = 0, i, n = src.length, c;
+    if (src.indexOf(',') >= 0) for (i = 0; i < n; i++) {
+      c = src.charCodeAt(i);
+      if (c === 40 || c === 91) d++;
+      else if (c === 41 || c === 93) d--;
+      else if (c === 44 && d === 0) { sels.push(src.slice(from, i)); from = i + 1; }
     }
     sels.push(src.slice(from));
     for (var si = 0; si < sels.length; si++) {
-      var sl = sels[si].trim(), comps = [], combs = [], cur = '';
-      d = 0;
-      for (i = 0; i < sl.length; i++) {
-        var ch = sl.charAt(i);
-        if (ch === '(' || ch === '[') d++;
-        else if (ch === ')' || ch === ']') d--;
-        if (d === 0 && /[\s>+~]/.test(ch)) {
-          var comb = ' ';
-          while (i < sl.length && /[\s>+~]/.test(sl.charAt(i))) { if (!/\s/.test(sl.charAt(i))) comb = sl.charAt(i); i++; }
+      var sl = sels[si].trim(), comps = [], combs = [];
+      if (!/:has\(/i.test(sl)) continue;
+      d = 0; from = 0; n = sl.length;
+      for (i = 0; i < n; i++) {
+        c = sl.charCodeAt(i);
+        if (c === 40 || c === 91) d++;
+        else if (c === 41 || c === 93) d--;
+        else if (d === 0 && combCode(c)) {
+          var comb = ' ', end = i, k0;
+          while (i < n && (k0 = combCode(sl.charCodeAt(i)))) { if (k0 === 2) comb = sl.charAt(i); i++; }
+          comps.push(sl.slice(from, end)); combs.push(comb);
+          from = i;
           i--;
-          comps.push(cur); combs.push(comb); cur = '';
-          continue;
         }
-        cur += ch;
       }
-      comps.push(cur);
+      comps.push(sl.slice(from));
       for (var k = 0; k < comps.length - (sib ? 0 : 1); k++) {
         if (!/:has\(/i.test(comps[k])) continue;
         // (sib, `:has(~ x)`: the compound's parent's subtree is styled
@@ -861,20 +945,26 @@
   function subjectStart(sel) {
     var depth = 0;
     for (var i = sel.length - 1; i >= 0; i--) {
-      var ch = sel.charAt(i);
-      if (ch === ')' || ch === ']') depth++;
-      else if (ch === '(' || ch === '[') depth--;
-      else if (depth === 0 && /[\s>+~]/.test(ch)) return i + 1;
+      var c = sel.charCodeAt(i);
+      if (c === 41 || c === 93) depth++;
+      else if (c === 40 || c === 91) depth--;
+      else if (depth === 0 && combCode(c)) return i + 1;
     }
     return 0;
+  }
+  // 2 for >, + and ~, 1 for white space (\s), 0 for anything else
+  function combCode(c) {
+    if (c > 126) return c === 160 || c > 5000 && /\s/.test(String.fromCharCode(c)) ? 1 : 0;
+    return c === 62 || c === 43 || c === 126 ? 2 : c === 32 || c >= 9 && c <= 13 ? 1 : 0;
   }
   // 1 when the pseudo-class is only in the selectors' subjects, else 2
   function pseudoPlace(t, re) {
     var sels = String(t).split('{')[0].split(','), place = 0;
-    for (var si = 0; si < sels.length; si++) {
-      var sl = sels[si].trim();
-      var m = re.exec(sl);
+    for (var si = 0; si < sels.length && place < 2; si++) {
+      var m = re.exec(sels[si]);
       if (!m) continue;
+      var sl = sels[si].trim();
+      if (sl !== sels[si]) m = re.exec(sl);
       place = Math.max(place, m.index < subjectStart(sl) ? 2 : 1);
     }
     return place;
@@ -912,6 +1002,7 @@
     textStamp++;
     var seen = [];
     [a, b].forEach(function (e) {
+      rxSaw(e);
       for (; e && e.nodeType === 1; e = e.parentNode) {
         if (seen.indexOf(e) >= 0) continue;
         seen.push(e);
@@ -972,7 +1063,7 @@
   // (AG Grid's theme: 25) read every rule of all of them again for each,
   // and a selector list's text once for each selector in it
   function sheetReach(sheet) {
-    var rules = sheet._rules || [];
+    var rules = sheet._lz ? sheet._lz.reach : sheet._rules || [];
     if (sheet._reach && sheet._reachOf === rules) return sheet._reach;
     var reach = 1, struct = 0, hover = 0, focus = 0, within = 0, has = 0, counted = 0, sib = [], last = null, hasSubj = {}, hasAll = false;
     var hasKeys = { cls: {}, id: {}, tag: {}, sibOn: false, sib: { cls: {}, id: {}, tag: {} } };
@@ -998,7 +1089,12 @@
       // relative to siblings (:has(+ x)) or above the subject: the page
       if (/:has\(/i.test(t)) {
         var sibHas = /:has\(\s*[+~]/i.test(t);
-        if (sibHas || pseudoPlace(t, /:has\(/i) === 2) {
+        var abv = sibHas || pseudoPlace(t, /:has\(/i) === 2, inList = !sibHas && hasInList(t);
+        // (in a list of the subject's own compound, Tailwind's group-has-*:
+        // by the parsed selectors, none when it is the subject's)
+        var apl = inList ? hasAnchorsParsed(rules, j, false) : null;
+        if (apl && apl.length) { takeAnchors(hasKeys, apl); has = 2; }
+        else if (abv) {
           // (above the subject: what is under the compound it is in; with
           // a + or ~ first in it: what is under the compound's parent)
           var an = hasAnchors(traw, sibHas), into = sibHas ? hasKeys.sib : hasKeys;
@@ -1009,12 +1105,7 @@
             var ap = hasAnchorsParsed(rules, j, sibHas);
             if (!ap) { reach = 0; break; }
             if (sibHas) hasKeys.sibOn = true;
-            for (var ak = 0; ak < ap.length; ak++) {
-              var akey = ap[ak].key, akm = into.k || (into.k = {});
-              if (ap[ak].kids) { (into.kk || (into.kk = {}))[akey] = 1; continue; }
-              if (ap[ak].subj === null || akm[akey] === true) akm[akey] = true;
-              else { var asm = akm[akey] || (akm[akey] = {}); for (var as = 0; as < ap[ak].subj.length; as++) asm[ap[ak].subj[as]] = 1; }
-            }
+            takeAnchors(into, ap);
             has = 2;
             continue;
           }
@@ -1072,68 +1163,114 @@
   }
   function featureIndex() {
     if (fxCache.gen === sheetGen) return fxCache.fx;
-    var fx = {}, sibs = [], styleRead = false, attrRead = {};
+    var to = { fx: {}, sibs: [], attrRead: {} }, lzs = [], i, j;
     var sheets = [ua()].concat(cascadeSheets(doc));
-    function entry(f) { return fx[f] || (fx[f] = { desc: [], sib: [] }); }
-    for (var i = 0; i < sheets.length; i++) {
+    for (i = 0; i < sheets.length; i++) {
+      // (a sheet kept in the host: its features' entries made when one is
+      // asked for, fxOf)
+      var lz = sheets[i]._lz;
+      if (lz) {
+        lzs.push(lz);
+        for (j = 0; j < lz.attrs.length; j++) if (lz.attrs[j].charAt(0) !== '#') to.attrRead['a:' + lz.attrs[j]] = true;
+        var ls = lzSibs(lz);
+        for (j = 0; j < ls.length; j++) to.sibs.push(ls[j]);
+        continue;
+      }
       var rules = sheets[i]._rules || [];
-      for (var j = 0; j < rules.length; j++) {
-        var sel = rules[j].sel;
-        if (!sel || !sel.parts) continue;
-        var parts = sel.parts, key = sel.key;
-        // (a selector that reads the style attribute, anywhere in it: an
-        // inline style change can then change what matches)
-        // (and every attribute any compound reads, the subject's too:
-        // attrRead, for the attributes that only drawing reads)
-        for (var ks = 0; ks < parts.length; ks++) { var fst = []; featuresOf(parts[ks].c, fst, false); for (var ns = 0; ns < fst.length; ns++) if (fst[ns].f.charAt(0) === 'a') { attrRead[fst[ns].f] = true; if (fst[ns].f === 'a:style') styleRead = true; } }
-        // every compound left of a + or ~, loose (its pseudo-classes left
-        // out): an element put in or taken out that can match one changes
-        // what the following siblings that fit the subject's key match
-        for (var k0 = 1; k0 < parts.length; k0++) {
-          var cb = parts[k0 - 1].comb;
-          if (cb !== '+' && cb !== '~') continue;
-          var rest0 = '';
-          for (var q0 = k0 - 2; q0 >= 0; q0--) rest0 += parts[q0].comb;
-          sibs.push({ comp: parts[k0].c.filter(function (x) { return x.t !== 'pseudo'; }), keys: rest0 ? '*' : key, deep: /[ >]/.test(rest0) });
-        }
-        for (var k = 1; k < parts.length; k++) {
-          var feats = [];
-          featuresOf(parts[k].c, feats, false);
-          if (!feats.length) continue;
-          // how compound k reaches the subject: the combinator right of it
-          // first (parts[k - 1].comb), then the rest
-          var first = parts[k - 1].comb, rest = '';
-          for (var q = k - 2; q >= 0; q--) rest += parts[q].comb;
-          for (var n = 0; n < feats.length; n++) {
-            if (feats[n].has) continue;
-            var ft = feats[n], comp = ft.s ? parts[k].c.filter(function (x) { return x !== ft.s; }) : null;
-            var e = entry(ft.f);
-            if (first === '+' || first === '~') {
-              var deep = /[ >]/.test(rest);
-              e.sib.push({ comp: comp, adj: first === '+' && !rest, keys: rest ? '*' : key, deep: deep });
-            } else {
-              // (`.a .b + .c`: the subject is a descendant's sibling, so a
-              // descendant: any of them)
-              e.desc.push({ comp: comp, keys: /[+~]/.test(rest) ? '*' : key });
-            }
-          }
+      for (j = 0; j < rules.length; j++) featureRule(rules[j].sel, to);
+    }
+    fxCache = { gen: sheetGen, fx: to.fx, sibs: to.sibs, styleRead: to.attrRead['a:style'] === true, attrRead: to.attrRead, lzs: lzs };
+    return to.fx;
+  }
+  // the entry of feature f, or undefined (after featureIndex)
+  function fxOf(f) {
+    var e = fxCache.fx[f], lzs = fxCache.lzs;
+    for (var i = 0; i < lzs.length; i++) {
+      var l = lzFeature(lzs[i], f);
+      if (l) e = e ? { desc: e.desc.concat(l.desc), sib: e.sib.concat(l.sib) } : l;
+    }
+    return e;
+  }
+  function lzFeature(lz, f) {
+    var e = lz.fx[f];
+    // (true: it has the feature, not asked for yet)
+    if (e !== true) return e;
+    var nos = lzCall(lz, 'f', f).split(','), to = { fx: {}, sibs: [], attrRead: {} };
+    lzRules(lz, nos);
+    for (var i = 0; i < nos.length; i++) featureRule(lzRule(lz, +nos[i]).sel, to);
+    return lz.fx[f] = to.fx[f];
+  }
+  function lzSibs(lz) {
+    if (!lz.sibE) {
+      var to = { fx: {}, sibs: [], attrRead: {} };
+      lzRules(lz, lz.sibs);
+      for (var i = 0; i < lz.sibs.length; i++) featureRule(lzRule(lz, lz.sibs[i]).sel, to);
+      lz.sibE = to.sibs;
+    }
+    return lz.sibE;
+  }
+  function featureRule(sel, to) {
+    if (!sel || !sel.parts) return;
+    var parts = sel.parts, key = sel.key;
+    // (a selector that reads the style attribute, anywhere in it: an
+    // inline style change can then change what matches)
+    // (and every attribute any compound reads, the subject's too:
+    // attrRead, for the attributes that only drawing reads)
+    for (var ks = 0; ks < parts.length; ks++) { var fst = []; featuresOf(parts[ks].c, fst, false); for (var ns = 0; ns < fst.length; ns++) if (fst[ns].f.charAt(0) === 'a') { to.attrRead[fst[ns].f] = true; } }
+    // every compound left of a + or ~, loose (its pseudo-classes left
+    // out): an element put in or taken out that can match one changes
+    // what the following siblings that fit the subject's key match
+    for (var k0 = 1; k0 < parts.length; k0++) {
+      var cb = parts[k0 - 1].comb;
+      if (cb !== '+' && cb !== '~') continue;
+      var rest0 = '';
+      for (var q0 = k0 - 2; q0 >= 0; q0--) rest0 += parts[q0].comb;
+      to.sibs.push({ comp: parts[k0].c.filter(function (x) { return x.t !== 'pseudo'; }), keys: rest0 ? '*' : key, deep: /[ >]/.test(rest0) });
+    }
+    for (var k = 1; k < parts.length; k++) {
+      var feats = [];
+      featuresOf(parts[k].c, feats, false);
+      if (!feats.length) continue;
+      // how compound k reaches the subject: the combinator right of it
+      // first (parts[k - 1].comb), then the rest
+      var first = parts[k - 1].comb, rest = '';
+      for (var q = k - 2; q >= 0; q--) rest += parts[q].comb;
+      for (var n = 0; n < feats.length; n++) {
+        if (feats[n].has) continue;
+        var ft = feats[n], comp = ft.s ? parts[k].c.filter(function (x) { return x !== ft.s; }) : null;
+        var e = to.fx[ft.f] || (to.fx[ft.f] = { desc: [], sib: [] });
+        if (first === '+' || first === '~') {
+          var deep = /[ >]/.test(rest);
+          e.sib.push({ comp: comp, adj: first === '+' && !rest, keys: rest ? '*' : key, deep: deep });
+        } else {
+          // (`.a .b + .c`: the subject is a descendant's sibling, so a
+          // descendant: any of them)
+          e.desc.push({ comp: comp, keys: /[+~]/.test(rest) ? '*' : key });
         }
       }
     }
-    fxCache = { gen: sheetGen, fx: fx, sibs: sibs, styleRead: styleRead, attrRead: attrRead };
-    return fx;
   }
   // an attribute's value by its stored name (class, id, style: the same in
   // every namespace), without getAttribute's normalising
   // el's classes as a set, split again only when the attribute changed
   // the class names in the document, as of one ancEpoch
-  var docClsCache = { d: null, set: null };
+  // (seen: the class attributes put in it, most are the same few hundred)
+  var docClsCache = { d: null, set: null, seen: null };
+  function docClsOf(x, c) {
+    var v = attrOf(x, 'class');
+    if (!v || c.seen.has(v)) return;
+    c.seen.add(v);
+    var cs = classSet(x), set = c.set;
+    for (var n in cs) if (set[n] !== true) { set[n] = true; docClsN++; }
+  }
+  // (a count of the classes put in it, and of the sets made: unchanged,
+  // there is no class the page did not have before)
+  var docClsN = 0;
   function docClsAdd(e, deep) {
     var set = docClsCache.set;
     if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
-    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) set[c] = true; } }
-    one(e);
-    if (deep) eachElement(e, one);
+    docClsOf(e, docClsCache);
+    if (deep) eachElement(e, function (x) { docClsOf(x, docClsCache); });
   }
   // keys (as keyedBy reads them) of which some element of the page can
   // have one: false when each is a class no element has
@@ -1152,15 +1289,10 @@
   // the page for each one.)
   function docClasses() {
     if (docClsCache.d === doc && docClsCache.set) return docClsCache.set;
-    var set = Object.create(null);
-    if (doc && doc.documentElement) {
-      var root = doc.documentElement;
-      var cr = classSet(root);
-      for (var c0 in cr) set[c0] = true;
-      eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
-    }
-    docClsCache = { d: doc, set: set };
-    return set;
+    docClsCache = { d: doc, set: Object.create(null), seen: new Set() };
+    if (doc) eachElement(doc, function (e) { docClsOf(e, docClsCache); });
+    docClsN++;
+    return docClsCache.set;
   }
   // a class the subject of a :has() argument needs, or null
   function relClassNeed(rel) {
@@ -1218,10 +1350,13 @@
     var fx = featureIndex(), desc = [], sib = [];
     for (var i = 0; i < fs.length; i++) {
       if (fs[i] === 'state') {
-        for (var f in fx) if (f.slice(0, 2) === 'p:' && STATE_PC.test(f.slice(2))) { desc = desc.concat(fx[f].desc); sib = sib.concat(fx[f].sib); }
+        var sf = {}, f, fe;
+        for (f in fx) sf[f] = 1;
+        for (var z = 0; z < fxCache.lzs.length; z++) for (f in fxCache.lzs[z].fx) sf[f] = 1;
+        for (f in sf) if (f.slice(0, 2) === 'p:' && STATE_PC.test(f.slice(2)) && (fe = fxOf(f))) { desc = desc.concat(fe.desc); sib = sib.concat(fe.sib); }
         continue;
       }
-      var e = fx[fs[i]];
+      var e = fxOf(fs[i]);
       if (e) { desc = desc.concat(e.desc); sib = sib.concat(e.sib); }
     }
     var keys = null;
@@ -1231,7 +1366,7 @@
       if (it.keys === '*') { keys = '*'; break; }
       (keys || (keys = [])).indexOf(it.keys) < 0 && keys.push(it.keys);
     }
-    if (keys === '*') eachElement(el, dropStyle);
+    if (keys === '*') dropUnder(el, dropStyle);
     else if (keys) restyleUnder(el, keys);
     if (sib.length && el.parentNode) {
       var kids = el.parentNode._c, at = indexIn(el);
@@ -1241,7 +1376,8 @@
         for (var k = at + 1; k < kids.length; k++) {
           var x = kids[k];
           if (x.nodeType !== 1) continue;
-          if (si.deep) { dropStyle(x); eachElement(x, dropStyle); }
+          if (x._es !== true) { if (si.adj) break; continue; }
+          if (si.deep) { dropStyle(x); dropUnder(x, dropStyle); }
           else if (keyFits(x, si.keys)) restyle(x);
           if (si.adj) break;
         }
@@ -1256,17 +1392,16 @@
     (function walk(n) {
       for (var i = 0; i < n._c.length; i++) {
         var c = n._c[i];
-        if (c.nodeType !== 1) continue;
+        if (c._es !== true) continue;
         var fit = false;
         for (var k = 0; k < keys.length && !fit; k++) fit = keyFits(c, keys[k]);
         if (fit) {
-          var kept = map[c.__id] ? restyle(c) : (dropStyle(c), eachElement(c, dropStyle), false);
+          if (map[c.__id]) restyle(c); else { dropStyle(c); dropUnder(c, dropStyle); }
           // (what is between el and c renders again: its kept render holds c's)
           for (var p = c.parentNode; p && p !== el; p = p.parentNode) p._rj = null;
-          // (one that fits under c: when c's change left what is under it)
-          if (kept) walk(c);
-          continue;
         }
+        // (one that fits under c too: c's change left the styles there, or
+        // the rules they matched, inheritDown)
         walk(c);
       }
     })(el);
@@ -1280,6 +1415,7 @@
     scrollBumps++;
     textStamp++;
     barShow(n);
+    rxSaw(n);
     if (shadowCount) { stampUp(n); return; }
     for (; n; n = n.parentNode) n._rv = textStamp;
     if (virts.length) virtCheck(false);
@@ -1321,6 +1457,7 @@
     if (n && n.localName === 'style') { if (n.isConnected) styleSheetChanged(n, n._sheet); else changed(); return; }
     generation++;
     textStamp++;
+    rxSaw(n);
     if (shadowCount) { stampUp(n); return; }
     for (; n; n = n.parentNode) n._rv = textStamp;
   }
@@ -1832,6 +1969,8 @@
       if (!ref) c._i = at;
       c.parentNode = this;
       adopt(c, this.ownerDocument || this);
+      // (before anything is styled for it)
+      if (tnS) tnPut(this, c, at);
       if (isText(c) && (textEdit || wasEmpty === emptyEl(this))) textChanged(this);
       else treeChanged(this, c);
       queueMutation(this, 'childList', { addedNodes: [c], removedNodes: [], previousSibling: at > 0 ? this._c[at - 1] : null, nextSibling: ref || null });
@@ -1929,6 +2068,7 @@
     var wasEmpty = isText(c) ? emptyEl(p) : false;
     p._c.splice(i, 1);
     p._cv = (p._cv || 0) + 1;
+    if (tnS && (c._tn === tnS || (c.nodeType === 3 && (p._tn === tnS || p === tnDoc)))) tnTake(c);
     c.parentNode = null;
     if (isText(c) && (textEdit || wasEmpty === emptyEl(p))) textChanged(p);
     else treeChanged(p, null, c, i);
@@ -1984,6 +2124,7 @@
       var p = this.parentNode;
       var wasEmpty = p ? emptyEl(p) : false;
       this._data = v === null || v === undefined ? '' : String(v);
+      if (tnS && p && p._tn === tnS && this.nodeType === 3) tnOp('x\u0001' + this.__id + '\u0001' + rsxClean(this._data));
       if (!p || textEdit || wasEmpty === emptyEl(p)) textChanged(p);
       else changed();
       queueMutation(this, 'characterData', { oldValue: old });
@@ -2092,6 +2233,8 @@
       var root = this, all = t === '*', want = String(t).toLowerCase();
       return liveCollection(function () {
         var out = [];
+        var l = root === doc && !all && t === want && /^[a-z][a-z0-9-]*$/.test(want) ? tnKeyed(doc, oneKey(want), 'a') : null;
+        if (l) return l;
         eachElement(root, function (e) { if (all || e.localName === want || e._qname === t) out.push(e); });
         return out;
       });
@@ -2101,7 +2244,8 @@
       return liveCollection(function () {
         var out = [];
         if (!want.length) return out;
-        eachElement(root, function (e) {
+        eachKeyed(root, oneKey('.' + want[0]), function (e) {
+          if (want.length === 1) { out.push(e); return; }
           var have = (e.getAttribute('class') || '').split(/\s+/);
           for (var i = 0; i < want.length; i++) if (have.indexOf(want[i]) < 0) return;
           out.push(e);
@@ -2133,6 +2277,15 @@
     for (var i = 0; i < names.length; i++) Object.defineProperty(cls.prototype, names[i], Object.getOwnPropertyDescriptor(obj, names[i]));
   }
 
+  // fn for the elements under root with one of keys (keyedIn: a tag in
+  // lower case, #id, .class, [attribute), in tree order: of the document the
+  // host finds them, in its tree
+  function eachKeyed(root, keys, fn) {
+    var l = root === doc ? tnKeyed(doc, keys, 'a') : null;
+    if (l) { for (var i = 0; i < l.length; i++) fn(l[i]); return; }
+    var ks = keySplit(keys);
+    eachElement(root, function (e) { if (keyedIn(e, ks)) fn(e); });
+  }
   function eachElement(root, fn) {
     var stack = [];
     for (var i = root._c.length - 1; i >= 0; i--) stack.push(root._c[i]);
@@ -2253,6 +2406,7 @@
   // n and what renders it render again (a text or scroll change): across
   // a shadow root to its host, from a host's child to its slot
   function stampUp(n) {
+    rxSaw(n);
     for (var q = n; q; ) {
       q._rv = textStamp;
       if (shadowCount && q._sr) { var sl = slotsOf(q._sr)._all; for (var i = 0; i < sl.length; i++) for (var u = sl[i]; u && u !== q._sr; u = u.parentNode) u._rv = textStamp; }
@@ -2287,7 +2441,7 @@
   class DocumentFragment extends Node {
     get nodeType() { return 11; }
     get nodeName() { return '#document-fragment'; }
-    getElementById(id) { var f = null; eachElement(this, function (e) { if (e.id === id) { f = e; return true; } }); return f; }
+    getElementById(id) { return elementById(this, id); }
   }
   mixin(DocumentFragment, ParentNode);
 
@@ -2919,6 +3073,7 @@
       var i = this._find(n);
       var old = i < 0 ? null : this._attrs[i]._v;
       if (i < 0) this._attrs.push(new Attr(n, v, this)); else this._attrs[i]._v = v;
+      if (tnS && this._tn === tnS && old !== v) tnOp('=\u0001' + this.__id + '\u0001' + rsxClean(n) + '\u0001' + rsxClean(v));
       this._attrChanged(n, old, v);
     }
     setAttributeNS(ns, n, v) {
@@ -2931,6 +3086,7 @@
       if (i < 0) return;
       var old = this._attrs[i]._v;
       this._attrs.splice(i, 1);
+      if (tnS && this._tn === tnS) tnOp('r\u0001' + this.__id + '\u0001' + rsxClean(n));
       this._attrChanged(n, old, null);
     }
     removeAttributeNS(ns, n) { this.removeAttribute(n); }
@@ -2942,16 +3098,18 @@
     }
     setAttributeNode(a) { this.setAttribute(a.name, a.value); return null; }
     _attrChanged(n, old, v) {
+      // (el.style has the new text before anything is styled: an element
+      // with a styled one in it kept its old inline style when the attribute
+      // was removed. The attribute stays as it was written)
+      if (n === 'style' && !this._styleSync && this._style) {
+        var d = this._style;
+        d._owner = null; d.cssText = v || ''; d._owner = this;
+      }
       // (the value it had: no selector or inline style changes, nothing is
       // styled or drawn again. AG Grid sets the same style text on its
       // root at every resize; each one restyled the whole grid)
       if (old !== v) attrChanged(this, n, old, v);
       if (VALIDATION_ATTRS[n] && /^(input|select|textarea|button|option)$/.test(this.localName)) validityChanged(this.localName === 'option' ? this.parentNode : this);
-      if (n === 'style' && !this._styleSync && this._style) {
-        this._styleSync = true;
-        this._style.cssText = v || '';
-        this._styleSync = false;
-      }
       if (this._attrHook) this._attrHook(n, old, v);
       queueMutation(this, 'attributes', { attributeName: n, oldValue: old });
     }
@@ -3024,6 +3182,8 @@
       var r = new ShadowRoot(this, init);
       this.shadowRoot = init && init.mode === 'closed' ? null : r;
       this._sr = r;
+      if (tnS && this._tn === tnS) { r._tn = tnS; tnMap.set(r.__id, r); tnRootIs(r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
+      rxSaw(this);
       shadowCount++;
       shadowRoots.push(r);
       changed();
@@ -3092,7 +3252,7 @@
     showPopover() {
       if (!this.hasAttribute('popover')) throw new DOMException('Not a popover', 'NotSupportedError');
       if (this._popOpen) return;
-      this._popOpen = true; topAdd(this);
+      this._popOpen = true; tnStSaw(this); topAdd(this);
     }
     hidePopover() {
       if (!this._popOpen) return;
@@ -3693,7 +3853,7 @@
     }
     // a drawing changes only the canvas's own rendering (it and its
     // ancestors render again, no style changes)
-    _drawn() { this._v = (this._v || 0) + 1; var c = this.canvas; if (c && c.nodeType === 1) textChanged(c); else generation++; }
+    _drawn() { this._v = (this._v || 0) + 1; var c = this.canvas; if (c && c.nodeType === 1) { rxSaw(c); textChanged(c); } else generation++; }
     getContextAttributes() { return { alpha: true, colorSpace: 'srgb', desynchronized: false, willReadFrequently: !!this._wrf }; }
     save() { var c = {}; for (var k in this._s) c[k] = this._s[k]; c.m = this._s.m.slice(); c.dash = this._s.dash.slice(); this._stack.push(c); }
     restore() {
@@ -4010,11 +4170,11 @@
   // a drawn canvas in the render tree: the shapes as one SVG picture, the
   // text as spans over it, in the box the canvas has on the page (its
   // pixels stretched to the CSS size, as a browser shows them)
+  function canvasColor(t) { return t.alpha < 1 ? 'rgba(' + parseInt(t.color.slice(1, 3), 16) + ', ' + parseInt(t.color.slice(3, 5), 16) + ', ' + parseInt(t.color.slice(5, 7), 16) + ', ' + fmtNum(t.alpha) + ')' : normalizeColor(t.color); }
+  function canvasTextColor(t) { return { x: String(t.x), y: String(t.y), size: String(t.size), family: t.family, color: canvasColor(t), weight: t.weight, style: t.style, text: t.text }; }
   function canvasRender(n, o, cs) {
     var ctx = n._ctx, W = n.width, H = n.height;
     if (!ctx || !W || !H || !ctx._px && !ctx._items.length) return;
-    var cw = /^[\d.]+px$/.test(cs.width || '') ? parseFloat(cs.width) : W, ch = /^[\d.]+px$/.test(cs.height || '') ? parseFloat(cs.height) : H;
-    var kx = cw / W, ky = ch / H;
     var svg = '<svg xmlns="' + SVG_NS + '" width="' + W + '" height="' + H + '" viewBox="0 0 ' + W + ' ' + H + '">', texts = [];
     for (var i = 0; i < ctx._items.length; i++) {
       var it = ctx._items[i];
@@ -4026,12 +4186,20 @@
           (it.miter !== undefined && it.miter !== 4 ? ' stroke-miterlimit="' + fmtNum(it.miter) + '"' : '') + '/>';
     }
     svg += '</svg>';
+    // (for the host, which puts it in the canvas's box: tnCanvas)
+    if (!cs) {
+      o.w = String(W); o.h = String(H); o.tx = texts.map(canvasTextColor);
+      if (ctx._px) o.png = ctx._png(); else o.svg = svg;
+      return;
+    }
+    var cw = /^[\d.]+px$/.test(cs.width || '') ? parseFloat(cs.width) : W, ch = /^[\d.]+px$/.test(cs.height || '') ? parseFloat(cs.height) : H;
+    var kx = cw / W, ky = ch / H;
     var box = { display: 'block', position: 'absolute', left: '0px', top: '0px', width: fmtNum(cw) + 'px', height: fmtNum(ch) + 'px' };
     var kids = [ctx._px ? { i: n.__id + 'c0', t: 'img', s: box, a: {}, png: ctx._png() } : { i: n.__id + 'c0', t: 'svg:svg', s: box, a: { viewBox: '0 0 ' + W + ' ' + H }, svg: svg }];
     for (var j = 0; j < texts.length; j++) {
       var t = texts[j], size = t.size * ky;
       var s = { display: 'block', position: 'absolute', left: fmtNum(t.x * kx) + 'px', top: fmtNum(t.y * ky - size * 0.89) + 'px', 'font-size': fmtNum(size) + 'px',
-        'line-height': fmtNum(size) + 'px', 'font-family': t.family, color: t.alpha < 1 ? 'rgba(' + parseInt(t.color.slice(1, 3), 16) + ', ' + parseInt(t.color.slice(3, 5), 16) + ', ' + parseInt(t.color.slice(5, 7), 16) + ', ' + fmtNum(t.alpha) + ')' : normalizeColor(t.color),
+        'line-height': fmtNum(size) + 'px', 'font-family': t.family, color: canvasColor(t),
         'white-space': 'pre' };
       if (t.weight !== '400') s['font-weight'] = t.weight;
       if (t.style !== 'normal') s['font-style'] = t.style;
@@ -4110,7 +4278,7 @@
       // (the event first: a listener can cancel the reset, HTML 4.10.21.4)
       if (!dispatch(this, new Event('reset', { bubbles: true, cancelable: true }))) return;
       this.elements.forEach(function (e) {
-        if (e.localName === 'select') { e.options.forEach(function (o) { o._selected = undefined; }); return; }
+        if (e.localName === 'select') { e.options.forEach(function (o) { o._selected = undefined; }); rxSaw(e); return; }
         if (e._checked !== undefined) e._checked = undefined;
         if (e.localName === 'input' && e.type === 'file') e._files = null;
         var was = e.value;
@@ -4478,6 +4646,7 @@
       var s = selectOf(this);
       if (v && s && !s.multiple) s.options.forEach(function (o) { o._selected = false; });
       this._selected = !!v;
+      if (s) rxSaw(s);
       changed();
     }
     get defaultSelected() { return this.hasAttribute('selected'); }
@@ -4495,9 +4664,9 @@
     get length() { return this.options.length; }
     get selectedOptions() { return NodeList(this.options.filter(function (o) { return o.selected; })); }
     get selectedIndex() { var o = this.options; for (var i = 0; i < o.length; i++) if (o[i].selected) return i; return -1; }
-    set selectedIndex(i) { var o = this.options; for (var k = 0; k < o.length; k++) o[k]._selected = k === i; changed(); }
+    set selectedIndex(i) { var o = this.options; for (var k = 0; k < o.length; k++) o[k]._selected = k === i; rxSaw(this); changed(); }
     get value() { var i = this.selectedIndex; return i < 0 ? '' : this.options[i].value; }
-    set value(v) { var o = this.options, hit = false; for (var k = 0; k < o.length; k++) { var on = !hit && o[k].value === String(v); o[k]._selected = on; if (on) hit = true; } changed(); }
+    set value(v) { var o = this.options, hit = false; for (var k = 0; k < o.length; k++) { var on = !hit && o[k].value === String(v); o[k]._selected = on; if (on) hit = true; } rxSaw(this); changed(); }
     get form() { return formOf(this); }
     get labels() { return labelsOf(this); }
     get validity() { return validity; }
@@ -4733,12 +4902,9 @@
     importNode(n, deep) { var c = n.cloneNode(!!deep); adopt(c, this); return c; }
     adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); adopt(n, this); return n; }
     getElementById(id) {
-      id = String(id);
-      var f = null;
-      eachElement(this, function (e) { if (e.getAttribute('id') === id) { f = e; return true; } });
-      return f;
+      return elementById(this, id);
     }
-    getElementsByName(n) { var out = []; eachElement(this, function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
+    getElementsByName(n) { var out = []; eachKeyed(this, oneKey('[name'), function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
     elementFromPoint(x, y) { var e = hitTest(x, y); return shadowCount && e ? retarget(e, this) : e; }
     caretRangeFromPoint(x, y) {
       var e = hitTest(x, y);
@@ -5246,6 +5412,7 @@
       dispatch(old, new FocusEvent('focusout', { bubbles: true, relatedTarget: el, view: G }));
     }
     doc._active = el;
+    rxSaw(old); rxSaw(el);
     if (el) el._dirty = false;
     pointerStateChanged(old, el, true);
     // (the focused element is scrolled into view unless the caller says
@@ -5814,6 +5981,7 @@
     takeRecords() { var r = this._records; this._records = []; return r; }
   }
   function queueMutation(target, type, x) {
+    if (calm) calmNote(target, type, x);
     if (!observers.length) return;
     for (var i = 0; i < observers.length; i++) {
       var o = observers[i];
@@ -6778,6 +6946,7 @@
   // nothing else holds yet), or with no root as a list of nodes without a
   // parent
   function htmlBuild(f, root, d) {
+    if (root && tnS && (root === tnDoc || root._tn === tnS)) tnStop();
     var top = root ? root._c : [], cur = root, c = top, open = [], i = 0, n = f.length;
     while (i < n) {
       var op = f[i++], x;
@@ -6967,12 +7136,29 @@
   // ---- selectors -----------------------------------------------------------
 
   var selectorCache = {};
+  // (a comma escaped, in a string or in brackets is part of a selector:
+  // `.transition-\\[color\\,box-shadow\\]`, `[data-x="a,b"]`)
+  function splitSelectors(t) {
+    if (!/[\\"'\[]/.test(t)) return splitComma(t);
+    var out = [], depth = 0, start = 0, q = 0;
+    for (var i = 0; i < t.length; i++) {
+      var c = t.charCodeAt(i);
+      if (c === 92) { i++; continue; }
+      if (q) { if (c === q) q = 0; continue; }
+      if (c === 34 || c === 39) q = c;
+      else if (c === 40 || c === 91) depth++;
+      else if (c === 41 || c === 93) depth--;
+      else if (c === 44 && depth === 0) { out.push(t.slice(start, i).trim()); start = i + 1; }
+    }
+    out.push(t.slice(start).trim());
+    return out;
+  }
   function parseSelectorList(text) {
     text = String(text);
     var c = selectorCache[text];
     if (c) return c;
     var list = [];
-    var parts = splitComma(text);
+    var parts = splitSelectors(text);
     for (var i = 0; i < parts.length; i++) {
       var s = parseComplex(parts[i]);
       if (!s) throw DOMException("Failed to execute 'querySelectorAll' on 'Document': '" + text + "' is not a valid selector.", 'SyntaxError');
@@ -7211,6 +7397,8 @@
   // compound with :host matches
   var shadowCtx = null;
   function upEl(n) {
+    // (a shadow tree's selectors do not see out of it)
+    if (shadowCtx && n === shadowCtx.host) return null;
     var p = n.parentNode;
     if (p && p.nodeType === 1) return p;
     return p && shadowCtx && p === shadowCtx ? p.host : null;
@@ -7229,6 +7417,32 @@
       for (var t = siblingElement(el, -1); t; t = siblingElement(t, -1)) if (matchFrom(t, parts, k + 1, scope)) return true;
       return false;
     }
+    return false;
+  }
+  // :has() of a selector of more than one compound: the first of them is
+  // what the combinator it starts with says to el, the others from there on
+  function hasRel(el, rel) {
+    var side = rel.rel === '+' || rel.rel === '~', q = rel._sub || subjectNeed(rel), st = [], c, i;
+    if (side) for (c = siblingElement(el, 1); c; c = siblingElement(c, 1)) st.push(c);
+    else for (i = 0; i < el._c.length; i++) st.push(el._c[i]);
+    while (st.length) {
+      var n = st.pop(), v;
+      if (n._attrs === undefined) continue;
+      if ((q.cls === null || ((v = attrOf(n, 'class')) !== null && v.indexOf(q.cls) >= 0)) && relFrom(n, rel, 0, el)) return true;
+      for (i = 0; i < n._c.length; i++) st.push(n._c[i]);
+    }
+    return false;
+  }
+  function relFrom(n, rel, k, el) {
+    var parts = rel.parts, a;
+    if (!matchCompound(n, parts[k].c, el)) return false;
+    var last = k + 1 >= parts.length, comb = last ? rel.rel || ' ' : parts[k].comb;
+    if (comb === '>') { a = n.parentNode; return last ? a === el : !!a && a.nodeType === 1 && relFrom(a, rel, k + 1, el); }
+    if (comb === ' ') {
+      for (a = n.parentNode; a && a.nodeType === 1; a = a.parentNode) if (last ? a === el : relFrom(a, rel, k + 1, el)) return true;
+      return false;
+    }
+    for (a = siblingElement(n, -1); a; a = comb === '~' ? siblingElement(a, -1) : null) if (last ? a === el : relFrom(a, rel, k + 1, el)) return true;
     return false;
   }
   function attrValue(el, name) {
@@ -7333,13 +7547,12 @@
           var rk = rel._ck;
           if (rk === undefined) rk = rel._ck = relClassNeed(rel);
           if (rk !== null && el.ownerDocument === doc && !(shadowCount && inShadowScope(el)) && !docClasses()[rk]) continue;
-          if (rel.rel === '+' || rel.rel === '~') {
+          if (rel.parts.length > 1) found = hasRel(el, rel);
+          else if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
-          } else {
-            eachElement(el, function (d) {
-              if ((rel.rel !== '>' || d.parentNode === el) && matchComplex(d, rel, el)) { found = true; return true; }
-            });
-          }
+          } else if (rel.rel === '>') {
+            for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk]._attrs !== undefined && matchComplex(el._c[hk], rel, el)) found = true;
+          } else found = selectIn(el, [rel._sub || subjectNeed(rel)], el, true).length > 0;
           if (found) return true;
         }
         return false;
@@ -7418,15 +7631,365 @@
   }
 
   function querySelectorAll(root, s, firstOnly) {
-    var list = parseSelectorList(s);
-    var out = [];
-    var scope = root.nodeType === 1 ? root : null;
-    eachElement(root, function (el) {
-      for (var i = 0; i < list.length; i++) {
-        if (!list[i].pseudo && matchComplex(el, list[i], scope)) { out.push(el); return firstOnly ? true : undefined; }
+    var list = parseSelectorList(s), need = [];
+    for (var i = 0; i < list.length; i++) if (!list[i].pseudo) need.push(list[i]._sub || subjectNeed(list[i]));
+    return need.length ? selectIn(root, need, root.nodeType === 1 ? root : null, firstOnly) : [];
+  }
+  // the elements under root one of the selectors matches (need: each one's
+  // subjectNeed), in tree order; firstOnly: the first
+  function selectIn(root, need, scope, firstOnly) {
+    // (what each selector's subject must have, looked at before it is
+    // matched: most elements end there. Next.js's loader asks for
+    // `script[src="…"],script[src^="…"]` once a chunk, and each walked
+    // reui.io's 4 000 elements through matchComplex twice, 45 ms)
+    var out = [], q, v, i, j, stack = [], c = root._c, seen = 0;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      // (an element: only they have _attrs)
+      if (at === undefined) continue;
+      // (a large tree: asked of the host's table of it)
+      if (++seen === TN_WALK && tnOn) {
+        var got = tnSearch(root, need, firstOnly ? 'f' : 'a');
+        if (got !== null) {
+          if (tnCheckOn) tnCompare(got, root, need, scope, firstOnly);
+          return got;
+        }
       }
-    });
+      var ln = n.localName;
+      for (i = 0; i < need.length; i++) {
+        q = need[i];
+        if (q.tag !== null && ln !== q.tag && (n.namespaceURI === HTML_NS || ln.toLowerCase() !== q.tag)) continue;
+        if (q.id !== null && attrOf(n, 'id') !== q.id) continue;
+        if (q.cls !== null && ((v = attrOf(n, 'class')) === null || v.indexOf(q.cls) < 0)) continue;
+        if (q.attr !== null && attrOf(n, q.attr) === null && n.namespaceURI === HTML_NS) continue;
+        if (!matchComplex(n, q.sel, scope)) continue;
+        out.push(n);
+        if (firstOnly) return out;
+        break;
+      }
+      c = n._c;
+      for (j = c.length - 1; j >= 0; j--) stack.push(c[j]);
+    }
     return out;
+  }
+  // ---- the host's table of the document's elements (style/ dom_nodes.rs)
+  // The host has the document's tree: every element and text, told once
+  // (rsxStart: when styles are first asked of it, or when searches through
+  // more than TN_WALK elements have come, TN_START elements walked), then
+  // each change with the next request. Its rules and styles read the
+  // elements there, and a large search is the host's. What a selector asks
+  // that is not of the tree and the attributes (a pseudo-class) is matched
+  // here. An element out of the document, or in a shadow tree, is told when
+  // it is asked about (tnHas), with the tree it is in. tnS: the session
+  // the tree was told in, on each element told (_tn); 0: nothing told.
+  var TN_WALK = 64, TN_START = 3000, tnOn = true, tnCheckOn = false, tnS = 0, tnWork = 0, tnDoc = null, tnMap = null;
+  var tnN = { told: 0, asked: 0, ops: 0, checked: 0, bad: [] };
+  // what only this side knows of an element (h: why it is drawn here, its
+  // inline style, what its attributes stand for, its scroll): tnLate those
+  // where it may have changed, tnSpec those with a reason to be drawn here
+  var tnLate = new Set(), tnSpec = new Set(), tnWhole = -1, tnSpecG = -1, tnBase = null;
+  function tnStop() { tnS = 0; rsxDoc = null; rsxRs = null; rsxOps = []; tnMap = null; tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; }
+  function tnOp(o) {
+    rsxOps.push(o);
+    // (nothing has asked for long: told anew when something does)
+    if (rsxOps.length > 20000) { tnStop(); tnWork = 0; }
+  }
+  // something changed at or under n that the host's tree does not say
+  function rxSaw(n) { if (n && tnS && rxOn) tnLate.add(n); }
+  // the elements of states only this side knows (y: a letter each, and the
+  // names of custom states), told when something changed since: c checked,
+  // i indeterminate, p placeholder shown, m modal, o an open popover; v, x
+  // valid or not, r, R in range or out of it (once a sheet reads those)
+  var tnSt = new Set(), tnStG = -1, tnStV = false, TN_ST = /^(input|textarea|select|button|form|fieldset|dialog)$/;
+  function tnStSaw(n) { if (n && tnS && n._tn === tnS) tnSt.add(n); }
+  function tnStOf(n) {
+    var ln = n.localName, o = '', P = matchPseudo;
+    if (ln === 'input' || ln === 'textarea') {
+      if (P(n, TN_SC)) o += 'c';
+      if (P(n, TN_SI)) o += 'i';
+      if (P(n, TN_SP)) o += 'p';
+    }
+    if (n._modal) o += 'm';
+    if (n._popOpen) o += 'o';
+    if (tnStV && ln !== 'dialog') {
+      if (P(n, TN_SV)) o += 'v'; else if (P(n, TN_SX)) o += 'x';
+      if (P(n, TN_SR)) o += 'r'; else if (P(n, TN_SO)) o += 'R';
+    }
+    if (n._internals) n._internals.states.forEach(function (v) { o += ' ' + rsxClean(String(v)) + ' '; });
+    return o;
+  }
+  var TN_SC = { n: 'checked' }, TN_SI = { n: 'indeterminate' }, TN_SP = { n: 'placeholder-shown' }, TN_SV = { n: 'valid' }, TN_SX = { n: 'invalid' }, TN_SR = { n: 'in-range' }, TN_SO = { n: 'out-of-range' };
+  function tnStTell() {
+    if (tnStG === generation || !tnS) return;
+    tnStG = generation;
+    tnSt.forEach(function (n) {
+      if (n._tn !== tnS) { tnSt.delete(n); return; }
+      var v = tnStOf(n);
+      if (v !== n._tnY) { n._tnY = v; rxSaw(n); rsxOps.push('y\u0001' + n.__id + '\u0001' + v); }
+    });
+  }
+  function tnTree(n, f) {
+    var at = n._attrs, k = n._c, html = n.namespaceURI === HTML_NS, ln = n.localName, late = n._tnH !== undefined;
+    f.push('e', n.__id, html ? '' : n.namespaceURI === SVG_NS ? 's' : 'x', rsxClean(ln), at.length);
+    for (var i = 0; i < at.length; i++) {
+      var an = at[i].name;
+      f.push(rsxClean(an), rsxClean(at[i]._v));
+      if (an === 'style' || (html && an === 'disabled')) late = true;
+    }
+    n._tn = tnS;
+    tnMap.set(n.__id, n);
+    if ((html && TN_ST.test(ln)) || n._popOpen || n._internals) { n._tnY = ''; tnSt.add(n); tnStG = -1; }
+    if (rxOn && (late || (html && (RX_SAID.test(ln) || (ln === 'canvas' && n._ctx))) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; n._tnC = undefined; tnLate.add(n); }
+    var sr = n._sr;
+    if (sr) {
+      sr._tn = tnS;
+      tnMap.set(sr.__id, sr);
+      tnRootIs(sr);
+      f.push('R', sr.__id, sr._slotMode === 'manual' ? 'm' : '');
+      tnKids(sr._c, f);
+      f.push('/');
+    }
+    tnKids(k, f);
+    f.push('/');
+  }
+  function tnKids(k, f) { for (var j = 0; j < k.length; j++) { var c = k[j]; if (c._attrs !== undefined) tnTree(c, f); else if (c.nodeType === 3) f.push('t', c.__id, rsxClean(c._data)); } }
+  function tnPut(p, c, at) {
+    if (p !== tnDoc && p._tn !== tnS) return;
+    var f = ['+', p.__id, 0], k = p._c, el = c._attrs !== undefined;
+    if (!el && (c.nodeType !== 3 || p === tnDoc)) return;
+    for (var i = at + 1; i < k.length; i++) if (k[i]._attrs !== undefined || k[i].nodeType === 3) { f[2] = k[i].__id; break; }
+    if (el) tnTree(c, f); else f.push('t', c.__id, rsxClean(c._data));
+    tnOp(f.join('\u0001'));
+  }
+  function tnTake(c) {
+    tnOp('-\u0001' + c.__id);
+    if (!tnS || c._attrs === undefined) return;
+    var st = [c];
+    while (st.length) {
+      var n = st.pop();
+      n._tn = 0;
+      tnMap.delete(n.__id);
+      for (var i = 0; i < n._c.length; i++) if (n._c[i]._attrs !== undefined) st.push(n._c[i]);
+      if (n._sr) st.push(n._sr);
+    }
+  }
+  // the document's tree, after R
+  function tnTell() {
+    tnS = rsxSession; tnDoc = doc; tnMap = new Map(); tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; tnWhole = rxWhole;
+    var f = ['+', doc.__id, 0];
+    for (var i = 0; i < doc._c.length; i++) if (doc._c[i]._attrs !== undefined) tnTree(doc._c[i], f);
+    rsxOps.push(f.join('\u0001'));
+    tnN.told++;
+  }
+  // el is in the host's tree, told now when it is not
+  function tnHas(el) {
+    if (!el || el._tn === tnS) return;
+    var r = el, f = ['+', 0, 0];
+    for (var p = r.parentNode; p; p = r.parentNode) { if (p.nodeType === 1) r = p; else if (p.nodeType === 11 && p.host) r = p.host; else break; }
+    tnTree(r, f);
+    rsxOps.push(f.join('\u0001'));
+  }
+  // what of n only this side knows, as h says it
+  function tnDrawn(n, run) {
+    var html = n.namespaceURI === HTML_NS, svg = n.namespaceURI === SVG_NS;
+    var why = (n._sr && n._sr._slotMode === 'manual' ? 'S' : '') + (n._top ? 'P' : '') + (n._virt ? 'V' : '') + run +
+      (doc._active === n ? 'F' : '') + (html && n.localName === 'button' && n.disabled ? 'D' : '');
+    var a = '', more = '', f = n._rxOut ? 'O' : '';
+    if (html && RX_SAID.test(n.localName)) {
+      var o = { t: n.localName }, at = nodeAttrs(n), pic = nodePicture(n, o, at);
+      if (pic) { f += 'L'; if (o.a) at = o.a; }
+      a = at ? JSON.stringify(at) : '{}';
+      delete o.a;
+      if (o.t === n.localName) delete o.t;
+      for (var k in o) { more = JSON.stringify(o); break; }
+    }
+    return why + '\u0001' + rxInlineOf(n) + '\u0001' + rsxClean(a) + '\u0001' + (n._sTop || n._sLeft ? (n.scrollTop || n.scrollLeft ? '[' + n.scrollLeft + ',' + n.scrollTop + ']' : '') : '') + '\u0001' + f + '\u0001' + rsxClean(more);
+  }
+  var TN_PLAIN = '\u0001\u0001\u0001\u0001\u0001';
+  // the elements whose node says more than their attributes (a control's
+  // value, a picture's source), and those whose children are not rendered
+  var RX_SAID = /^(input|textarea|select|img|object|embed)$/, RX_CLOSED = /^(textarea|select|template)$/;
+  // what n is a part of: an <option> its <select>, a <source> its picture
+  function tnPartOf(n) {
+    for (var p = n.parentNode, i = 0; p && i < 3; p = p.parentNode, i++) {
+      if (RX_CLOSED.test(p.localName)) { tnDrawnTell(p); return; }
+      if (p.localName === 'picture') { for (var j = 0; j < p._c.length; j++) if (p._c[j].localName === 'img') tnDrawnTell(p._c[j]); return; }
+    }
+  }
+  // what changed since the last render that the tree's changes do not say
+  function tnFlush() {
+    tnStTell();
+    var l = tnLate, seen = '', ids = new Set();
+    tnLate = new Set();
+    // (once a change: a page's render asks for many boxes)
+    if (tnSpecG !== generation) { tnSpecG = generation; tnSpec.forEach(function (n) { if (!l.has(n)) tnDrawnTell(n); }); }
+    if (!l.size && tnWhole === rxWhole) return;
+    var base = resolveURL('');
+    if (base !== tnBase) { tnBase = base; tnMap.forEach(function (n) { if (n.localName === 'img') l.add(n); }); }
+    l.forEach(function (n) {
+      tnDrawnTell(n);
+      tnPartOf(n);
+      // (in a shadow tree: its host)
+      while (n && n._tn !== tnS) n = n.nodeType === 11 && n.host ? n.host : n.parentNode;
+      if (n && !ids.has(n.__id)) { ids.add(n.__id); seen += (seen ? ',' : '') + n.__id; }
+    });
+    if (tnWhole !== rxWhole) { tnWhole = rxWhole; seen = '*'; }
+    if (seen) rsxOps.push('v\u0001' + seen);
+  }
+  // (what is drawn on a canvas, i, when that changed)
+  function tnCanvas(n) {
+    var c = n._ctx, k = c ? c._v + ',' + c._items.length + ',' + n.width + ',' + n.height : undefined;
+    if (k === n._tnC) return;
+    n._tnC = k;
+    var o = {};
+    canvasRender(n, o, null);
+    rsxOps.push('i\u0001' + n.__id + '\u0001' + (o.w ? rsxClean(JSON.stringify(o)) : ''));
+  }
+  function tnDrawnTell(n) {
+    if (n._tn !== tnS || n._attrs === undefined) { tnSpec.delete(n); return; }
+    if (n.localName === 'canvas' && n.namespaceURI === HTML_NS) tnCanvas(n);
+    // (animations and transitions that run: R, and the values they give it
+    // now, m; letters for a reason when those are not to be had)
+    var run = '', m;
+    if (rxRunning(n)) { m = rxRuns(n); run = m === null ? (n._tr ? 'T' : '') + (n._ab ? 'B' : '') + (n._anims ? 'A' : '') + (n._waapi && n._waapi.length ? 'W' : '') : 'R'; }
+    if (m === null) m = undefined;
+    if (m !== n._tnM) { rsxOps.push('m\u0001' + n.__id + '\u0001' + (m === undefined ? '' : '1') + '\u0001' + (m || '')); n._tnM = m; }
+    var h = tnDrawn(n, run);
+    if (h !== (n._tnH === undefined ? TN_PLAIN : n._tnH)) {
+      rsxOps.push('h\u0001' + n.__id + '\u0001' + h);
+      n._tnH = h === TN_PLAIN ? undefined : h;
+    }
+    if (h.charCodeAt(0) !== 1) tnSpec.add(n); else tnSpec.delete(n);
+  }
+  // (__webdom.treeCheck: the host's tree beside this one)
+  function tnDump() {
+    return (function walk(n) {
+      var o = String(n.__id), t = n.nodeType;
+      if (t === 3) return o + '=' + rsxClean(n._data) + '/';
+      if (t === 1) { o += '<' + (n.namespaceURI === HTML_NS ? '' : n.namespaceURI === SVG_NS ? 's' : 'x') + ':' + n.localName; for (var a = 0; a < n._attrs.length; a++) o += ' ' + rsxClean(n._attrs[a].name) + '=' + rsxClean(n._attrs[a]._v); }
+      if (n._sr) o += '\n#' + walk(n._sr);
+      // (the children in the flat tree, where they are others)
+      if (n._sr || (t === 1 && n.localName === 'slot' && n.namespaceURI === HTML_NS && shadowRootOf(n) && shadowRootOf(n)._slotMode !== 'manual')) o += ' ~' + flatKids(n).filter(function (k) { return k.nodeType === 1 || k.nodeType === 3; }).map(function (k) { return k.__id; }).join(',');
+      for (var i = 0; i < n._c.length; i++) if (n._c[i].nodeType === 1 || (t !== 9 && n._c[i].nodeType === 3)) o += '\n' + walk(n._c[i]);
+      return o + '/';
+    })(doc);
+  }
+  function tnTreeCheck() {
+    if (!tnS || tnDoc !== doc) return 'not told';
+    var a = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + 'c'), b = tnDump();
+    rsxOps = [];
+    if (a === b) return 'same';
+    var i = 0;
+    while (i < a.length && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+    return 'differs at ' + i + ': ' + JSON.stringify(a.slice(Math.max(0, i - 60), i + 80)) + ' here ' + JSON.stringify(b.slice(Math.max(0, i - 60), i + 80));
+  }
+  // the selector as the host's table reads it, '' for one it does not
+  function tnSel(sel) {
+    if (sel._tns !== undefined) return sel._tns;
+    var out = [sel.parts.length], ok = true;
+    for (var i = 0; i < sel.parts.length && ok; i++) {
+      var c = sel.parts[i].c, p = i + 1 < sel.parts.length ? sel.parts[i].comb : '-';
+      if (p !== '-' && p !== ' ' && p !== '>' && p !== '+' && p !== '~') ok = false;
+      out.push(p, c.length);
+      for (var j = 0; j < c.length && ok; j++) {
+        var x = c[j];
+        if (x.t === 'tag') out.push('t', x.v, x.raw === undefined ? x.v : x.raw, '', '', '');
+        else if (x.t === 'id') out.push('i', x.v, '', '', '', '');
+        else if (x.t === 'class') out.push('c', x.v, '', '', '', '');
+        else if (x.t === 'attr') out.push('a', x.op ? x.v : '', x.n, x.op || '', x.i ? 1 : '', HTML_CI_ATTRS.test(x.n) ? 1 : '');
+        else ok = false;
+      }
+    }
+    for (var k = 0; k < out.length && ok; k++) if (typeof out[k] === 'string' && /[\u0000\u0001]/.test(out[k])) ok = false;
+    Object.defineProperty(sel, '_tns', { value: ok ? out.join('\u0001') : '', enumerable: false });
+    return sel._tns;
+  }
+  // the elements under root that need's selectors match, null when it is
+  // for webapi.js to find them
+  function tnSearch(root, need, how) {
+    if (root !== doc && !(tnS && root._tn === tnS) && !root.isConnected) return null;
+    var sels = '';
+    for (var i = 0; i < need.length; i++) { var t = tnSel(need[i].sel); if (!t) return null; sels += '\u0001' + t; }
+    return tnAsk(root, sels, how);
+  }
+  function tnAsk(root, sels, how) {
+    if (!rcssOn || typeof __hostSync !== 'function' || doc.contentType === 'application/xhtml+xml') return null;
+    if (!tnS || tnDoc !== doc) {
+      // (a few searches do not pay for the telling: about the cost of two)
+      if (tnDoc !== doc) { tnStop(); tnDoc = doc; tnWork = 0; }
+      tnWork += 1000;
+      if (tnWork <= TN_START) return null;
+      rsxStart();
+    }
+    for (var a = 0; a < 2; a++) {
+      if (root !== doc && root._tn !== tnS) return null;
+      tnN.asked++; tnN.ops += rsxOps.length;
+      rsxOps.push('q\u0001' + tnS + '\u0001' + root.__id + '\u0001' + how + sels);
+      var ans = __hostSync('\u0001S' + rsxOps.join('\u0000'));
+      rsxOps = [];
+      if (typeof ans === 'string' && ans !== '!' && /^[\d,]*$/.test(ans)) {
+        var out = [], l = ans ? ans.split(',') : out;
+        for (var i = 0; i < l.length; i++) out.push(tnMap.get(+l[i]));
+        return out;
+      }
+      // (a new host, after a snapshot: told again; one without the table)
+      if (ans !== '!' || a) { tnOn = false; tnStop(); return null; }
+      rsxStart(true);
+    }
+    return null;
+  }
+  // the topmost elements under root with one of keys (keyedIn), null when
+  // it is for webapi.js to find them
+  // (how 'a': all of them, in tree order)
+  function tnKeyed(root, keys, how) {
+    if (!tnOn || !tnS || (root !== doc && root._tn !== tnS)) return null;
+    var sels = '';
+    for (var k in keys) {
+      if (!keys[k]) continue;
+      var c = k.charAt(0), v = k.slice(1);
+      if (c === ':' || /[\u0000\u0001]/.test(k)) return null;
+      sels += '\u00011\u0001-\u00011\u0001' + (c === '#' ? ['i', v, '', '', '', ''] : c === '.' ? ['c', v, '', '', '', ''] : c === '[' ? ['a', '', v, '', '', ''] : ['t', k, k, '', '', '']).join('\u0001');
+    }
+    return sels ? tnAsk(root, sels, how || 't') : null;
+  }
+  // (__webdom.nodesCheck: each search of the host's done here as well)
+  function tnCompare(got, root, need, scope, firstOnly) {
+    tnN.checked++;
+    tnOn = false;
+    var own = selectIn(root, need, scope, firstOnly);
+    tnOn = true;
+    var same = own.length === got.length;
+    for (var i = 0; i < own.length && same; i++) same = own[i] === got[i];
+    if (!same && tnN.bad.length < 20) tnN.bad.push(need.map(function (q) { return q.sel._tns; }).join(' | ').replace(/\u0001/g, ' ') + ': ' + own.length + ' here, ' + got.length + ' of the host');
+  }
+  function subjectNeed(sel) {
+    var c = sel.parts[0].c, o = { sel: sel, tag: null, id: null, cls: null, attr: null };
+    for (var i = 0; i < c.length; i++) {
+      if (c[i].t === 'tag') o.tag = c[i].v;
+      else if (c[i].t === 'id') o.id = c[i].v;
+      else if (c[i].t === 'class') o.cls = c[i].v;
+      else if (c[i].t === 'attr') o.attr = c[i].n;
+    }
+    // (an id or a class says more than an attribute)
+    if (o.id !== null || o.cls !== null) o.attr = null;
+    Object.defineProperty(sel, '_sub', { value: o, enumerable: false });
+    return o;
+  }
+  // the first element under root, in tree order, whose id is id
+  function elementById(root, id) {
+    id = String(id);
+    if (!id) return null;
+    var stack = [], c = root._c, i;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      if (at === undefined) continue;
+      for (i = 0; i < at.length; i++) if (at[i].name === 'id') { if (at[i]._v === id) return n; break; }
+      c = n._c;
+      for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    }
+    return null;
   }
 
   var hoverEl = null;
@@ -7756,8 +8319,27 @@
     constructor(cond, rules) { super(4, ''); this.conditionText = cond; this.media = { mediaText: cond, length: 1 }; this.cssRules = rules; }
   }
   class CSSStyleSheet {
-    constructor(owner) { var opts = owner && !(owner instanceof Node) ? owner : null; if (opts) owner = null; this._opts = opts; this.ownerNode = owner || null; this.cssRules = []; this._disabled = false; this.href = null; this.type = 'text/css'; this.title = null; this.media = { mediaText: '', length: 0 }; this._rules = []; this._order = sheetOrder++; if (opts) { if (opts.media) this.media = typeof opts.media === 'string' ? opts.media : opts.media.mediaText || ''; if (opts.disabled) this._disabled = true; } }
+    constructor(owner) { var opts = owner && !(owner instanceof Node) ? owner : null; if (opts) owner = null; this._opts = opts; this.ownerNode = owner || null; this._lz = null; this.cssRules = []; this._disabled = false; this.href = null; this.type = 'text/css'; this.title = null; this.media = { mediaText: '', length: 0 }; this._rules = []; this._order = sheetOrder++; if (opts) { if (opts.media) this.media = typeof opts.media === 'string' ? opts.media : opts.media.mediaText || ''; if (opts.disabled) this._disabled = true; } }
     get rules() { return this.cssRules; }
+    // (a sheet that stays in the host, lzSheet: its rules are made when
+    // something reads them all)
+    get cssRules() { if (this._lz && !this._lz.full) lzFull(this); return this._cr; }
+    set cssRules(v) { this._cr = v; }
+    // (text read into the sheet: kept in the host when it can be)
+    _load(text) {
+      var lz = rcssWhole && text.length >= LZ_ENOUGH ? lzRead(text) : null;
+      if (!lz) { this._lz = null; this.cssRules = parseSheetText(text, this).cssRules; this._rebuild(); return; }
+      if (lz.imports) this._imports = (this._imports || []).concat(lz.imports);
+      this._text = null; this._dirty = false; this._cr = []; this.__rules = null; this.__index = null; this.__pindex = null;
+      this._lz = lz;
+      if (lz.pseudo) this.__pseudo = true;
+      if (lz.backdrop) this.__backdrop = true;
+      if (!sheetQuiet) changed();
+    }
+    // the rules' count, and what stands for them as they are now (not
+    // made for it)
+    get _count() { return this._lz ? this._lz.n : this._rules.length; }
+    get _as() { this._clean(); return this._lz || this._index; }
     // (a sheet switched off or on restyles the page, CSSOM 6.1)
     get disabled() { return this._disabled; }
     set disabled(v) { v = !!v; if (v !== this._disabled) { this._disabled = v; changed(); } }
@@ -7772,22 +8354,26 @@
     deleteRule(index) { this.cssRules.splice(index, 1); this._later(); }
     addRule(sel, body, index) { return this.insertRule(sel + '{' + body + '}', index === undefined ? this.cssRules.length : index); }
     removeRule(i) { this.deleteRule(i); }
-    replaceSync(text) { var tmp = parseSheetText(String(text), this); this.cssRules = tmp.cssRules; this._rebuild(); }
+    replaceSync(text) { var tmp = parseSheetText(String(text), this); this._lz = null; this.cssRules = tmp.cssRules; this._rebuild(); }
     replace(text) { this.replaceSync(text); return Promise.resolve(this); }
     // (a CSS-in-JS library adds its rules one by one, each where its group
     // is: the rules are read and indexed again when they are next used, not
     // for each; a rebuild for each made a page's 2 000 rules take seconds)
-    _later() { this._dirty = true; if (!sheetQuiet) changed(); }
-    _flush() { if (this._dirty) { this._dirty = false; var q = sheetQuiet; sheetQuiet = true; try { this._rebuild(); } finally { sheetQuiet = q; } } }
+    _later() {
+      if (this._lz) { if (!this._lz.full) lzFull(this); this._lz = null; }
+      this._dirty = true; if (!sheetQuiet) changed();
+    }
+    _flush() { if (this._dirty) { this._dirty = false; var q = sheetQuiet; sheetQuiet = true; try { this._rebuild(); } finally { sheetQuiet = q; } } if (this._lz && !this._lz.full) lzFull(this); }
+    _clean() { if (this._dirty) this._flush(); }
     get _rules() { this._flush(); return this.__rules; }
     set _rules(v) { this.__rules = v; }
     get _index() { this._flush(); return this.__index; }
     set _index(v) { this.__index = v; }
     get _pindex() { this._flush(); return this.__pindex; }
     set _pindex(v) { this.__pindex = v; }
-    get _pseudo() { this._flush(); return this.__pseudo; }
+    get _pseudo() { this._clean(); return this.__pseudo; }
     set _pseudo(v) { this.__pseudo = v; }
-    get _backdrop() { this._flush(); return this.__backdrop; }
+    get _backdrop() { this._clean(); return this.__backdrop; }
     set _backdrop(v) { this.__backdrop = v; }
     _collect(top) {
       var self = this;
@@ -7797,9 +8383,15 @@
           if (r.type === 1) {
             var list;
             // (parsed by CssParse with the sheet, rcssSheet)
-            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; }
+            var src = null;
+            if (r._rs !== undefined && r._rsT === r.selectorText) { if (!r._rs) continue; list = r._rs; src = r._rsK || null; }
             else { try { list = parseSelectorList(r.selectorText); } catch (e) { continue; } }
-            for (var k = 0; k < list.length; k++) self._rules.push({ sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText });
+            for (var k = 0; k < list.length; k++) {
+              var ru = { sel: flatTop(list[k]), decls: r._decls, media: media, text: r.selectorText };
+              // (the host's own copy of the selector: rsxSheet)
+              if (src) { ru.src = src; ru.sn = r._rsN + k; }
+              self._rules.push(ru);
+            }
           } else if (r.type === 4) add(r.cssRules, media ? media + ' and ' + r.conditionText : r.conditionText);
           else if (r.type === 12 && r._ok) add(r.cssRules, media);
           else if (r._layer) add(r.cssRules, media);
@@ -7808,6 +8400,7 @@
     }
     _rebuild() {
       this._dirty = false;
+      if (this._lz) { var cr = this.cssRules; this._lz = null; this._cr = cr; }
       // (rules changed after the host gave the text: no longer shared, __addStyle)
       this._text = null;
       this._rules = [];
@@ -7821,22 +8414,31 @@
   // reads it as parseSheetText below does and answers the rules as JSON
   // (their declarations and parsed selectors too), so the engine does not
   // walk the text. Any engine the page runs on gives __hostSync; a request
-  // `U+0001 S C U+0001 text` is CssParse's. Off until __webdom.rcss(true)
+  // `U+0001 S U+0001 C U+0001 text` is CssParse's. Off until __webdom.rcss(true)
   // finds a host that answers; rcssCheck(true) reads each sheet both ways
   // and keeps where they differ.
   var rcssOn = false, rcssCheckOn = false, rcssBad = [], rcssN = { sheets: 0, bytes: 0, ms: 0, checked: 0 };
   function rcssSheet(css, sheet) {
+    if (!tnStV && /:(in)?valid|-range\b/.test(css)) { tnStV = true; tnStG = -1; }
     var t0 = Date.now(), ans;
-    try { ans = __hostSync('\u0001SC\u0001' + css); } catch (e) { return null; }
+    // (K: the host keeps the selectors, for its matching: rsxSheet. Also
+    // when rsx is off and may come on later in the page, rcssKeep)
+    try { ans = __hostSync('\u0001S\u0001' + (rcssKeeps() ? 'K' : 'C') + '\u0001' + css); } catch (e) { return null; }
     if (typeof ans !== 'string' || ans.charAt(0) !== '[') return null;
-    var rules = [], arr = JSON.parse(ans);
+    var rules = [], arr = JSON.parse(ans), last = arr.length ? arr[arr.length - 1] : null;
+    rcssSrc = null; rcssAt = 0;
+    if (last && last[0] === 7) { arr.pop(); rcssSrc = { key: last[1], asks: last[2], lost: rsxLostN }; }
     rcssBuild(arr, rules, sheet);
+    rcssSrc = null;
     rcssN.sheets++; rcssN.bytes += css.length; rcssN.ms += Date.now() - t0;
     return rules;
   }
   // the rules of CssParse's answer (css_parse.rs says what each is) as
   // parseRulesInto makes them; a style rule keeps its parsed selectors
   // (_rs) for _collect
+  // (rcssSrc: the host's key for the sheet, rcssAt: the next selector's
+  // number in it)
+  var rcssSrc = null, rcssAt = 0, rcssKeep = false;
   function rcssBuild(a, rules, sheet) {
     for (var i = 0; i < a.length; i++) {
       var x = a[i], t = x[0];
@@ -7845,6 +8447,7 @@
         for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
         var r = new CSSStyleRule(x[1], decls);
         r.parentStyleSheet = sheet; r._rs = x[3]; r._rsT = x[1];
+        if (rcssSrc && x[3]) { r._rsK = rcssSrc; r._rsN = rcssAt; rcssAt += x[3].length; }
         rules.push(r);
       } else if (t === 4) {
         var sub = [];
@@ -7867,16 +8470,151 @@
       } else if (t === 3) {
         var pr = new CSSRule(0, x[1]);
         pr.name = x[2]; pr.syntax = x[3]; pr.inherits = x[4]; pr.initialValue = x[5];
-        if (x[6] === 1) registerProp(x[2], x[4], x[5], false);
+        if (x[6] === 1 && !lzMaking) registerProp(x[2], x[4], x[5], false);
         rules.push(pr);
       } else if (t === 5) {
         var other = new CSSRule(x[1], x[2]);
         other.name = x[3];
         rules.push(other);
       } else if (t === 6) {
-        if (sheet) (sheet._imports || (sheet._imports = [])).push(x[1]);
+        if (sheet && !lzMaking) (sheet._imports || (sheet._imports = [])).push(x[1]);
       }
     }
+  }
+  function rcssKeeps() { return rsxOn || rxAuto || rcssKeep; }
+  // ---- a large sheet that stays in the host (KeptSheet, style/
+  // css_keep.rs): webapi.js gets a summary of it (L: how many rules, the
+  // attributes its selectors read, its media queries, its @-rules, what
+  // sheetReach reads), a rule when an element matches it (g), and all of
+  // them only when something reads them (a script its cssRules, webapi.js's
+  // own matching its index). reui.io's 30000 rules were 13 MB of JSON and
+  // as many objects at its start, of which the page's elements match few.
+  // Used when the host matches the page's rules, now or later
+  // (rcssKeeps); a host without it answers "-" or nothing. A rule is
+  // numbered by its order.
+  var LZ_ENOUGH = 20000, rcssWhole = true, lzMaking = false, lzN = { sheets: 0, rules: 0, asked: 0, full: 0 };
+  function lzRead(text) {
+    if (!rcssOn || rcssCheckOn || !rcssKeeps()) return null;
+    var t0 = Date.now(), o = lzAsk(text);
+    if (!o) return null;
+    var lz = { key: o.key, lost: rsxLostN, css: text, n: o.n, attrs: o.attrs, has: o.has, media: o.media, ask: o.ask, asks: o.asks, sibs: o.sibs, plain: o.plain, pseudo: o.pseudo, backdrop: o.backdrop, reach: null, others: [], imports: null, rules: [], full: null, hx: null, rec: null, fx: Object.create(null), sibE: null };
+    for (var fi = 0; fi < o.feats.length; fi++) lz.fx[o.feats[fi]] = true;
+    lz.reach = o.reach.map(function (x) { return new LzReach(lz, x); });
+    var im = { _imports: null };
+    rcssSrc = null;
+    rcssBuild(o.others, lz.others, im);
+    lz.imports = im._imports;
+    lzN.sheets++; rcssN.sheets++; rcssN.bytes += text.length; rcssN.ms += Date.now() - t0;
+    return lz;
+  }
+  function lzAsk(text) {
+    var ans;
+    try { ans = __hostSync('\u0001S\u0001L\u0001' + text); } catch (e) { return null; }
+    return typeof ans === 'string' && ans.charAt(0) === '{' ? JSON.parse(ans) : null;
+  }
+  // (the host does not have the sheet any more, or a new host never had:
+  // read again, the same text gives the same numbers)
+  function lzAgain(lz) {
+    var o = lzAsk(lz.css);
+    if (!o || o.n !== lz.n) throw new Error('the host lost a style sheet');
+    lz.key = o.key; lz.lost = rsxLostN;
+  }
+  function lzCall(lz, op, arg) {
+    for (var t = 0; ; t++) {
+      var ans = __hostSync('\u0001S\u0001' + op + '\u0001' + lz.key + '\u0001' + arg);
+      if (typeof ans === 'string' && ans !== '!') return ans;
+      if (t) throw new Error('the host lost a style sheet');
+      lzAgain(lz);
+    }
+  }
+  // the sheet's rules nos (numbers), made in one request
+  function lzRules(lz, nos) {
+    var need = [], i;
+    if (!lz.full) for (i = 0; i < nos.length; i++) if (lz.rules[nos[i]] === undefined) need.push(nos[i]);
+    if (!need.length) return;
+    lzN.asked++; lzN.rules += need.length;
+    var l = JSON.parse(lzCall(lz, 'g', need.join(',')));
+    for (i = 0; i < l.length; i++) {
+      var x = l[i], d = x[2], decls = [];
+      for (var k = 0; k < d.length; k += 3) decls.push({ name: d[k], value: d[k + 1], important: d[k + 2] === 1, ex: undefined });
+      lz.rules[x[0]] = { sel: x[3], decls: decls, media: x[4], text: x[1], order: x[0], _multi: x[5] === 1 };
+    }
+  }
+  function lzRule(lz, no) {
+    if (lz.rules[no] === undefined && lz.full) return lz.full[no];
+    lzRules(lz, [no]);
+    return lz.rules[no];
+  }
+  // all the rules made, as _load would have without the host keeping them
+  // (the sheet is the same one: nothing is styled again)
+  function lzFull(sheet) {
+    var lz = sheet._lz, rules, sv = lzMaking;
+    lzN.full++;
+    lz.full = [];
+    lzMaking = true;
+    try {
+      rules = parseSheetText(lz.css, sheet).cssRules;
+      sheet._cr = rules;
+      sheet.__rules = [];
+      sheet._collect(rules);
+      indexSheet(sheet);
+    } finally { lzMaking = sv; }
+    lz.full = sheet.__rules;
+  }
+  // (the oracle, __webdom.rcssWholeCheck: each <link>'s sheet read both
+  // ways, kept in the host and made whole, and what webapi.js asks of it
+  // compared: {rules, bad})
+  function lzCheck() {
+    var bad = [], tot = 0, q = sheetQuiet, kp = rcssKeep, en = LZ_ENOUGH, wh = rcssWhole;
+    function canon(x) { return JSON.stringify(x, function (k, v) { if (!v || typeof v !== 'object' || Array.isArray(v)) return v; var o = {}; Object.keys(v).sort().forEach(function (n) { o[n] = v[n]; }); return o; }); }
+    function diff(what, a, b) {
+      if (a === b || bad.length >= 20) return;
+      var k = 0;
+      while (k < a.length && a.charCodeAt(k) === b.charCodeAt(k)) k++;
+      bad.push({ what: what, at: k, host: a.slice(Math.max(0, k - 80), k + 120), js: b.slice(Math.max(0, k - 80), k + 120) });
+    }
+    function one(r) { return canon([r.sel, r.decls, r.media, r.text, r.order, !!r._multi]); }
+    function atRules(l, out) { l.forEach(function (r) { if (r.type === 1) return; if (r.cssRules) atRules(r.cssRules, out); else out.push(r.cssText); }); return out; }
+    sheetQuiet = 1; rcssKeep = true; LZ_ENOUGH = 0;
+    try {
+      for (var i = 0; i < linkSheets.length; i++) {
+        var css = linkSheets[i]._lz ? linkSheets[i]._lz.css : linkSheets[i]._text;
+        if (!css) continue;
+        var h = new CSSStyleSheet(null), j = new CSSStyleSheet(null), to = { fx: {}, sibs: [], attrRead: {} }, nos = [], k;
+        rcssWhole = true; h._load(css);
+        rcssWhole = false; j._load(css);
+        var lz = h._lz, rl = j._rules;
+        if (!lz) { bad.push({ what: 'not kept: sheet ' + i }); continue; }
+        tot += rl.length;
+        diff('rules of sheet ' + i, String(lz.n), String(rl.length));
+        if (lz.n !== rl.length) continue;
+        diff('sheetReach', canon(sheetReach(h)), canon(sheetReach(j)));
+        for (k = 0; k < rl.length; k++) { featureRule(rl[k].sel, to); nos.push(k); }
+        diff('sibs', canon(lzSibs(lz)), canon(to.sibs));
+        diff('features', Object.keys(lz.fx).sort().join(), Object.keys(to.fx).sort().join());
+        for (var f in to.fx) diff('feature ' + f, canon(lzFeature(lz, f)), canon(to.fx[f]));
+        diff('selAttrsOf', lz.attrs.slice().sort().join(), Object.keys(selAttrsOf({ list: [j] })).sort().join());
+        lzRules(lz, nos);
+        for (k = 0; k < rl.length; k++) diff('rule ' + k, one(lz.rules[k]), one(rl[k]));
+        diff('pseudo', [!!h._pseudo, !!h._backdrop].join(), [!!j._pseudo, !!j._backdrop].join());
+        diff('plain', String(!!lz.plain), String(plainRules(j.cssRules)));
+        diff('at-rules', canon(atRules(lz.others, [])), canon(atRules(j.cssRules, [])));
+        diff('imports', canon(h._imports || null), canon(j._imports || null));
+        diff('cssRules', rcssDump(h.cssRules, true), rcssDump(j.cssRules, true));
+      }
+    } finally { sheetQuiet = q; rcssKeep = kp; LZ_ENOUGH = en; rcssWhole = wh; }
+    return JSON.stringify({ rules: tot, bad: bad });
+  }
+  // what sheetReach reads of a rule (KeptSheet reached)
+  class LzReach {
+    constructor(lz, x) { this.lz = lz; this.text = x[0]; this.no = x[1]; this.keys = x[2]; }
+    get sel() { return this.no === undefined ? null : lzRule(this.lz, this.no).sel; }
+  }
+  // each media query's answer now
+  function lzBits(lz) {
+    var t = '';
+    for (var i = 0; i < lz.media.length; i++) t += mediaMatches(lz.media[i]) ? '1' : '0';
+    return t;
   }
   // (rcssCheck: the rules as text to compare; rust: the selectors are the
   // ones CssParse gave)
@@ -8224,7 +8962,7 @@
   var sheetQuiet = 0;
   // A <style> came into the page, went, or got a new text: when every rule
   // of its sheet, before and after, is a plain style rule (no at-rule but
-  // @media, no pseudo-element) whose subject has a key (a tag, an id, a
+  // @media, @supports and @font-face, no pseudo-element) whose subject has a key (a tag, an id, a
   // class, an attribute), only the elements with one of those keys can
   // match one, so only they are styled again (and what is under them when
   // their style changed in what it hands down, restyle); else the whole
@@ -8238,7 +8976,7 @@
     function take(sh) {
       if (!sh) return true;
       if (sh.disabled) return true;
-      if (!plainRules(sh.cssRules)) return false;
+      if (sh._lz ? !sh._lz.plain : !plainRules(sh.cssRules)) return false;
       for (var k in sh._index) { if (k === '*') return false; keys[k] = 1; any = true; }
       // (a pseudo-element's rules by the keys of their elements: Radix
       // Select's `[data-radix-select-viewport]::-webkit-scrollbar`)
@@ -8255,9 +8993,10 @@
     if (!any || computedCache.gen !== styleGen) return;
     textStamp++;
     var hit = [];
-    eachElement(doc, function (e) { if (keyedBy(e, keys)) hit.push(e); });
+    eachKeyed(doc, keys, function (e) { hit.push(e); });
     for (var i = 0; i < hit.length; i++) {
       var e = hit[i];
+      rxSaw(e);
       for (var p = e; p && p._rv !== textStamp; p = p.parentNode) p._rv = textStamp;
       // (each one: one above it whose style came out the same kept what
       // is under it)
@@ -8269,6 +9008,11 @@
       var r = rules[i];
       if (r.type === 1) continue;
       if (r.type === 4 && !r._layer && plainRules(r.cssRules)) continue;
+      // (an @supports holds the rules it lets through; an @font-face is the
+      // host's, no style is computed from it. yle.fi's consent dialog adds
+      // seven sheets, one with each: the whole page was styled for them)
+      if (r.type === 12 && (!r._ok || plainRules(r.cssRules))) continue;
+      if (r.type === 5) continue;
       return false;
     }
     return true;
@@ -8276,6 +9020,7 @@
   // the index keys of a rule's subject (as indexSheet files it), null for
   // one with none
   function ruleKeys(r) {
+    if (r instanceof LzReach) return r.keys && r.keys.length ? r.keys : null;
     var k = r.sel && r.sel.key;
     if (!k) return null;
     if (k !== '*') return [k];
@@ -8283,6 +9028,33 @@
     if (keys) return keys;
     k = attrKey(r.sel.parts[0].c);
     return k === '*' ? null : [k];
+  }
+  // the same keys by what they name, for a walk that asks keyedBy of many
+  // elements (keyedIn): no name is made for each one. `:root:has(.x)
+  // header` walked reui.io's 3 400 elements for two headers at each change
+  // of an attribute, 130 ms; the tags alone are 10.
+  function keySplit(keys) {
+    var o = { root: !!keys[':root'], tag: null, id: null, cls: null, attr: null, rest: false };
+    for (var k in keys) {
+      if (!keys[k] || k === ':root') continue;
+      var c = k.charAt(0), f = c === '#' ? 'id' : c === '.' ? 'cls' : c === '[' ? 'attr' : 'tag';
+      (o[f] || (o[f] = Object.create(null)))[f === 'tag' ? k : k.slice(1)] = true;
+      if (f !== 'tag') o.rest = true;
+    }
+    return o;
+  }
+  function keyedIn(e, o) {
+    if (o.tag !== null && o.tag[e.localName] === true) return true;
+    if (o.root && e === doc.documentElement) return true;
+    if (!o.rest) return false;
+    var at = e._attrs;
+    for (var i = 0; i < at.length; i++) {
+      var n = at[i].name;
+      if (o.attr !== null && o.attr[n] === true) return true;
+      if (n === 'id') { if (o.id !== null && o.id[at[i]._v] === true) return true; }
+      else if (n === 'class' && o.cls !== null) { var cs = classSet(e); for (var c in cs) if (o.cls[c] === true) return true; }
+    }
+    return false;
   }
   // e has one of the index keys (indexSheet): its tag, #id, .class, [attr,
   // :root
@@ -8301,12 +9073,11 @@
   function sheetOfStyle(el) {
     if (el._sheet && el._sheetText === el.textContent) return el._sheet;
     var s = el._sheet || new CSSStyleSheet(el);
-    s.cssRules = parseSheetText(el.textContent, s).cssRules;
     // (the change that gave it this text has been told: its coming, its
     // text, styleSheetChanged. Told again here, in the middle of a cascade
     // that asked for the sheets, every style found so far was thrown away.)
     sheetQuiet++;
-    try { s._rebuild(); } finally { sheetQuiet--; }
+    try { s._load(el.textContent); } finally { sheetQuiet--; }
     el._sheet = s;
     el._sheetText = el.textContent;
     return s;
@@ -8326,10 +9097,11 @@
     return null;
   }
   // the <link rel=stylesheet>s with this href, shadow trees' too
+  function eachLink(root, fn) { eachKeyed(root, oneKey('link'), fn); }
   function linksTo(href) {
     var out = [];
     (function walk(root) {
-      eachElement(root, function (e) {
+      (shadowCount ? eachElement : eachLink)(root, function (e) {
         if (e.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.href === href) out.push(e);
         if (e._sr) walk(e._sr);
       });
@@ -8339,6 +9111,8 @@
   // the document's <style> and <link> sheets for the cascade, found once per
   // style change (styleGen) rather than by a walk of the page per element
   var sheetsCache = { gen: -1, d: null, list: null };
+  // the sheets that style n: its shadow tree's, or the page's
+  function scopeSheets(n, d) { var sr = shadowCount ? shadowRootOf(n) : null; return sr ? [ua()].concat(shadowSheets(sr)) : cascadeSheets(d); }
   function cascadeSheets(d) {
     if (sheetsCache.gen !== sheetGen || sheetsCache.d !== d) {
       // without the adopted sheets: assigning the list is no change
@@ -8347,9 +9121,10 @@
     }
     return sheetsCache.list.concat(d.adoptedStyleSheets || []);
   }
+  var SHEET_TAGS = { style: 1, link: 1 };
   function styleSheetsOf(d) {
     var out = [];
-    eachElement(d, function (e) {
+    eachKeyed(d, SHEET_TAGS, function (e) {
       if (e.localName === 'style' && e.namespaceURI === HTML_NS) out.push(sheetOfStyle(e));
       else if (e.localName === 'link') linkSheetsOf(e, out);
     });
@@ -8637,7 +9412,7 @@
   function ruleSetOf(list, have) {
     if (have && have.list.length === list.length) {
       var same = true;
-      for (var q = 0; q < list.length && same; q++) same = have.list[q] === list[q] && have.of[q] === list[q]._index;
+      for (var q = 0; q < list.length && same; q++) same = have.list[q] === list[q] && have.of[q] === list[q]._as;
       if (same) return have;
     }
     // (another scope's set of the same sheets: its index is this one's
@@ -8647,33 +9422,43 @@
       var o = sigSets[g];
       if (o.list.length !== list.length) continue;
       var eq = true;
-      for (var q2 = 0; q2 < list.length && eq; q2++) eq = o.list[q2] === list[q2] && o.of[q2] === list[q2]._index;
+      for (var q2 = 0; q2 < list.length && eq; q2++) eq = o.list[q2] === list[q2] && o.of[q2] === list[q2]._as;
       if (!eq) continue;
-      var sh = { list: o.list, of: o.of, idx: o.idx, pidx: o.pidx, _sc: o._sc, _sa: o._sa, _base: o };
+      var sh = new RuleSet(o.list, o.of, o);
       sigSets.push(sh); if (sigSets.length > 8) sigSets.shift();
       return sh;
     }
-    var rs = { list: list.slice(), of: [], idx: Object.create(null), pidx: Object.create(null), _sc: new Map(), _sa: null };
+    var of = [];
+    for (var s = 0; s < list.length; s++) of.push(list[s]._as);
+    var rs = new RuleSet(list.slice(), of, null);
     sigSets.push(rs); if (sigSets.length > 8) sigSets.shift();
-    var build = ++ruleSetBuild;
-    function merge(from, into, s, sheet) {
-      for (var k in from) {
-        var l = from[k], to = into[k] || (into[k] = []);
-        for (var i = 0; i < l.length; i++) {
-          var r = l[i];
-          // (a rule under several keys: one entry, taken once per element)
-          if (r._wb !== build || r._ws !== s) { r._wb = build; r._ws = s; r._w = { r: r, sheet: s, ua: !!sheet._ua, sh: sheet, multi: !!r._multi, cs: 0 }; }
-          to.push(r._w);
+    return rs;
+  }
+  class RuleSet {
+    constructor(list, of, base) { this.list = list; this.of = of; this._sc = base ? base._sc : new Map(); this._sa = base ? base._sa : null; this._base = base; this._idx = null; this._pidx = null; }
+    // (the index, made when webapi.js itself matches: with the rules
+    // matched by the host most pages never read it)
+    get idx() { if (this._base) return this._base.idx; if (!this._idx) this._make(); return this._idx; }
+    get pidx() { if (this._base) return this._base.pidx; if (!this._idx) this._make(); return this._pidx; }
+    _make() {
+      var idx = this._idx = Object.create(null), pidx = this._pidx = Object.create(null), list = this.list, build = ++ruleSetBuild;
+      function merge(from, into, s, sheet) {
+        for (var k in from) {
+          var l = from[k], to = into[k] || (into[k] = []);
+          for (var i = 0; i < l.length; i++) {
+            var r = l[i];
+            // (a rule under several keys: one entry, taken once per element)
+            if (r._wb !== build || r._ws !== s) { r._wb = build; r._ws = s; r._w = { r: r, sheet: s, ua: !!sheet._ua, sh: sheet, multi: !!r._multi, cs: 0 }; }
+            to.push(r._w);
+          }
         }
       }
+      for (var s = 0; s < list.length; s++) {
+        var sheet = list[s];
+        if (sheet._index) merge(sheet._index, idx, s, sheet);
+        if (sheet._pindex) for (var pn in sheet._pindex) merge(sheet._pindex[pn], pidx[pn] || (pidx[pn] = Object.create(null)), s, sheet);
+      }
     }
-    for (var s = 0; s < list.length; s++) {
-      var sheet = list[s];
-      rs.of.push(sheet._index);
-      if (sheet._index) merge(sheet._index, rs.idx, s, sheet);
-      if (sheet._pindex) for (var pn in sheet._pindex) merge(sheet._pindex[pn], rs.pidx[pn] || (rs.pidx[pn] = Object.create(null)), s, sheet);
-    }
-    return rs;
   }
   var docRuleSet = { gen: -1, d: null, rs: null };
   function scopeRuleSet(d, esr) {
@@ -8761,9 +9546,10 @@
         for (var q = 0; q < c.length; q++) { if (c[q].t === 'attr') names[c[q].n] = 1; else if (c[q].t === 'id') names['#' + String(c[q].v).toLowerCase()] = 1; else if (c[q].list) ofList(c[q].list); }
       }
     }
-    function ofIdx(idx) { for (var key in idx) { var l = idx[key]; for (var i = 0; i < l.length; i++) ofSel(l[i].r.sel); } }
-    ofIdx(rs.idx);
-    for (var pn in rs.pidx) ofIdx(rs.pidx[pn]);
+    for (var s = 0; s < rs.list.length; s++) {
+      var sh = rs.list[s], lz = sh._lz, l = lz ? lz.attrs : sh._rules;
+      for (var i = 0; i < l.length; i++) if (lz) names[l[i]] = 1; else ofSel(l[i].sel);
+    }
     return names;
   }
   // An element's signature in a rule set: a number that two elements share
@@ -8788,7 +9574,9 @@
     var at = el._attrs;
     for (var a = 0; a < at.length; a++) {
       var an = at[a].name;
-      if (an === 'style') continue;
+      // (its value is asked of each element; that it has one puts the
+      // rules for it among its kind's candidates)
+      if (an === 'style') { if (sa.style === 1) key += '\u0001style'; continue; }
       if (!html) an = an.toLowerCase();
       // (an id no selector names tells elements apart for no rule: AG Grid
       // gives every checkbox one of its own, a new signature per row)
@@ -8889,128 +9677,246 @@
   }
   // ---- Rust style: the host matches the page's rules (DomStyle,
   // style/ rangerdom_style). Any engine the page runs on gives it
-  // __hostSync; a request starting with U+0001 'S' is DomStyle's. An
-  // element is described to it when its style is asked for (its tag, the
-  // attributes the selectors read, its parent and its places among its
-  // siblings), and again only when one of those changed; so are its
-  // ancestors. DomStyle answers which rules match, and leaves the ones that
-  // read what webapi.js holds (:hover, :checked, :has(), a sibling
-  // combinator...) for cascade1 to match. Nothing it keeps is the page's: a
-  // new host (a restored snapshot) is told again. Off until
-  // __webdom.rsx(true) finds a host that answers; a page with shadow roots
-  // takes webapi.js's own matching.
-  // (rsxChg: attributes or the tree changed somewhere, attrChanged,
-  // treeChanged)
-  var rsxChg = 0, rsxOn = false, rsxOps = [], rsxDoc = null, rsxRs = null, rsxW = null, rsxFlags = null;
-  var rsxHits = new Map(), rsxSession = 0, rsxCheckOn = false, rsxBad = [], rsxN = { q: 0, fb: 0, sync: 0, rules: 0, desc: 0 };
-  // (the selectors read places among siblings: :first-child, :nth-child()...)
-  var rsxStruct = false;
+  // __hostSync; a request starting with U+0001 'S' is DomStyle's. It has
+  // the page's tree (tnTell) and each change of it, in rsxOps in front of
+  // the next question. DomStyle answers which rules match an element, and
+  // leaves the ones that read what webapi.js holds (:checked...) for
+  // cascade1 to match. Nothing it keeps is the page's: a new host (a
+  // restored snapshot) is told again. Off until __webdom.rsx(true) finds a
+  // host that answers; a page with shadow roots takes webapi.js's own
+  // matching for what is in them.
+  var rsxOn = false, rsxOps = [], rsxDoc = null, rsxRs = null, rsxW = null, rsxFlags = null;
+  var rsxHits = new Map(), rsxSession = 0, rsxCheckOn = false, rsxBad = [], rsxN = { q: 0, fb: 0, sync: 0, rules: 0 };
   function rsxClean(v) { v = String(v); return v.indexOf('\u0000') < 0 && v.indexOf('\u0001') < 0 ? v : v.replace(/[\u0000\u0001]/g, '�'); }
-  // (the value of an attribute no selector of the rule set reads is not
-  // sent, only that the element has it)
-  var rsxSa = null;
-  // el and its ancestors as DomStyle has them, told again where they
-  // changed: el._av counts el's attribute changes (attrChanged), a
-  // parent's _cv its children's
-  function rsxDescribe(el) {
-    for (var e = el; e && e.nodeType === 1; e = e.parentNode) {
-      // (all of it checked since the last change anywhere)
-      if (e._rxE === rsxChg && e._rxS === rsxSession) return;
-      var p = e.parentNode, cv = p ? p._cv || 0 : -1;
-      if (e._rxS === rsxSession && e._rxAv === (e._av || 0) && e._rxP === p && (!rsxStruct || e._rxCv === cv)) { e._rxE = rsxChg; continue; }
-      var pe = 0, pee = 0, pt = 0, pte = 0;
-      if (rsxStruct && p && p._c) { kidPositions(p); pe = e._posE; pee = e._posEE; pt = e._posT; pte = e._posTE; }
-      var html = e.namespaceURI === HTML_NS, at = e._attrs;
-      var rec = 'N\u0001' + e.__id + '\u0001' + (!p ? -1 : p.nodeType === 9 ? 0 : p.nodeType === 1 ? p.__id : -1) + '\u0001' + (html ? '' : e.namespaceURI || '-') + '\u0001' + e.localName + '\u0001' + pe + '\u0001' + pee + '\u0001' + pt + '\u0001' + pte;
-      for (var a = 0; a < at.length; a++) {
-        var an = at[a].name;
-        rec += '\u0001' + rsxClean(an) + '\u0001' + (an === 'class' || an === 'id' || rsxSa[html ? an : an.toLowerCase()] === 1 ? rsxClean(at[a]._v) : '');
-      }
-      rsxOps.push(rec);
-      rsxN.desc++;
-      e._rxS = rsxSession; e._rxAv = e._av || 0; e._rxP = p; e._rxCv = cv; e._rxE = rsxChg;
-    }
-  }
   // the page again, from the start (a new document, a new host, more
   // attribute values to send)
-  var rsxSel = new Map(), rsxSelSt = [], rsxHostN = 0;
-  function rsxStart() {
-    rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession)];
-    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxStruct = false; rsxHostN++;
+  var rsxSel = new Map(), rsxSelN = 0, rsxHostN = 0;
+  // (lost: the host answered that it does not have what it was told, so
+  // the sheets it read may be gone as well: their selectors are sent)
+  var rsxLostN = 0;
+  function rsxStart(lost) {
+    if (lost) rsxLostN++;
+    rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession) + '\u0001' + doc.__id];
+    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelN = 0; rsxHostN++;
+    tnTell();
   }
   // the rule set (scopeRuleSet): its rules (each w once), their flags and
   // webapi.js's index of them
-  function rsxFlagOf(w, pe) {
-    var r = w.r, ok = !r.media || mediaMatches(r.media);
-    if (pe && !(pe === 'backdrop' ? w.sh._backdrop : w.sh._pseudo)) ok = false;
-    return (ok ? 1 : 0) | (w.multi ? 2 : 0);
+  function rsxFlagOf(r, sh, pe) {
+    var ok = !r.media || mediaMatches(r.media);
+    if (pe && pe !== 'slotted' && !(pe === 'backdrop' ? sh._backdrop : sh._pseudo)) ok = false;
+    return (ok ? 1 : 0) | (r._multi ? 2 : 0);
   }
-  var RSX_STRUCT = /"n":"(first-|last-|only-|nth-)/;
+  // the sheets of a rule set as the host has them (sent when it has not)
+  function rsxSetOf(rs) {
+    var nos = [], recs = [], base = 0, ch = [], lzm = [], lbs = [];
+    for (var s = 0; s < rs.list.length; s++) {
+      var rec = rsxSheet(rs.list[s]);
+      if (!rec) continue;
+      // (its media queries answered for another viewport)
+      if (rec.lz) { var lb = lzBits(rec.lz); if (lb !== rec.bits) lzm.push('D\u0001' + base + '\u0001' + rec.lz.key + '\u0001' + lb); lbs[s] = lb; } else if (rec.vw !== viewport.w || rec.vh !== viewport.h) for (var m = 0; m < rec.mr.length; m++) { var mi = rec.mr[m], mf = rsxFlagOf(rec.rl[mi], rec.sheet, rec.pes[mi]); if (mf !== rec.flags[mi]) ch.push(base + mi, mf); }
+      nos.push(rec.no); recs.push({ rec: rec, base: base, s: s });
+      base += rec.n;
+    }
+    return { nos: nos, recs: recs, n: base, ch: ch, lzm: lzm, lbs: lbs };
+  }
+  // the rule sets of the page's shadow trees (k, and w which tree's), told
+  // when the sheets, the viewport or the trees changed. Trees of the same
+  // sheets share one.
+  var tnRoots = new Set(), rxScG = '', rxScN = Object.create(null), rxScH = -1;
+  function rxScopes() {
+    if (!tnRoots.size) return;
+    var at = sheetGen + ',' + viewport.w + ',' + viewport.h + ',' + rsxHostN + ',' + tnS + ',' + tnRootN;
+    if (at === rxScG) return;
+    rxScG = at;
+    if (rxScH !== rsxHostN) { rxScH = rsxHostN; rxScN = Object.create(null); }
+    var any = false;
+    tnRoots.forEach(function (sr) {
+      if (sr._tn !== tnS) { tnRoots.delete(sr); return; }
+      if (sr._slotMode === 'manual') return;
+      var st = rsxSetOf(scopeRuleSet(doc, sr)), more = '';
+      for (var i = 0; i < st.lzm.length; i++) more += '\u0000' + st.lzm[i];
+      if (st.ch.length) more += '\u0000F\u0001' + st.ch.join(',');
+      var key = st.nos.join(',') + more, no = rxScN[key];
+      if (no === undefined) { no = rxScN[key] = ++rsxSetN; any = true; rsxOps.push('k\u0001' + no + '\u0001' + st.nos.join(',') + more); }
+      if (sr._rxW !== no || sr._rxWS !== tnS) { sr._rxW = no; sr._rxWS = tnS; rsxOps.push('w\u0001' + sr.__id + '\u0001' + no); }
+    });
+    // (the page's own again)
+    if (any) rsxOps.push('U\u0001' + rsxRs._rxn);
+  }
+  var tnRootN = 0;
+  function tnRootIs(sr) { sr._rxWS = 0; tnRoots.add(sr); tnRootN++; }
   function rsxRules(rs) {
     // (one sent before in this session: named by its number)
-    if (rs._rxS === rsxHostN) {
+    if (rs._rxS === rsxHostN && rs._rxD === rxOn) {
       rsxOps.push('U\u0001' + rs._rxn);
-      rsxUse(rs, rs._rxSt);
+      rsxUse(rs);
       if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
       return;
     }
-    var ws = [], pes = [], sels = [], flags = [], idx = {}, pidx = {}, stamp = ++candStamp, st = false;
-    function list(from, pe) {
-      var o = {};
-      for (var k in from) {
-        var l = from[k], out = [];
-        for (var i = 0; i < l.length; i++) {
-          var w = l[i];
-          if (w._rxs !== stamp) {
-            w._rxs = stamp; w._rx = ws.length; ws.push(w);
-            // (each selector sent once a session, then named by its number)
-            var sl = w.r.sel, no = rsxSel.get(sl);
-            if (no === undefined) {
-              var t = JSON.stringify(sl);
-              no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t));
-              rsxOps.push('S\u0001' + no + '\u0001' + t);
-            }
-            if (rsxSelSt[no]) st = true;
-            sels.push(no); flags.push(rsxFlagOf(w, pe)); pes.push(pe);
-          }
-          out.push(w._rx);
-        }
-        o[k] = out;
-      }
-      return o;
-    }
-    idx = list(rs.idx, '');
-    for (var pn in rs.pidx) pidx[pn] = list(rs.pidx[pn], pn);
-    rs._rxW = ws; rs._rxPe = pes; rs._rxF = flags; rs._rxH = new Map(); rs._rxSt = st;
+    var st = rsxSetOf(rs), nos = st.nos, recs = st.recs, base = st.n, ch = st.ch, lzm = st.lzm, lbs = st.lbs;
+    rs._rxRec = recs; rs._rxN = base; rs._rxW = []; rs._rxF = Object.create(null); rs._rxH = new Map();
+    rs._rxB = lbs;
+    for (var ci = 0; ci < ch.length; ci += 2) rs._rxF[ch[ci]] = ch[ci + 1];
     rs._rxn = ++rsxSetN;
     rsxN.rules++;
     rs._rxVW = viewport.w; rs._rxVH = viewport.h;
-    rsxOps.push('L\u0001' + rs._rxn + '\u0001{"w":[' + sels.join(',') + '],"f":' + JSON.stringify(flags) + ',"idx":' + JSON.stringify(idx) + ',"pidx":' + JSON.stringify(pidx) + '}');
-    if (rxOn) rsxOps.push(rxDecls(rs));
-    rs._rxS = rsxHostN;
-    rsxUse(rs, st);
+    rsxOps.push('l\u0001' + rs._rxn + '\u0001' + nos.join(','));
+    if (ch.length) rsxOps.push('F\u0001' + ch.join(','));
+    for (var di = 0; di < lzm.length; di++) rsxOps.push(lzm[di]);
+    rs._rxS = rsxHostN; rs._rxD = rxOn;
+    rsxUse(rs);
   }
-  var rsxSetN = 0, rsxPe = null;
-  function rsxUse(rs, st) {
-    rsxW = rs._rxW; rsxPe = rs._rxPe; rsxFlags = rs._rxF; rsxHits = rs._rxH;
+  // One sheet's rules for the host (s), sent once: a page that puts in its
+  // sheets one by one, or changes a small one, does not send the others'
+  // again with each rule set (Tailwind's 30000 took 1.5 s each time). In
+  // the sheet's order, which the cascade orders rules of one specificity by.
+  var rsxSheetN = 0;
+  function rsxSheet(sheet) {
+    sheet._clean();
+    if (sheet._lz) return lzTell(sheet, sheet._lz);
+    var index = sheet._index, pindex = sheet._pindex;
+    if (!index && !pindex) return null;
+    var key = index || pindex, rec = key._rxRec;
+    if (rec && rec.host === rsxHostN && rec.decls === rxOn && rec.pindex === pindex && rec.ua === !!sheet._ua) return rec;
+    var by = [], rl = [], pes = [], sels = [], flags = [], dup = null, run = null, pn, i;
+    function take(from, pe) {
+      for (var k in from) {
+        var l = from[k];
+        for (var i = 0; i < l.length; i++) {
+          var r = l[i], o = r.order;
+          if (by[o] === r) continue;
+          if (by[o] === undefined) { by[o] = r; r._rxPe = pe; } else if (!dup || dup.indexOf(r) < 0) { (dup || (dup = [])).push(r); r._rxPe = pe; }
+        }
+      }
+    }
+    if (index) take(index, '');
+    if (pindex) for (pn in pindex) take(pindex[pn], pn);
+    for (i = 0; i < by.length; i++) if (by[i] !== undefined) {
+      rl.push(by[i]);
+      if (dup) for (var dj = 0; dj < dup.length; dj++) if (dup[dj].order === i) rl.push(dup[dj]);
+    }
+    rec = { host: rsxHostN, decls: rxOn, pindex: pindex, ua: !!sheet._ua, sheet: sheet, lz: null, no: ++rsxSheetN, n: rl.length, rl: rl, pes: pes, flags: flags, mr: [], vw: viewport.w, vh: viewport.h };
+    for (i = 0; i < rl.length; i++) {
+      var r = rl[i], sl = r.sel, no = rsxSel.get(sl);
+      r._rxi = i;
+      // (each selector sent once a session, then named by its number)
+      if (no === undefined && r.src && r.src.lost === rsxLostN) {
+        // (one the host read itself, in a sheet it keeps: a run of them
+        // named by their places in it)
+        var asks = r.src.asks.charCodeAt(r.sn) - 48;
+        no = rsxSelN++; rsxSel.set(sl, no);
+        if (asks & 4) rsxHasNeeds(sl);
+        if (run && run.src === r.src && run.sn + run.n === r.sn && run.no + run.n === no) run.n++;
+        else { if (run) tellRun(); run = { src: r.src, no: no, sn: r.sn, n: 1 }; }
+      } else if (no === undefined) {
+        var t = JSON.stringify(sl);
+        no = rsxSelN++; rsxSel.set(sl, no);
+        rsxOps.push('S\u0001' + no + '\u0001' + t);
+        if (t.indexOf('"n":"has"') >= 0) rsxHasNeeds(sl);
+      }
+      if (r.media) rec.mr.push(i);
+      sels.push(no); pes.push(r._rxPe); flags.push(rsxFlagOf(r, sheet, r._rxPe));
+    }
+    if (run) tellRun();
+    function tellRun() { rsxOps.push('n\u0001' + run.no + '\u0001' + run.src.key + '\u0001' + run.sn + '\u0001' + run.n); }
+    function places(from, pre) {
+      // (joined once: a string grown key by key was copied at each of
+      // Tailwind's 30000)
+      var out = [];
+      for (var k in from) {
+        var l = from[k], t = '' + l[0]._rxi;
+        for (var i = 1; i < l.length; i++) t += ',' + l[i]._rxi;
+        out.push(pre + rsxClean(k) + '\u0002' + t);
+      }
+      return out.join('\u0003');
+    }
+    var ix = index ? places(index, '') : '', px = '';
+    if (pindex) for (pn in pindex) { var pt = places(pindex[pn], pn + '\u0002'); if (pt) px += (px ? '\u0003' : '') + pt; }
+    rsxOps.push('s\u0001' + rec.no + '\u0001' + sels.join(',') + '\u0001' + flags.join(',') + '\u0001' + (rec.ua ? '1' : '') + '\u0001' + (rxOn ? rxDecls(rl) : '') + '\u0001' + ix + '\u0001' + px);
+    Object.defineProperty(key, '_rxRec', { value: rec, enumerable: false, configurable: true, writable: true });
+    return rec;
+  }
+  // a sheet the host keeps (t): its rules are there, webapi.js says which
+  // media queries hold and expands the shorthands that are its own to read
+  function lzTell(sheet, lz) {
+    var rec = lz.rec;
+    if (rec && rec.host === rsxHostN && rec.decls === rxOn && rec.ua === !!sheet._ua) return rec;
+    if (lz.lost !== rsxLostN) lzAgain(lz);
+    if (rxOn && lz.hx === null) {
+      var ds = [];
+      for (var i = 0; i < lz.ask.length; i += 2) ds.push({ decls: [{ name: lz.ask[i], value: lz.ask[i + 1], important: false }] });
+      lz.hx = rxDecls(ds);
+    }
+    rec = lz.rec = { host: rsxHostN, decls: rxOn, pindex: null, ua: !!sheet._ua, sheet: sheet, lz: lz, no: ++rsxSheetN, n: lz.n, bits: lzBits(lz) };
+    for (var h = 0; h < lz.has.length; h++) rsxHasNeed(lz.has[h]);
+    rsxOps.push('t\u0001' + rec.no + '\u0001' + lz.key + '\u0001' + (rec.ua ? '1' : '') + '\u0001' + rec.bits + '\u0001' + (rxOn ? '1' : '') + '\u0001' + (rxOn ? lz.hx : ''));
+    return rec;
+  }
+  // rule n of the rule set in use, as the cascade's candidates are (w)
+  function rsxRule(n) {
+    var w = rsxW[n];
+    if (w) return w;
+    var l = rsxRs._rxRec, a = 0, b = l.length - 1;
+    while (a < b) { var m = (a + b + 1) >> 1; if (l[m].base <= n) a = m; else b = m - 1; }
+    var lr = l[a].rec, r = lr.lz ? lzRule(lr.lz, n - l[a].base) : lr.rl[n - l[a].base], sh = rsxRs.list[l[a].s];
+    return rsxW[n] = { r: r, sheet: l[a].s, ua: !!sh._ua, sh: sh, multi: !!r._multi, cs: 0 };
+  }
+  // the rules of an answer that a sheet kept in the host has, asked for in
+  // one request a sheet
+  function rsxWant(nos) {
+    var l = rsxRs._rxRec;
+    for (var a = 0; a < l.length; a++) {
+      var lz = l[a].rec.lz;
+      if (!lz || lz.full) continue;
+      var b = l[a].base, e = b + lz.n, w = null;
+      for (var i = 0; i < nos.length; i++) { var n = +nos[i]; if (n >= b && n < e && rsxW[n] === undefined && nos[i] !== '') (w || (w = [])).push(n - b); }
+      if (w) lzRules(lz, w);
+    }
+  }
+  // the classes :has() arguments' subjects need (relClassNeed): the host
+  // is told which of them the page has (O), as matchPseudo skips the others
+  var rsxHasCk = Object.create(null), rsxHasH = -1, rsxHasTold = Object.create(null), rsxHasN = 0, rsxHasToldN = -1;
+  function rsxHasHost() { if (rsxHasH !== rsxHostN) { rsxHasCk = Object.create(null); rsxHasTold = Object.create(null); rsxHasH = rsxHostN; rsxHasN = 0; rsxHasToldN = -1; } }
+  function rsxHasNeed(c) { rsxHasHost(); if (c !== null && !rsxHasCk[c]) { rsxHasCk[c] = true; rsxHasN++; } }
+  function rsxHasNeeds(sl) {
+    rsxHasHost();
+    (function walk(x) {
+      if (!x || typeof x !== 'object') return;
+      if (Array.isArray(x)) { for (var i = 0; i < x.length; i++) walk(x[i]); return; }
+      if (x.t === 'pseudo' && x.n === 'has' && x.list) for (var j = 0; j < x.list.length; j++) rsxHasNeed(relClassNeed(x.list[j]));
+      for (var k in x) if (k !== 't' && k !== 'n') walk(x[k]);
+    })(sl);
+  }
+  function rsxHasTell() {
+    if (rsxHasH !== rsxHostN || !rsxHasN) return;
+    // (asked before each question to the host: looked through again only
+    // for a new class in the page or a new one to ask for)
+    var dc = docClasses(), at = rsxHasN + ',' + docClsN, out = [];
+    if (at === rsxHasToldN) return;
+    rsxHasToldN = at;
+    for (var c in rsxHasCk) if (!rsxHasTold[c] && dc[c]) { rsxHasTold[c] = true; out.push(c); }
+    if (out.length) rsxOps.push('O\u0001' + out.join(' '));
+  }
+  var rsxSetN = 0;
+  function rsxUse(rs) {
+    rsxW = rs._rxW; rsxFlags = rs._rxF; rsxHits = rs._rxH;
     rsxRs = rs;
-    // (places sent from now on: every element described again)
-    if (st && !rsxStruct) rsxEpoch();
-    rsxStruct = rsxStruct || st;
-  }
-  // a new number for what the page tells DomStyle: each element told again,
-  // the host keeps its selectors and rule sets
-  function rsxEpoch() {
-    rsxOps.push('E\u0001' + rsxSession + '\u0001' + (++rsxSession));
   }
   // (the viewport changed: the media queries answered again)
   function rsxMedia() {
     var ch = [];
-    for (var i = 0; i < rsxW.length; i++) {
-      var w = rsxW[i];
-      if (!w.r.media) continue;
-      var f = rsxFlagOf(w, rsxPe[i]);
-      if (f !== rsxFlags[i]) { rsxFlags[i] = f; ch.push(i, f); }
+    for (var i = 0; i < rsxRs._rxRec.length; i++) {
+      var rb = rsxRs._rxRec[i], rec = rb.rec;
+      if (rec.lz) {
+        var lb = lzBits(rec.lz);
+        if (lb !== rsxRs._rxB[rb.s]) { rsxRs._rxB[rb.s] = lb; rsxOps.push('D\u0001' + rb.base + '\u0001' + rec.lz.key + '\u0001' + lb); rsxHits = rsxRs._rxH = new Map(); }
+        continue;
+      }
+      for (var j = 0; j < rec.mr.length; j++) {
+        var k = rec.mr[j], n = rb.base + k, f = rsxFlagOf(rec.rl[k], rsxRs.list[rb.s], rec.pes[k]), f0 = rsxFlags[n];
+        if (f !== (f0 === undefined ? rec.flags[k] : f0)) { rsxFlags[n] = f; ch.push(n, f); }
+      }
     }
     if (ch.length) { rsxOps.push('F\u0001' + ch.join(',')); rsxHits = rsxRs._rxH = new Map(); }
     rsxRs._rxVW = viewport.w; rsxRs._rxVH = viewport.h;
@@ -9020,7 +9926,9 @@
   // answer (el not in the page)
   function rsxQuery(el, rs, pe) {
     rsxPrep(rs);
-    rsxDescribe(el);
+    rsxHasTell();
+    tnHas(el);
+    tnStTell();
     var q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
     var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
     rsxOps = [];
@@ -9028,17 +9936,20 @@
     // (a host that does not know this page: a new one, after a snapshot,
     // or one that let go of what it had)
     if (ans === '!') {
-      rsxStart(); rsxRules(rs); rsxDescribe(el);
+      rsxStart(true); rsxRules(rs); rsxHasTell(); tnHas(el); tnStTell();
       q = 'Q\u0001' + el.__id + '\u0001' + (pe || '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q); rsxOps = [];
     }
     if (typeof ans !== 'string' || ans.indexOf('|') < 0) { rsxN.fb++; return null; }
     var got = rsxHits.get(ans);
     if (!got) {
-      var bar = ans.indexOf('|'), hs = ans.slice(0, bar), cs = ans.slice(bar + 1), h = [], c = [];
-      if (hs) { var hl = hs.split(','); for (var i = 0; i < hl.length; i++) h.push(rsxW[+hl[i]]); }
-      if (cs) { var cl = cs.split(','); for (var j = 0; j < cl.length; j++) c.push(rsxW[+cl[j]]); }
-      got = { hits: h, check: c };
+      var ap = ans.split('|'), hs = ap[0], cs = ap[1], h = [], c = [], ms = [];
+      rsxWant((hs + ',' + (cs || '') + ',' + (ap[2] || '')).split(','));
+      // (tried and not matched: an element alike may match those not plain)
+      if (ap[2]) { var ml = ap[2].split(','); for (var mi = 0; mi < ml.length; mi++) { var mw = rsxRule(+ml[mi]), mp = mw.r.sel._plain; if (mp === undefined) mp = plainSel(mw.r.sel); if (!mp) ms.push(mw); } }
+      if (hs) { var hl = hs.split(','); for (var i = 0; i < hl.length; i++) h.push(rsxRule(+hl[i])); }
+      if (cs) { var cl = cs.split(','); for (var j = 0; j < cl.length; j++) c.push(rsxRule(+cl[j])); }
+      got = { hits: h, check: c, miss: ms };
       if (rsxHits.size >= 5000) rsxHits.clear();
       rsxHits.set(ans, got);
     }
@@ -9047,17 +9958,6 @@
   // the host told of the page and of rule set rs (in rsxOps, sent with the
   // next request)
   function rsxPrep(rs) {
-    if (rsxRs !== rs) {
-      // (a rule set whose selectors read an attribute the last one's did
-      // not: its values were not sent, so every element is told again)
-      var sa = rs._sa;
-      if (!sa) { sa = rs._sa = (rs._base && rs._base._sa) || selAttrsOf(rs); if (rs._base && !rs._base._sa) rs._base._sa = sa; }
-      // (the names whose values are sent only grow in a session)
-      var more = rsxSa === null;
-      if (!more) for (var an in sa) if (an.charAt(0) !== '#' && rsxSa[an] !== 1) { more = true; break; }
-      if (more) { var un = {}, k; if (rsxSa) for (k in rsxSa) un[k] = rsxSa[k]; for (k in sa) un[k] = sa[k]; rsxSa = un; }
-      if (more && rsxDoc === doc) rsxEpoch();
-    }
     if (rsxDoc !== doc) rsxStart();
     if (rsxRs !== rs) rsxRules(rs);
     else if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
@@ -9068,9 +9968,7 @@
     var ae = activeEl && activeEl.nodeType === 1 && activeEl.isConnected && activeEl.ownerDocument === doc ? activeEl : null;
     var fv = fa && (doc._focusVisible !== false || textEntry(fa)) ? 1 : 0;
     if (rsxStH !== rsxHostN || rsxSt[0] !== he || rsxSt[1] !== ae || rsxSt[2] !== fa || rsxSt[3] !== fv) {
-      if (he) rsxDescribe(he);
-      if (ae) rsxDescribe(ae);
-      if (fa) rsxDescribe(fa);
+      tnHas(he); tnHas(ae); tnHas(fa);
       rsxOps.push('W\u0001' + (he ? he.__id : 0) + '\u0001' + (ae ? ae.__id : 0) + '\u0001' + (fa ? fa.__id : 0) + '\u0001' + fv);
       rsxSt = [he, ae, fa, fv]; rsxStH = rsxHostN;
     }
@@ -9089,7 +9987,7 @@
     return out;
   }
   function rsxCompare(el, pe, got, rs) {
-    var mine = rsxJsHits(el, rs, pe), ids = function (l) { return l.map(function (w) { return (w.r._uid || (w.r._uid = ++ruleUid)) + ':' + w.sheet; }).sort().join(' '); };
+    var mine = rsxJsHits(el, rs, pe), ids = function (l) { return l.map(function (w) { return w.r.order + ':' + w.sheet; }).sort().join(' '); };
     var a = ids(got), b = ids(mine);
     if (a !== b && rsxBad.length < 50) rsxBad.push({ el: el.localName + (el.id ? '#' + el.id : '') + (el.className && typeof el.className === 'string' ? '.' + el.className.split(/\s+/).join('.') : ''), id: el.__id, pe: pe || '', rust: a, js: b, sels: mine.concat(got).map(function (w) { return w.r.sel && w.r.sel.text || ''; }) });
   }
@@ -9107,165 +10005,235 @@
   // the host keeps is the page's: a new host (a restored snapshot) is told
   // again (V). Off by default; a host that has no DomTree answers "-" and
   // webapi.js renders.
-  var rxOn = false, rxSuspend = 0, rxTablesH = -1, rxCs = new Map(), rxCsH = -1, rxPsN = 0, rxEls = new Map();
+  var rxOn = false, rxSuspend = 0, rxTablesH = -1, rxRegH = -1, rxRegG = -1, rxCs = new Map(), rxCsH = -1, rxPsN = 0;
   // (rxHoleDelta: a host whose DomStyle puts in the nodes it keeps by
   // number takes the holes as deltas, __webdom.rxHoleDelta)
   var rxHoleDelta = false;
-  var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, b: 0, x: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
+  var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(input|textarea|select|img|iframe|canvas|video|audio|object|embed|template|picture|source|table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th|slot|dialog|option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
-    if (e.namespaceURI !== HTML_NS || RX_HOLE_TAGS.test(e.localName) || e._sr || e._top || e._virt || e._tr || e._ab || e._anims || (e._waapi && e._waapi.length) || e.__s3d) return true;
-    // (presentational hints: buildSpec's, not the host's)
-    var at = e._attrs;
-    for (var i = 0; i < at.length; i++) if (HINT_ATTRS[at[i].name.toLowerCase()]) return true;
-    return false;
+    if ((e._sr && e._sr._slotMode === 'manual') || e._top || e._virt) return true;
+    // (an <svg> is drawn whole, its markup from its elements' styles)
+    if (e.namespaceURI === SVG_NS && e.localName !== 'svg' && !e.ownerSVGElement) return true;
+    // (running animations: told as the values they give it, once webapi.js
+    // has its style to run them from)
+    return rxRunning(e) && rxRuns(e) === null;
   }
-  // a rule set's declarations as buildSpec puts them (expanded), by the
-  // place of each rule in rs._rxW, with its place in buildSpec's order
-  function rxDecls(rs) {
-    var ws = rs._rxW, ix = [];
-    for (var i = 0; i < ws.length; i++) ix.push(i);
-    ix.sort(function (x, y) { var a = ws[x], b = ws[y]; return (a.ua === b.ua ? 0 : a.ua ? -1 : 1) || (!a.inner === !b.inner ? 0 : a.inner ? -1 : 1) || cmpSpec(a.r.sel.spec, b.r.sel.spec) || a.sheet - b.sheet || a.r.order - b.r.order || x - y; });
-    var rank = [];
-    for (var k = 0; k < ix.length; k++) rank[ix[k]] = k;
+  // rules' declarations as buildSpec puts them (expanded), for the host:
+  // name, value, important, and whether it takes the name away
+  function rxDecls(rl) {
     var out = [];
-    for (var j = 0; j < ws.length; j++) {
-      var r = ws[j].r, d = r._rxD;
+    for (var j = 0; j < rl.length; j++) {
+      var r = rl[j], d = r._rxD;
       if (d === undefined) {
-        var l = [], ds = r.decls;
+        d = '';
+        var ds = r.decls;
         for (var q = 0; q < ds.length; q++) {
-          var nm = ds[q].name, v = ds[q].value, im = ds[q].important ? 1 : 0, lh = expandShorthand(nm, v);
-          if (lh) { for (var lk in lh) if (lh[lk] !== undefined) l.push([lk, lh[lk], im, 0]); if (lh[nm] === undefined) l.push([nm, '', im, 1]); }
-          else l.push([nm, v, im, 0]);
+          var nm = ds[q].name, v = ds[q].value, im = ds[q].important ? '\u00021' : '\u00020', lh = expandShorthand(nm, v);
+          if (lh) {
+            for (var lk in lh) if (lh[lk] !== undefined) d += (d ? '\u0003' : '') + lk + '\u0002' + rsxClean(lh[lk]) + im + '\u00020';
+            if (lh[nm] === undefined) d += (d ? '\u0003' : '') + nm + '\u0002' + im + '\u00021';
+          } else d += (d ? '\u0003' : '') + nm + '\u0002' + rsxClean(v) + im + '\u00020';
         }
-        d = r._rxD = JSON.stringify(l);
+        r._rxD = d;
       }
-      out.push('[' + rank[j] + ',' + (ws[j].ua ? 1 : 0) + ',' + d + ']');
+      out.push(d);
     }
-    return 'D\u0001' + rs._rxn + '\u0001[' + out.join(',') + ']';
+    return out.join('\u0004');
   }
   // the tables computeStyle and renderNode go by
   function rxTables() {
     var named = {};
     for (var c in NAMED_COLORS) if (NAMED_COLORS[c]) named[c] = NAMED_COLORS[c];
-    return 'I\u0001' + JSON.stringify({ inh: Object.keys(INHERITED), init: INITIAL, named: named });
+    // (the shorthands whose parts are known only once var() is substituted)
+    var sh = [];
+    for (var sn in SHORTHANDS) { var sl = expandShorthand(sn, 'var(--x)'); if (sl && sl[sn] !== undefined) sh.push(sn); }
+    ['margin', 'padding', 'inset', 'border'].forEach(function (b) { ['inline', 'block'].forEach(function (x) {
+      (b === 'border' ? ['', '-width', '-style', '-color', '-start', '-end'] : ['']).forEach(function (pt) { sh.push(b + '-' + x + pt); });
+    }); });
+    var bl = expandShorthand('background', 'var(--x)');
+    if (bl && bl.background !== undefined) sh.push('background');
+    return 'I\u0001' + JSON.stringify({ inh: Object.keys(INHERITED), init: INITIAL, named: named, sh: sh });
   }
-  // a webapi.js style the host takes (C), by its number; null: one the host
-  // cannot style under (custom properties)
+  // custom properties the host takes (A), by varsId (a set of the host's
+  // own, rxCsOf: minus its number), 0 none: once a host, those set over the
+  // ones it has as prototype, told before; null an invalid one
+  function rxVarsTell(vs) {
+    var has = Object.prototype.hasOwnProperty;
+    if (has.call(vs, '_rxVH') && vs._rxVH === rsxHostN) return vs._rxVN;
+    var pr = Object.getPrototypeOf(vs), pn = pr && pr !== Object.prototype ? rxVarsTell(pr) : 0;
+    var ks = Object.keys(vs), id = pn;
+    if (ks.length) {
+      var w = {};
+      for (var i = 0; i < ks.length; i++) w[ks[i]] = vs[ks[i]] === undefined ? null : vs[ks[i]];
+      id = varsId(vs);
+      rsxOps.push('A\u0001' + id + '\u0001' + pn + '\u0001' + JSON.stringify(w));
+    }
+    rxVarsNamed(vs, id);
+    return id;
+  }
+  function rxVarsNamed(vs, id) {
+    Object.defineProperty(vs, '_rxVH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
+    Object.defineProperty(vs, '_rxVN', { value: id, enumerable: false, configurable: true, writable: true });
+  }
+  // a webapi.js style the host takes (C), by its number
   function rxPs(ps) {
     if (!ps) return 0;
     if (ps._rxH === rsxHostN) return ps._rxN;
-    if (ps._vars) for (var vk in ps._vars) return null;
     var p = {}, cc = [];
     for (var k in ps) if (k.charAt(0) !== '_' && typeof ps[k] === 'string') p[k] = ps[k];
     if (ps._cc) for (var ck in ps._cc) cc.push(ck);
-    var n = ++rxPsN;
-    rsxOps.push('C\u0001' + n + '\u0001' + JSON.stringify({ p: p, f: ps._fontPx, k: ps._fsKw !== false, c: cc }));
+    var n = ++rxPsN, o = { p: p, f: ps._fontPx, k: ps._fsKw !== false, c: cc };
+    var vn = ps._vars ? rxVarsTell(ps._vars) : 0;
+    if (vn) o.v = vn;
+    rsxOps.push('C\u0001' + n + '\u0001' + JSON.stringify(o));
     Object.defineProperty(ps, '_rxH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
     Object.defineProperty(ps, '_rxN', { value: n, enumerable: false, configurable: true, writable: true });
     return n;
   }
   // a host style as a webapi.js one (computeStyle1's shape), the same
   // object for the same number while the host is the same
-  var rxNoVars = {};
+  // (custom properties, by the host's number for them: the same object
+  // for the same number while the host is the same)
+  var rxNoVars = {}, rxVars = new Map();
   function rxCsOf(n, json) {
-    if (rxCsH !== rsxHostN) { rxCs = new Map(); rxCsH = rsxHostN; }
+    if (rxCsH !== rsxHostN) { rxCs = new Map(); rxVars = new Map(); rxCsH = rsxHostN; }
     var o = rxCs.get(n);
-    if (o) return o;
+    // (sent again: a style written over, an animated element's own)
+    if (o && (json === undefined || json.slice(0, 7) !== '{"o":1,')) return o;
     if (json === undefined) return null;
     var j = JSON.parse(json);
-    o = { _vars: rxNoVars };
+    var vs = rxNoVars;
+    if (j.v) {
+      if (j.w) for (var wi = 0; wi < j.w.length; wi++) {
+        var wr = j.w[wi], wb = wr[1] ? rxVars.get(wr[1]) : null, wv = wr[2];
+        if (wr[1] && !wb) return null;
+        var wo = wb ? Object.create(wb) : {};
+        for (var wn in wv) wo[wn] = wv[wn] === null ? undefined : wv[wn];
+        rxVarsNamed(wo, -wr[0]);
+        rxVars.set(wr[0], wo);
+      }
+      vs = rxVars.get(j.v);
+      if (!vs) return null;
+    }
+    o = { _vars: vs };
     for (var k in j.p) o[k] = j.p[k];
     o._fontPx = j.f; o._fsKw = j.k;
+    if (j.b) Object.defineProperty(o, '_boxDep', { value: true, enumerable: false });
     if (j.c.length) { var cc = {}; for (var i = 0; i < j.c.length; i++) cc[j.c[i]] = true; Object.defineProperty(o, '_cc', { value: cc, enumerable: false, configurable: true, writable: true }); }
     Object.defineProperty(o, '_sid', { value: ++styleUid, enumerable: false });
+    // (told to the host as a parent: by its own number, rxPs)
+    Object.defineProperty(o, '_rxH', { value: rsxHostN, enumerable: false, configurable: true, writable: true });
+    Object.defineProperty(o, '_rxN', { value: -n, enumerable: false, configurable: true, writable: true });
     rxCs.set(n, o);
     return o;
   }
-  // renderNode's attributes of an element the host renders
-  function rxAttrs(n) {
-    var a = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
-      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
-    }
-    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
-    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
-    return a ? JSON.stringify(a) : '';
+  // computedOf's style of el from the host (H), null when it is webapi.js
+  // that styles it: the cascade of what webapi.js renders itself, and of
+  // what an accessible name asks (axHidden)
+  var rxOneOn = true;
+  // (a shadow tree whose slots are assigned by script, and its host's
+  // children: webapi.js's)
+  function rxLight(el) {
+    if (!shadowCount) return true;
+    for (var p = el; p; p = p.parentNode || p.host) if (p._sr ? p._sr._slotMode === 'manual' : p._slotMode === 'manual') return false;
+    return true;
   }
-  // what changed under e since the host was told (B, X), e and all under
-  // it that changed (_rv, as renderJson keeps its JSON by); its element
-  // children noted for the holes
-  function rxTell(e) {
-    var sc = e._sTop || e._sLeft ? (e._sTop || 0) + ',' + (e._sLeft || 0) : '0,0';
-    // (told at _rxB, a textStamp: since then nothing changed under it, no
-    // new host and no whole-page change, rxBase. One number an element,
-    // and the scroll offset only for one that scrolled: what is kept here
-    // is in the page's snapshot.)
-    var tb = e._rxB;
-    if (tb >= rxBase && tb >= e._rv && (e._rxBS === undefined ? sc === '0,0' : e._rxBS === sc)) return;
-    // (only inline properties set since it was told, G: their values,
-    // not the element described again; 500 boxes moved each frame were
-    // each described whole)
-    var rp = e._rxIP;
-    if (rp) {
-      e._rxIP = null;
-      if (rp.v === e._rv && tb >= rxBase && tb >= rp.p0 && (e._rxBS === undefined ? sc === '0,0' : e._rxBS === sc) && e._style) {
-        var st0 = e._style, pl = '';
-        for (var pn in rp.n) {
-          var pv = st0._p[pn];
-          if (pv === undefined) { pl = null; break; }
-          if (pl) pl += '\u0003';
-          pl += rsxClean(pn) + '\u0002' + rsxClean(pv) + '\u0002' + (st0._prio[pn] ? '1' : '');
-        }
-        if (pl) {
-          rsxOps.push('G\u0001' + e.__id + '\u0001' + pl + '\u0001' + rsxClean(rxAttrs(e)));
-          rxN.p = (rxN.p || 0) + 1;
-          e._rxB = textStamp;
-          return;
-        }
-      }
-    }
-    rsxDescribe(e);
-    var src = flatKids(e), kids = '', walk = null;
-    // (a box of many with virtual rows: the host renders none of it, see
-    // rxA; its children are not told)
-    var many = false;
-    if (virtOn && src.length >= 32) { var ne = 0; for (var m = 0; m < src.length; m++) if (src[m].nodeType === 1) ne++; many = ne >= 32; }
-    // (a box whose children are all absolutely placed has no virtual rows,
-    // virtWindow: its children are told, and the host checks that they
-    // still are, O)
-    var outKids = many && e._rxOut === true;
-    if (outKids) many = false;
-    for (var i = 0; i < src.length; i++) {
-      var k = src[i];
-      if (k.nodeType === 3) {
-        if (kids) kids += ',';
-        kids += 't' + k.__id;
-        // (each text of an element told again: the host keeps what it was
-        // told and takes only a change; nothing kept with the text here)
-        rsxOps.push('X\u0001' + k.__id + '\u0001' + rsxClean(k._data || '') + '\u0001' + e.__id); rxN.x++;
-      } else if (k.nodeType === 1) {
-        if (kids) kids += ',';
-        // (the holes by number, for the host's list of them: only those, as
-        // anything kept here stays in the page's heap and its snapshot)
-        if (rxHole(k)) { kids += 'h' + k.__id; rsxDescribe(k); rxEls.set(k.__id, k); }
-        else { kids += 'e' + k.__id; if (!many) (walk || (walk = [])).push(k); }
-      }
-    }
+  function rxInlineOf(e) {
     var inl = '';
     if (e._style || attrOf(e, 'style') !== null) {
       var st = e._style;
       if (!st) { e.style; st = e._style; }
       for (var q = 0; q < st._order.length; q++) { var nm = st._order[q]; if (inl) inl += '\u0003'; inl += rsxClean(nm) + '\u0002' + rsxClean(st._p[nm]) + '\u0002' + (st._prio[nm] ? '1' : ''); }
     }
-    var ax = axOf(e);
-    rsxOps.push('B\u0001' + e.__id + '\u0001' + kids + '\u0001' + inl + '\u0001' + rsxClean(rxAttrs(e)) + '\u0001' + (ax ? rsxClean(JSON.stringify(ax)) : '') + '\u0001' + (e.scrollTop || e.scrollLeft ? '[' + e.scrollLeft + ',' + e.scrollTop + ']' : '') + '\u0001' + (outKids ? 'O' : ''));
-    rxN.b++;
+    return inl;
+  }
+  function rxStyleOf(el, parent) {
+    if (!rxOneOn || rxSuspend || !rxLight(el) || !parent || !doc || el.ownerDocument !== doc || !el.isConnected || (el._waapi && el._waapi.length)) return null;
+    var html = el.namespaceURI === HTML_NS, svg = el.namespaceURI === SVG_NS;
+    if (!html && !svg) return null;
+    // (a hole of the walk under way: its style came with the answer)
+    var ow = el._rxOw;
+    if (ow) {
+      el._rxOw = null;
+      if (ow.g === styleGen && ow.p === parent) { el._ia = ow.ia; rxN.own = (rxN.own || 0) + 1; return ow.cs; }
+    }
+    var rs = scopeRuleSet(doc, null), rpx = rootFontPx();
+    rxPrepAll(rs);
+    var psN = rxPs(parent), hint = rxHintOf(el, html);
+    tnHas(el);
+    var q = 'H\u0001' + el.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + rsxSession + '\u0001' + rxInlineOf(el) + '\u0001' + hint + '\u0001' + (svg ? '1' : '');
+    var ans = __hostSync('\u0001S' + (rsxOps.length ? rsxOps.join('\u0000') + '\u0000' : '') + q);
+    rsxOps = [];
+    if (ans === '-transform %' && el._tn === tnS) {
+      rxBoxTell(el);
+      ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + q);
+      rsxOps = [];
+    }
+    if (typeof ans !== 'string' || ans.charAt(0) !== 'P') {
+      // (a host that does not know this page: told again by the next Q or Z)
+      var w1 = 'one: ' + (typeof ans === 'string' ? ans.slice(1, 60) : 'no answer');
+      rxN.why[w1] = (rxN.why[w1] || 0) + 1;
+      return null;
+    }
+    var p = ans.split('\u0001'), cs = rxCsOf(+p[1], p[3]);
+    if (!cs) return null;
+    rxN.one = (rxN.one || 0) + 1;
+    el._ia = p[2] === '1';
+    return cs;
+  }
+  // the declarations el's attributes stand for, as rxInlineOf writes them
+  function rxHintOf(el, html) {
+    var hint = '', at = el._attrs, has = html && (el.localName === 'td' || el.localName === 'th');
+    for (var i = 0; i < at.length && !has; i++) { var an = at[i].name; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
+    if (has) {
+      var ho = {};
+      presentationalHints(el, ho);
+      for (var hn in ho) { if (hint) hint += '\u0003'; hint += hn + '\u0002' + rsxClean(ho[hn]) + '\u0002'; }
+    }
+    return hint;
+  }
+  // everything the host's tree is to know before it renders n
+  function rxTell(n) {
+    tnFlush();
+    if (axOn) { rxBases(); rxAxWalk(n); rxTellAx(); }
+  }
+  // the values e's running animations and transitions give it now (m's
+  // form), '' for none of them; null when they are not to be had without
+  // styling e anew: it is webapi.js's then, which styles it
+  function rxRuns(e) {
+    var ab = e._ab, pel = flatParent(e);
+    if (!ab || ab.gen !== styleGen || computedCache.gen !== styleGen || treePending.size || !pel || computedCache.map[pel.__id] !== ab.parent) return null;
+    var c = computedCache.map[e.__id];
+    if (c ? c !== ab.out : !e._abKeep) return null;
+    c = computedOf(e);
+    if (e._ab !== ab || c !== ab.out || !c._dfrom || c._dfrom.base !== ab.base) return e._ab ? null : '';
+    var out = '';
+    for (var k in c._dfrom.keys) if (typeof c[k] === 'string') out += (out ? '\u0003' : '') + rsxClean(k) + '\u0002' + rsxClean(c[k]);
+    return out;
+  }
+  function rxRunning(e) { return !!(e._tr || e._ab || e._anims || (e._waapi && e._waapi.length)); }
+  // the elements something changed at or under since their names and roles
+  // were told (_rxB, a textStamp)
+  function rxAxWalk(e) {
+    if (e._rxB >= rxBase && e._rxB >= e._rv) return;
     e._rxB = textStamp;
-    if (sc !== '0,0' || e._rxBS !== undefined) e._rxBS = sc;
-    if (walk) for (var w = 0; w < walk.length; w++) rxTell(walk[w]);
+    if (e.nodeType === 1 && e._tn === tnS && !rxHole(e)) rxAxLate.push(e); else return;
+    // (what is in these is not boxes of the page)
+    if (e.namespaceURI !== HTML_NS || RX_CLOSED.test(e.localName)) return;
+    var k = flatKids(e);
+    for (var i = 0; i < k.length; i++) if (k[i].nodeType === 1) rxAxWalk(k[i]);
+  }
+  var rxAxLate = [];
+  function rxTellAx() {
+    var l = rxAxLate;
+    rxAxLate = [];
+    for (var i = 0; i < l.length; i++) {
+      var ax = axOf(l[i]);
+      // (sent when it is not what the host has: none at first)
+      var t = ax ? JSON.stringify(ax) : '';
+      if (t || l[i]._rxAx) { rsxOps.push('a\u0001' + l[i].__id + '\u0001' + rsxClean(t)); l[i]._rxAx = !!t; }
+    }
   }
   // (rxBase: told before it, an element is told again: a new host, or a
   // change that names no element. A step of textStamp of its own: a change
@@ -9279,8 +10247,8 @@
   }
   // n's JSON as the host's node ({"rx": handle}), '' when nothing shows,
   // null when the host does not render it (webapi.js does)
-  function rxRender(n, parentStyle) {
-    if (rxSuspend || shadowCount || !doc || n.ownerDocument !== doc || !n.isConnected || rxHole(n)) return null;
+  function rxRender(n, parentStyle, tried) {
+    if (rxSuspend || !rxLight(n) || !doc || n.ownerDocument !== doc || !n.isConnected || rxHole(n)) return null;
     // (an inline parent may be split around a block in it, from the JSON)
     if (parentStyle && (parentStyle.display === 'inline' || parentStyle.display === 'contents')) return null;
     // (one the host did not render, nothing changed since)
@@ -9292,13 +10260,9 @@
     // the box, each child alone was a request of its own)
     var vp = virtOn ? n.parentNode : null;
     if (vp && vp._c.length >= 32) return null;
-    // (a parent with custom properties: nothing sent, nothing kept)
-    if (parentStyle && parentStyle._vars && parentStyle._rxH !== rsxHostN) for (var vk in parentStyle._vars) { rxNote('parent custom properties'); return null; }
     var rs = scopeRuleSet(doc, null);
     rxPrepAll(rs);
     var psN = rxPs(parentStyle);
-    if (psN === null) { rxNote('parent custom properties'); return null; }
-    rxBases();
     rxTell(n);
     var root = doc.documentElement, rpx = root ? computedOf(root)._fontPx : 16;
     var z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
@@ -9306,10 +10270,23 @@
     rsxOps = [];
     rxN.walks++;
     if (ans === '!') {
-      rsxStart(); rxPrepAll(rs); psN = rxPs(parentStyle); rxBases(); rxTell(n);
+      rsxStart(true); rxPrepAll(rs); psN = rxPs(parentStyle); rxTell(n);
       z = 'Z\u0001' + n.__id + '\u0001' + psN + '\u0001' + viewport.w + '\u0001' + viewport.h + '\u0001' + rpx + '\u0001' + (virtOn ? '1' : '') + '\u0001' + rsxSession;
       ans = __hostSync('\u0001S' + rsxOps.join('\u0000') + '\u0000' + z); rsxOps = [];
     }
+    // (left to webapi.js for its transitions: from the style the host drew)
+    if (typeof ans === 'string' && ans.slice(0, 12) === '-transition\u0001') {
+      var tf = ans.split('\u0001'), tb = rxCsOf(+tf[1], tf[2]);
+      if (tb) {
+        n._trBase = tb; delete computedCache.map[n.__id];
+        if (!tried) { computedOf(n); rxSaw(n); if (!rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
+      }
+      ans = tf[0];
+    }
+    if (ans === '-svg box' && !(tried && tried.has('g' + n.__id))) { rxSizeTell(n); if (!tried) tried = new Set(); tried.add('g' + n.__id); return rxRender(n, parentStyle, tried); }
+    if (!(tried && tried.has('b' + n.__id)) && /^-(?:::(?:before|after) )?transform %/.test(ans)) { rxBoxTell(n); if (!tried) tried = new Set(); tried.add('b' + n.__id); return rxRender(n, parentStyle, tried); }
+    if (!tried && typeof ans === 'string' && ans.slice(0, 19) === '-property animation') { computedOf(n); rxSaw(n); if (rxRunning(n) && !rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
+    if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
     if (ans === '0') { rxN.rx++; return ''; }
     var f = ans.split('\u0001'), h;
@@ -9319,10 +10296,13 @@
       var hl = f[1].split(';'), out = [], hm0 = marks.length;
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
+      if (f[3]) rxBasesTake(n, f[3]);
+      if (!tried) tried = new Set();
+      if (rxStarts(hl, tried)) return rxRender(n, parentStyle, tried);
       for (var i = 0; i < hl.length; i++) {
-        var c = hl[i].indexOf(','), id = +hl[i].slice(0, c), csn = +hl[i].slice(c + 1), el = rxEls.get(id) || rxFind(n, id);
+        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = tnMap.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
-        var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = null;
+        var pel = flatParent(el), pcs = null;
         if (pel) {
           pcs = computedCache.map[pel.__id];
           if (!pcs) {
@@ -9333,6 +10313,12 @@
             if (!pel._es) styledNow(pel);
           }
         }
+        // (its transitions go from the style the host drew it with)
+        if (hp[2]) { var tb0 = rxCsOf(+hp[2]); if (tb0) { el._trBase = tb0; delete computedCache.map[id]; } }
+        // (its own style, when the host has it: not asked for again. One
+        // the host tried to draw it does not try alone either)
+        if (hp[3]) { var ocs = rxCsOf(+hp[3]); el._rxOw = ocs ? { g: styleGen, p: pcs, cs: ocs, ia: hp[4] === '1' } : null; }
+        if (!hp[2] && !rxHole(el)) el._rxNo = el._rv;
         // (as a delta when the host shares the nodes it keeps, rxHoleDelta:
         // what it has is named, {"r": n}; values over a kept node are not
         // sent, as DomStyle does not put them together)
@@ -9340,6 +10326,7 @@
         var dm = marks.length, sv = deltaOff, svp = deltaPatch;
         if (hd) deltaPatch = false; else deltaOff = 1;
         var hj = renderJson(el, pcs);
+        if (hp[3]) el._rxOw = null;
         if (hd) { deltaPatch = svp; if (lastDelta) hj = lastDelta; }
         else { deltaOff = sv; unmark(dm); }
         out.push('J\u0001' + id + '\u0001' + hj);
@@ -9350,21 +10337,62 @@
       rsxOps = [];
     }
     if (h === '0') { rxN.rx++; return ''; }
-    if (!h) { if (hm0 !== undefined) unmark(hm0); rxNote('incomplete'); return null; }
+    if (!h || h.charAt(0) === '-') { if (hm0 !== undefined) unmark(hm0); rxNote(h ? h.slice(1) : 'incomplete'); if (h === '-inline root') n._rxNo = n._rv; return null; }
     rxN.rx++;
     rxUsed = true;
     return '{"rx":' + h + '}';
   }
-  // (a hole under n by its number, when the list let go of it)
-  function rxFind(n, id) {
-    var st = [n];
-    while (st.length) {
-      var q = st.pop();
-      if (q.__id === id) { rxEls.set(id, q); return q; }
-      var ks = flatKids(q);
-      for (var i = 0; i < ks.length; i++) if (ks[i].nodeType === 1) st.push(ks[i]);
+  // holes that are none but for an animation or transition that starts now:
+  // started here, from the styles the host gives them, and the host draws
+  // them with the values they have. True when there was one (asked again)
+  function rxStarts(hl, tried) {
+    var any = false;
+    for (var i = 0; i < hl.length; i++) {
+      var hp = hl[i].split(','), el;
+      if (hp[5] === 'g') {
+        el = tnMap.get(+hp[0]);
+        if (el && !tried.has('g' + hp[0])) { tried.add('g' + hp[0]); rxSizeTell(el); any = true; }
+        continue;
+      }
+      if (hp[5] === 'b') {
+        el = tnMap.get(+hp[0]);
+        if (el && !tried.has('b' + hp[0])) { tried.add('b' + hp[0]); rxBoxTell(el); any = true; }
+        continue;
+      }
+      if ((!hp[2] && hp[5] !== 'a') || !(el = tnMap.get(+hp[0])) || tried.has(el) || !el.isConnected) continue;
+      tried.add(el);
+      var pel = flatParent(el), pcs = pel ? computedCache.map[pel.__id] : null;
+      if (!pel) continue;
+      if (!pcs) {
+        pcs = rxCsOf(+hp[1]);
+        if (!pcs) continue;
+        computedCache.map[pel.__id] = pcs;
+        if (!pel._es) styledNow(pel);
+      }
+      var tb = hp[2] ? rxCsOf(+hp[2]) : null, ocs = hp[3] ? rxCsOf(+hp[3]) : null;
+      if (tb) { el._trBase = tb; delete computedCache.map[el.__id]; }
+      if (ocs) el._rxOw = { g: styleGen, p: pcs, cs: ocs, ia: hp[4] === '1' };
+      computedOf(el);
+      el._rxOw = null;
+      rxSaw(el);
+      if (rxRunning(el) ? rxRuns(el) !== null : hp[2]) any = true;
     }
-    return null;
+    return any;
+  }
+  // (elements in an <svg> under n that were drawn with other styles before:
+  // their transitions go from those)
+  function rxBasesTake(n, t) {
+    t.split('\u0003').forEach(function (x) {
+      var p = x.split('\u0002'), tb = rxCsOf(+p[1], p[2]), el = null;
+      if (tb) eachElement(n, function (e) { if (e.__id === +p[0]) el = e; });
+      if (el && el._rxTB !== tb) { el._rxTB = el._trBase = tb; delete computedCache.map[el.__id]; }
+    });
+  }
+  // (what the host matched for elements alike, let go of: an oracle asks
+  // again)
+  function rsxForget() {
+    for (var i = 0; i < sigSets.length; i++) sigSets[i]._sc.clear();
+    if (docRuleSet.rs) docRuleSet.rs._sc.clear();
   }
   // (the oracle, __webdom.rxCheck: the page rendered again by webapi.js
   // alone, beside the host's nodes put in)
@@ -9372,11 +10400,13 @@
     if (root.indexOf('"rx":') < 0) { rxChecked++; return; }
     var exp = root.replace(/\{"rx":(\d+)\}/g, function (m, h) { return __hostSync('\u0001SY\u0001' + h) || 'null'; });
     var svD = deltaOn, svM = marks, svC = ctr, svQ = qDepth, svW = rxWhole;
-    deltaOn = false; marks = []; rxSuspend++;
-    changed();
+    // (webapi.js's own matching too)
+    var svR = rsxOn;
+    deltaOn = false; marks = []; rxSuspend++; rsxOn = false;
+    rsxForget(); changed();
     var js;
     try { ctr = {}; qDepth = 0; js = renderJson(doc.documentElement, null); }
-    finally { rxSuspend--; deltaOn = svD; marks = svM; ctr = svC; qDepth = svQ; }
+    finally { rxSuspend--; rsxOn = svR; rsxForget(); deltaOn = svD; marks = svM; ctr = svC; qDepth = svQ; }
     changed();
     rxWhole = svW;
     rxChecked++;
@@ -9385,12 +10415,13 @@
   }
   function rxDiff(a, b, path) {
     if (a === b) return null;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return path + ': ' + JSON.stringify(a).slice(0, 300) + ' != ' + JSON.stringify(b).slice(0, 300);
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return path + ': ' + String(JSON.stringify(a)).slice(0, 300) + ' != ' + String(JSON.stringify(b)).slice(0, 300);
     if (Array.isArray(a) !== Array.isArray(b)) return path + ': array';
     if (Array.isArray(a)) {
       if (a.length !== b.length) return path + ': ' + a.length + ' children != ' + b.length + ' [' + a.map(function (x) { return x && x.i; }).join(',') + '] [' + b.map(function (x) { return x && x.i; }).join(',') + ']';
-      for (var i = 0; i < a.length; i++) { var d = rxDiff(a[i], b[i], path + '/' + (a[i] && a[i].i !== undefined ? a[i].i : i)); if (d) return d; }
-      return null;
+      var ds = [];
+      for (var i = 0; i < a.length && ds.length < 4; i++) { var d = rxDiff(a[i], b[i], path + '/' + (a[i] && a[i].i !== undefined ? a[i].i : i)); if (d) ds.push(d); }
+      return ds.length ? ds.join(' ;; ') : null;
     }
     var ks = {}, k;
     for (k in a) ks[k] = 1;
@@ -9400,24 +10431,55 @@
       if (k === 'c') continue;
       if (JSON.stringify(sortedJson(JSON.stringify(a[k] === undefined ? null : a[k]))) !== JSON.stringify(sortedJson(JSON.stringify(b[k] === undefined ? null : b[k])))) {
         if (k === 's' && a.s && b.s) { var sk = {}; for (var q in a.s) sk[q] = 1; for (q in b.s) sk[q] = 1; var o = []; for (q in sk) if (a.s[q] !== b.s[q]) o.push(q + ': ' + a.s[q] + ' != ' + b.s[q]); return path + ' ' + who + ' s ' + o.join('; ').slice(0, 400); }
-        return path + ' ' + who + ' ' + k + ': ' + JSON.stringify(a[k]).slice(0, 200) + ' != ' + JSON.stringify(b[k]).slice(0, 200);
+        return path + ' ' + who + ' ' + k + ': ' + String(JSON.stringify(a[k])).slice(0, 200) + ' != ' + String(JSON.stringify(b[k])).slice(0, 200);
       }
     }
     return rxDiff(a.c || [], b.c || [], path + ' ' + who);
+  }
+  // (auto: on once the page has RX_ENOUGH elements the host could render.
+  // The host is told every rule of the page's sheets, which a page of few
+  // elements outside its shadow trees does not win back: tori.fi's item
+  // page has 133 such and was slower; x.com's start, 623, is faster with
+  // its large sheets kept in the host. Counted again after a change, and
+  // more seldom the longer there are too few)
+  var rxAuto = false, RX_ENOUGH = 400, rxCountRv = -1, rxCountSkip = 0, rxCountWait = 0;
+  function rxMaybe() {
+    var b = doc.body, st = b ? [b] : [], n = 0;
+    if (!b || b._rv === rxCountRv) return;
+    if (rxCountWait > 0) { rxCountWait--; return; }
+    rxCountRv = b._rv;
+    while (st.length && n < RX_ENOUGH) {
+      var q = st.pop();
+      n++;
+      if (q._sr) continue;
+      var c = q._c;
+      for (var i = 0; i < c.length; i++) if (c[i].nodeType === 1 && c[i].localName !== 'script' && c[i].localName !== 'style' && c[i].namespaceURI === HTML_NS) st.push(c[i]);
+    }
+    if (n < RX_ENOUGH) { rxCountWait = rxCountSkip; rxCountSkip = Math.min(16, rxCountSkip * 2 + 1); return; }
+    rxAuto = false;
+    G.__webdom.rsx(true);
+    G.__webdom.rx(true);
   }
   function rxNote(why) { rxN.fb++; var w = String(why); rxN.why[w] = (rxN.why[w] || 0) + 1; }
   // rsxPrep, and the tables and the declarations the host styles by
   function rxPrepAll(rs) {
     rsxPrep(rs);
-    if (rxTablesH !== rsxHostN) { rsxOps.push(rxTables()); rxTablesH = rsxHostN; }
+    if (rxTablesH !== rsxHostN) { rsxOps.push(rxTables()); rxTablesH = rsxHostN; rxRegH = -1; }
+    // (the registered custom properties, M, again when they changed)
+    if (regProps && (rxRegH !== rsxHostN || rxRegG !== regGen)) {
+      var rl = [];
+      for (var rk in regProps) rl.push([rk, regProps[rk].inh, regProps[rk].init === undefined ? null : regProps[rk].init]);
+      rsxOps.push('M\u0001' + JSON.stringify(rl));
+      rxRegH = rsxHostN; rxRegG = regGen;
+    }
+    rsxHasTell();
+    rxScopes();
   }
   // (a restored page, or a host that let go of what it had: told again,
   // and nothing named by an earlier host's number)
   function rxFrame() {
     if (!rxOn || !rxUsed) return;
-    // (a hole taken out of the page keeps what it was in alive: let go)
-    if (rxEls.size) rxEls.forEach(function (e, k) { if (!e.isConnected || e.ownerDocument !== doc) rxEls.delete(k); });
-    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(); changed(); }
+    if (__hostSync('\u0001SV\u0001' + rsxSession) !== 'ok') { rxUsed = false; rsxStart(true); changed(); }
   }
   // (how many times an element's rules were looked for: a test's,
   // __webdom.matchCount)
@@ -9471,10 +10533,18 @@
               if (rpl === undefined) rpl = plainSel(rw.r.sel);
               if (rpl) hits.push(rw); else dyn.push(rw);
             }
+            for (var rm = 0; rm < rq.miss.length; rm++) dyn.push(rq.miss[rm]);
             cand = rq.check;
           } else setCandidates(rs, el, cand, pe);
         }
-      } else setCandidates(rs, el, cand, pe);
+      } else {
+        // (a shadow host or a child of one, in the page's own tree: the
+        // page's rules as for any other, found by DomStyle; asking the
+        // index here made every rule object of a sheet kept in the host)
+        var rql = rsxOn && !esr && d === doc ? rsxQuery(el, rs, pe) : null;
+        if (rql) { for (var rl = 0; rl < rql.hits.length; rl++) hits.push(rql.hits[rl]); cand = rql.check; }
+        else setCandidates(rs, el, cand, pe);
+      }
     }
     var anc = !light || !cand.length ? null : ancOf(el);
     // (the rules left of elements alike once their ancestors are known:
@@ -9884,7 +10954,7 @@
           else if (r.cssRules && r.cssRules.length) walk(r.cssRules);
         }
       };
-      if (doc) { var sheets = cascadeSheets(doc); for (var si = 0; si < sheets.length; si++) walk(sheets[si].cssRules || sheets[si]._rules || []); }
+      if (doc) { var sheets = cascadeSheets(doc); for (var si = 0; si < sheets.length; si++) walk(sheets[si]._lz ? sheets[si]._lz.others : sheets[si].cssRules || sheets[si]._rules || []); }
       keyframesCache = { gen: sheetGen, map: map, parsed: {} };
     }
     if (keyframesCache.parsed[name] !== undefined) return keyframesCache.parsed[name];
@@ -9997,8 +11067,20 @@
       return 3 * y1 * t * (1 - t) * (1 - t) + 3 * y2 * t * t * (1 - t) + t * t * t;
     };
   }
+  // (each kept: the boxes that share an animation ask for the same one
+  // every frame)
+  var easings = new Map();
   function easingFn(t) {
-    t = String(t || 'ease').trim().toLowerCase();
+    t = String(t || 'ease');
+    var f = easings.get(t);
+    if (!f) {
+      if (easings.size > 200) easings.clear();
+      easings.set(t, f = easingOf(t));
+    }
+    return f;
+  }
+  function easingOf(t) {
+    t = t.trim().toLowerCase();
     var m;
     if (t === 'linear') return function (x) { return x; };
     if (t === 'ease') return bezier(0.25, 0.1, 0.25, 1);
@@ -10029,9 +11111,20 @@
       return fn + '(' + args.split(',').map(function (a) { var u = (a.trim().match(/[a-z%]+$/i) || [''])[0]; return (one === '1' ? '1' : '0' + (fn.toLowerCase() === 'matrix' ? '' : u)); }).join(', ') + ')';
     }).replace(/matrix\(0, 0, 0, 0, 0, 0\)/g, 'matrix(1, 0, 0, 1, 0, 0)');
   }
+  // (the two ends taken apart once, and the value at the last t kept:
+  // yle.fi's 160 placeholders go between the same two colours in step)
+  var lerps = new Map();
   function interpolateValue(prop, a, b, t) {
     if (a === b || a === undefined || b === undefined) return t < 0.5 ? a : b;
-    a = String(a); b = String(b);
+    var key = prop + '\u0001' + a + '\u0001' + b, l = lerps.get(key);
+    if (!l) {
+      if (lerps.size > 500) lerps.clear();
+      lerps.set(key, l = { f: lerpOf(prop, String(a), String(b)), t: NaN, v: '' });
+    }
+    if (l.t !== t) { l.v = l.f(t); l.t = t; }
+    return l.v;
+  }
+  function lerpOf(prop, a, b) {
     // (one form for both: `translate(0,-50px)` as written, `translate(0, 0px)`)
     if (a.indexOf(',') >= 0 || b.indexOf(',') >= 0) { a = a.replace(/\s*,\s*/g, ', '); b = b.replace(/\s*,\s*/g, ', '); }
     if (prop === 'transform' || prop === 'translate' || prop === 'rotate' || prop === 'scale') {
@@ -10043,17 +11136,24 @@
     var take = function (list) { return function (m, x) { var c = x.split(',').map(parseFloat); if (c.length === 3) c.push(1); list.push(c); return '\u0001'; }; };
     var ra = rgbaForm(a).replace(/rgba\(([^)]*)\)/g, take(colA)), rb = rgbaForm(b).replace(/rgba\(([^)]*)\)/g, take(colB));
     var sa = ra.replace(NUM_RE, '#'), sb = rb.replace(NUM_RE, '#');
-    if (sa !== sb || colA.length !== colB.length) return t < 0.5 ? a : b;
-    var na = ra.match(NUM_RE) || [], nb = rb.match(NUM_RE) || [], k = 0, ci = 0;
-    var out = sa.replace(/#/g, function () { var x = parseFloat(na[k]), y = parseFloat(nb[k++]); return String(+(x + (y - x) * t).toFixed(4)); });
-    return out.replace(/\u0001/g, function () {
+    if (sa !== sb || colA.length !== colB.length) return function (t) { return t < 0.5 ? a : b; };
+    var na = (ra.match(NUM_RE) || []).map(parseFloat), nb = (rb.match(NUM_RE) || []).map(parseFloat), text = sa.split(/([#\u0001])/);
+    return function (t) {
+      var out = '', k = 0, ci = 0;
+      for (var i = 0; i < text.length; i++) {
+        if (text[i] === '#') { out += String(+(na[k] + (nb[k] - na[k]) * t).toFixed(4)); k++; }
+        else if (text[i] === '\u0001') { out += mix(colA[ci], colB[ci], t); ci++; }
+        else out += text[i];
+      }
+      return out;
+    };
+    function mix(x, y, t) {
       // (premultiplied, CSS Color 4 12.3: transparent to red stays red
       // as it fades in, not a dark red)
-      var x = colA[ci], y = colB[ci++];
       var alr = Math.max(0, Math.min(1, x[3] + (y[3] - x[3]) * t)), al = +alr.toFixed(4);
       var ch = [0, 1, 2].map(function (q) { var v = alr > 0 ? (x[q] * x[3] + (y[q] * y[3] - x[q] * x[3]) * t) / alr : x[q] + (y[q] - x[q]) * t; return Math.round(Math.max(0, Math.min(255, v))); });
       return al === 1 ? 'rgb(' + ch.join(', ') + ')' : 'rgba(' + ch.join(', ') + ', ' + al + ')';
-    });
+    }
   }
   // CSS animations' clock: the host's timer clock (prelude.js __clock)
   // where there is one, so a page's timers and its CSS animations see the
@@ -10082,6 +11182,8 @@
     // timers a host whose tick was long ran a whole animation inside one
     // tick and drew only its end)
     requestAnimationFrame(function animFrame() {
+      // (frames of endless animations alone are not a change, __calm)
+      var still = calm && !animEnds ? generation : -1;
       animTick = false;
       animEnds = false;
       var list = animating;
@@ -10091,9 +11193,11 @@
         if (!e.isConnected) continue;
         generation++;
         textStamp++;
+        rxSaw(e);
         for (var p = e; p; p = p.parentNode) p._rv = textStamp;
         if (computedCache.gen === styleGen) animRestyle(e);
       }
+      if (still >= 0) calm.gen += generation - still;
     });
   }
   function animEvent(el, type, a, elapsed) {
@@ -10437,13 +11541,14 @@
       var cs = computedOf(el);
       for (var k in waapiProps(e)) if (cs[k] !== undefined) el.style.setProperty(k, cs[k]);
     }
-    _track() { var el = this._effect && this._effect.target; if (!el) return; var l = el._waapi || (el._waapi = []); if (l.indexOf(this) < 0) l.push(this); }
+    _track() { var el = this._effect && this._effect.target; if (!el) return; var l = el._waapi || (el._waapi = []); rxSaw(el); if (l.indexOf(this) < 0) l.push(this); }
     _untrack() { var el = this._effect && this._effect.target; if (el && el._waapi) { var i = el._waapi.indexOf(this); if (i >= 0) el._waapi.splice(i, 1); } }
     // the target styled again now (and each frame while it runs)
     _touch() {
       var el = this._effect && this._effect.target;
       if (!el || !el.isConnected) return;
       generation++; textStamp++;
+      rxSaw(el);
       for (var p = el; p; p = p.parentNode) p._rv = textStamp;
       if (computedCache.gen === styleGen) animRestyle(el);
     }
@@ -10514,14 +11619,19 @@
   }
   // a keyframe's own properties computed over el's style without
   // animations (only what applyFrames reads), when each is a plain value of
-  // a longhand: no var(), percentage, keyword or font size (null otherwise,
-  // the whole style is computed then). A spring's keyframes are many, each
+  // a longhand, its var()s put in: no percentage, keyword or font size (null
+  // otherwise, the whole style is computed then). A spring's keyframes are many, each
   // met once: a whole style for each was 0.4 ms an element a frame.
   function frameValues(base, parent, decls) {
     var out = null, ctx = null;
     for (var n in decls) {
       var v = decls[n];
-      if (typeof v !== 'string' || base[n] === undefined || n === 'font-size' || n === 'font' || n.slice(0, 2) === '--' || v.indexOf('var(') >= 0 || v.indexOf('%') >= 0 || /^\s*(inherit|initial|unset|revert|revert-layer|currentcolor)\s*$/i.test(v) || /\d(ch|ex|cap|ic|lh|rlh)\b|currentcolor/i.test(v)) return null;
+      if (typeof v === 'string' && v.indexOf('var(') >= 0 && base._vars) {
+        varInvalid = false;
+        v = resolveVars(v, base._vars, 0);
+        if (varInvalid) return null;
+      }
+      if (typeof v !== 'string' || (base[n] === undefined && !PATCHED[n]) || n === 'font-size' || n === 'font' || n.slice(0, 2) === '--' || v.indexOf('var(') >= 0 || v.indexOf('%') >= 0 || /^\s*(inherit|initial|unset|revert|revert-layer|currentcolor)\s*$/i.test(v) || /\d(ch|ex|cap|ic|lh|rlh)\b|currentcolor/i.test(v)) return null;
       if (!out) { out = {}; ctx = { em: base._fontPx, rem: rootFontPx(), vw: viewport.w / 100, vh: viewport.h / 100 }; }
       out[n] = computeValue(n, v, ctx, parent, base);
     }
@@ -10544,7 +11654,10 @@
     for (var pk in props) {
       if (pk.slice(0, 2) === '--') continue;
       if (frameKeys) frameKeys[pk] = 1;
-      c[pk] = interpolateValue(pk, A.decls[pk] !== undefined || !from ? ca[pk] : c[pk], B.decls[pk] !== undefined || !to ? cb[pk] : c[pk], local);
+      // (its initial value when the style sets none: Tailwind's spin names
+      // its end only, and turned nothing until half way)
+      var under = c[pk] !== undefined ? c[pk] : INITIAL[pk];
+      c[pk] = interpolateValue(pk, A.decls[pk] !== undefined ? ca[pk] : under, B.decls[pk] !== undefined ? cb[pk] : under, local);
     }
   }
   // c is the style `base` with only `keys` changed (renderNode then takes
@@ -10602,7 +11715,7 @@
   function computedOf(el) {
     if (treePending.size) flushTree();
     if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
-    var c = computedCache.map[el.__id];
+    var c = computedCache.map[el.__id], moved = null;
     if (c) {
       // (an animated style read after the clock moved on, between two
       // frames: getComputedStyle sees the animations now)
@@ -10611,14 +11724,16 @@
       delete computedCache.map[el.__id];
       el._rj = null;
       el._abKeep = true;
+      moved = c;
     }
     var pel = shadowCount ? flatParent(el) : el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null;
     var parent = pel ? computedOf(pel) : null;
     // (an animation frame: the style without the animations kept, animRestyle)
     var ab = el._ab, keep = el._abKeep;
     el._abKeep = false;
-    if (keep && ab && ab.gen === styleGen && ab.parent === parent) c = copyStyle(ab.base);
-    else c = (el._pc ? patchedStyle(el, parent) : null) || computeStyle(el, parent);
+    var hm0 = el._hm && el._hm.gen === styleGen ? el._hm : null, again = keep && ab && ab.gen === styleGen && ab.parent === parent;
+    if (again) c = copyStyle(ab.base);
+    else c = (el._pc ? patchedStyle(el, parent) : null) || (rxOn ? rxStyleOf(el, parent) : null) || computeStyle(el, parent);
     el._pc = null;
     // (a new style without animations: the transitions it starts)
     if (!(keep && ab && ab.gen === styleGen && ab.parent === parent)) {
@@ -10640,13 +11755,18 @@
       ab.t = animNow();
     } else el._ab = null;
     if (!cssAnim && el._anims) el._anims = null;
+    if (el._ab || el._anims || el._tr) rxSaw(el);
     computedCache.map[el.__id] = c;
+    // (matched again, not from the rules it had)
+    if (!again && (hm0 === null || el._hm !== hm0)) styledAt(el);
     el._ocs = null;
     el._trOut = c;
     // (styled: its ancestors are noted with it, so one never styled has
     // nothing styled under it; treeChanged keeps that true for a move)
     if (!el._es) styledNow(el);
     if (c.display === 'table-cell') { var cb = columnBackground(el, c); if (cb) { c = cb; computedCache.map[el.__id] = c; } }
+    // (what is under it was styled from the style before)
+    if (moved && el._c.length && !sameBelow(el, moved, c)) dropUnder(el, dropStyle);
     return c;
   }
   function noBg(cs) { var v = cs['background-color']; return !v || v === 'transparent' || /^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$/.test(v); }
@@ -10971,11 +12091,33 @@
     return transformPercents(el, tmp);
   }
   var pctTransforms = [];
+  function boxW(b) { return b[8] !== undefined ? b[8] : b[2]; }
+  function boxH(b) { return b[9] !== undefined ? b[9] : b[3]; }
+  function pctBoxOf(e) { var b = boxes[e.__id]; return b ? boxW(b) + ',' + boxH(b) : '0,0'; }
+  // e's style takes its border box: styled again when a layout gives it
+  // another one (the host told, when it styles it: B)
+  function pctTold(e) {
+    e._pctBox = pctBoxOf(e);
+    if (pctTransforms.indexOf(e) < 0) pctTransforms.push(e);
+  }
+  // (the size an <svg> is drawn at, G)
+  function rxSizeTell(e) {
+    var r = svgBoxSize(e);
+    e._rxSize = tnS;
+    rxSaw(e);
+    rsxOps.push('G\u0001' + e.__id + '\u0001' + r.w + '\u0001' + r.h);
+  }
+  function rxBoxTell(e) {
+    pctTold(e);
+    e._rxBox = tnS;
+    rxSaw(e);
+    rsxOps.push('B\u0001' + e.__id + '\u0001' + e._pctBox.replace(',', '\u0001'));
+  }
   function transformPercents(el, out) {
     var px = function (k) { var m = /^(-?[\d.]+)px$/.exec(out[k] || ''); return m ? parseFloat(m[1]) : null; };
     var side = function (dim, a, b) {
       var v = px(dim);
-      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? bx[2] : bx[3]) : 0; }
+      if (v === null) { var bx = boxes[el.__id]; return bx ? (dim === 'width' ? boxW(bx) : boxH(bx)) : 0; }
       if (out['box-sizing'] !== 'border-box') v += (px('padding-' + a) || 0) + (px('padding-' + b) || 0) + (px('border-' + a + '-width') || 0) + (px('border-' + b + '-width') || 0);
       return v;
     };
@@ -10983,8 +12125,7 @@
     // (the size came from the last layout: __layout styles el again when
     // its box comes back another size)
     if (el && el.__id !== undefined && (px('width') === null || px('height') === null)) {
-      el._pctBox = w + ',' + h;
-      if (pctTransforms.indexOf(el) < 0) pctTransforms.push(el);
+      pctTold(el);
     }
     // (each argument's percentages of the box, then its calc() in px:
     // Tailwind's translate-x-[calc(100%-2px)] and -translate-x-1/2,
@@ -11758,6 +12899,10 @@
     return m;
   }
   function axAm(n, am, k) { if (am === undefined) return axAttr(n, k); if (am === null) return null; var v = am[k]; return v === undefined ? null : v; }
+  // whether the render tree carries them: names come from the text and the
+  // styles under each element, a third of a large page's first render, and a
+  // host with no accessibility tree reads none (__webdom.ax)
+  var axOn = true;
   function axOf(n) {
     if (attrOf(n, 'aria-hidden') === 'true') return { h: 1 };
     var role = axRoleOf(n), o = null;
@@ -11919,6 +13064,81 @@
     }
     return true;
   }
+  // the attributes and the state of a control that n's node carries (a),
+  // null for none
+  function nodeAttrs(n) {
+    var a = null;
+    for (var i = 0; i < n._attrs.length; i++) {
+      var an = n._attrs[i].name;
+      // (data-expected-* and data-offset-*: WPT check-layout's answers, which
+      // css-layout.mjs checks a page Chromium cannot lay out against)
+      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
+    }
+    if (n.localName === 'input' || n.localName === 'textarea' || n.localName === 'select') {
+      if (!a) a = {};
+      a.value = n.localName === 'select' ? (n.selectedOptions[0] ? n.selectedOptions[0].text : '') : n.type === 'password' ? n.value.replace(/./g, '\u2022') : n.value;
+      if (n.type === 'checkbox' || n.type === 'radio') a.checked = n.checked;
+      if (n.disabled) a.disabled = true;
+      // the text before the caret, and before each end of the selection,
+      // where the host draws them (prefixes: the host counts its own units)
+      // what Chromium shows for the types it draws itself (en-US): a
+      // date's own format, a range's thumb, a file's button text, a
+      // list box's options
+      if (n.localName === 'input') {
+        var ity = n.type;
+        if (ity === 'range') { var rgb0 = rangeBounds(n); a.rf = rgb0[1] > rgb0[0] ? (parseFloat(n.value) - rgb0[0]) / (rgb0[1] - rgb0[0]) : 0; }
+        else if (/^(date|time|datetime-local|month|week)$/.test(ity)) { a.value = dateShown(ity, n.value); a.picker = ity === 'time' ? 'clock' : 'calendar'; if (!n.value) { a.placeholder = a.value; a.value = ''; } }
+        else if (ity === 'file') { var fl0 = n._files || []; a.value = fl0.length ? (fl0.length === 1 ? fl0[0].name : fl0.length + ' files') : 'No file chosen'; }
+      }
+      if (n.localName === 'select' && (n.multiple || n.size > 1)) a.opts = n.options.map(function (o) { return [o.text, o.selected ? 1 : 0]; });
+      if (doc && doc._active === n && isTextControl(n) && !/^(date|time|datetime-local|month|week)$/.test(n.type) && !(n.readOnly && n._ss === n._se)) {
+        var ss = Math.min(n._ss, a.value.length), se = Math.min(n._se, a.value.length);
+        a.caret = a.value.slice(0, n._sd === 'backward' ? ss : se);
+        if (ss < se) a.sel = [a.value.slice(0, ss), a.value.slice(0, se)];
+      }
+    }
+    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
+    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
+    return a;
+  }
+  // what a picture shows, in its node o (a: its attributes): the URL of one
+  // an <object>, an <embed> or a <picture> gives, null otherwise
+  function nodePicture(n, o, a) {
+    if (!PICTURE_TAGS.test(n.localName)) return null;
+    // a picture an <object> or <embed> shows, or an <img>'s <picture>
+    // source: drawn as an <img> (the fallback content is not)
+    var picUrl = null;
+    if ((n.localName === 'object' || n.localName === 'embed') && n.namespaceURI === HTML_NS) {
+      var du = n.getAttribute(n.localName === 'object' ? 'data' : 'src');
+      if (du && /^data:image\//i.test(du.trim())) picUrl = du.trim();
+    }
+    if (n.localName === 'img' && (!a || !a.src) && n.parentNode && n.parentNode.localName === 'picture') {
+      for (var pi = 0; pi < n.parentNode._c.length && !picUrl; pi++) {
+        var ps = n.parentNode._c[pi];
+        if (ps === n) break;
+        if (ps.nodeType !== 1 || ps.localName !== 'source') continue;
+        var sset = (ps.getAttribute('srcset') || '').trim().split(/\s*,\s+|\s+/)[0];
+        if (sset && /^data:image\//i.test(sset)) picUrl = sset;
+      }
+    }
+    if (picUrl) { if (!a) a = o.a = {}; a.src = picUrl; o.t = 'img'; }
+    var isImg = o.t === 'img';
+    if (isImg && a && a.src) a.src = resolveURL(a.src);
+    // an SVG picture as a data: URL: its shapes' lengths in % of the
+    // viewBox (else the root's size), which the host's SVG parser does not
+    // resolve
+    if (isImg && a && typeof a.src === 'string' && /^data:image\/svg\+xml/i.test(a.src)) a.src = svgUrlPercents(a.src);
+    // a PNG in a data: URL (mfiles:three's frames) is drawn as a canvas's
+    // pixels are: the picture goes in "png", the window decodes it once
+    if (isImg && a && typeof a.src === 'string' && a.src.indexOf('data:image/png;base64,') === 0) { o.png = a.src; a.src = 'data:image/png;base64,'; }
+    // a .tsx document's <scene3d> the window's page draws on the GPU
+    // (desktop/uix/js/tsx.js): the scene's JSON (a string, so a frame's
+    // change goes as splices), the size it is drawn at, its textures (the
+    // same list from frame to frame, so not sent again)
+    if (isImg && n.__s3d) { o.s3d = n.__s3d.j; o.s3w = n.__s3d.w; o.s3h = n.__s3d.h; o.s3t = n.__s3d.t; }
+    return picUrl;
+  }
+  var PICTURE_TAGS = /^(img|object|embed)$/;
   function renderNode(n, parentStyle, asJson) {
     if (n.nodeType === 3) {
       if (!n._data) return null;
@@ -12034,43 +13254,12 @@
       s['min-width'] = (Math.round(fw2 * 100) / 100) + 'px';
       sMod = true;
     }
-    var a = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
-      // (data-expected-* and data-offset-*: WPT check-layout's answers, which
-      // css-layout.mjs checks a page Chromium cannot lay out against)
-      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
-    }
-    if (n.localName === 'input' || n.localName === 'textarea' || n.localName === 'select') {
-      if (!a) a = {};
-      a.value = n.localName === 'select' ? (n.selectedOptions[0] ? n.selectedOptions[0].text : '') : n.type === 'password' ? n.value.replace(/./g, '\u2022') : n.value;
-      if (n.type === 'checkbox' || n.type === 'radio') a.checked = n.checked;
-      if (n.disabled) a.disabled = true;
-      // the text before the caret, and before each end of the selection,
-      // where the host draws them (prefixes: the host counts its own units)
-      // what Chromium shows for the types it draws itself (en-US): a
-      // date's own format, a range's thumb, a file's button text, a
-      // list box's options
-      if (n.localName === 'input') {
-        var ity = n.type;
-        if (ity === 'range') { var rgb0 = rangeBounds(n); a.rf = rgb0[1] > rgb0[0] ? (parseFloat(n.value) - rgb0[0]) / (rgb0[1] - rgb0[0]) : 0; }
-        else if (/^(date|time|datetime-local|month|week)$/.test(ity)) { a.value = dateShown(ity, n.value); a.picker = ity === 'time' ? 'clock' : 'calendar'; if (!n.value) { a.placeholder = a.value; a.value = ''; } }
-        else if (ity === 'file') { var fl0 = n._files || []; a.value = fl0.length ? (fl0.length === 1 ? fl0[0].name : fl0.length + ' files') : 'No file chosen'; }
-      }
-      if (n.localName === 'select' && (n.multiple || n.size > 1)) a.opts = n.options.map(function (o) { return [o.text, o.selected ? 1 : 0]; });
-      if (doc && doc._active === n && isTextControl(n) && !/^(date|time|datetime-local|month|week)$/.test(n.type) && !(n.readOnly && n._ss === n._se)) {
-        var ss = Math.min(n._ss, a.value.length), se = Math.min(n._se, a.value.length);
-        a.caret = a.value.slice(0, n._sd === 'backward' ? ss : se);
-        if (ss < se) a.sel = [a.value.slice(0, ss), a.value.slice(0, se)];
-      }
-    }
-    if (n.localName === 'button' && n.disabled) { if (!a) a = {}; a.disabled = true; }
-    if (doc && doc._active === n) { if (!a) a = {}; a.focused = true; }
+    var a = nodeAttrs(n);
     // (a cell over collapsed columns spans only the others; one wholly
     // in them is dropped above)
     if (cs.display === 'table-cell' && n._colCut) { if (!a) a = {}; a.colspan = String(n._colCut); }
     if (a) o.a = a;
-    var ax = axOf(n);
+    var ax = axOn ? axOf(n) : null;
     if (ax) o.ax = ax;
     if (n._ia) o.ia = 1;
     if (n.scrollTop || n.scrollLeft) o.sc = [n.scrollLeft, n.scrollTop];
@@ -12081,37 +13270,7 @@
       svgTexts(n, o);
       return o;
     }
-    // a picture an <object> or <embed> shows, or an <img>'s <picture>
-    // source: drawn as an <img> (the fallback content is not)
-    var picUrl = null;
-    if ((n.localName === 'object' || n.localName === 'embed') && n.namespaceURI === HTML_NS) {
-      var du = n.getAttribute(n.localName === 'object' ? 'data' : 'src');
-      if (du && /^data:image\//i.test(du.trim())) picUrl = du.trim();
-    }
-    if (n.localName === 'img' && (!a || !a.src) && n.parentNode && n.parentNode.localName === 'picture') {
-      for (var pi = 0; pi < n.parentNode._c.length && !picUrl; pi++) {
-        var ps = n.parentNode._c[pi];
-        if (ps === n) break;
-        if (ps.nodeType !== 1 || ps.localName !== 'source') continue;
-        var sset = (ps.getAttribute('srcset') || '').trim().split(/\s*,\s+|\s+/)[0];
-        if (sset && /^data:image\//i.test(sset)) picUrl = sset;
-      }
-    }
-    if (picUrl) { if (!a) a = {}; a.src = picUrl; o.t = 'img'; }
-    var isImg = o.t === 'img';
-    if (isImg && a && a.src) a.src = resolveURL(a.src);
-    // an SVG picture as a data: URL: its shapes' lengths in % of the
-    // viewBox (else the root's size), which the host's SVG parser does not
-    // resolve
-    if (isImg && a && typeof a.src === 'string' && /^data:image\/svg\+xml/i.test(a.src)) a.src = svgUrlPercents(a.src);
-    // a PNG in a data: URL (mfiles:three's frames) is drawn as a canvas's
-    // pixels are: the picture goes in "png", the window decodes it once
-    if (isImg && a && typeof a.src === 'string' && a.src.indexOf('data:image/png;base64,') === 0) { o.png = a.src; a.src = 'data:image/png;base64,'; }
-    // a .tsx document's <scene3d> the window's page draws on the GPU
-    // (desktop/uix/js/tsx.js): the scene's JSON (a string, so a frame's
-    // change goes as splices), the size it is drawn at, its textures (the
-    // same list from frame to frame, so not sent again)
-    if (isImg && n.__s3d) { o.s3d = n.__s3d.j; o.s3w = n.__s3d.w; o.s3h = n.__s3d.h; o.s3t = n.__s3d.t; }
+    var picUrl = nodePicture(n, o, a);
     var kids = [];
     var src = n.localName === 'template' || picUrl ? [] : flatKids(n);
     if (/^(input|textarea|select|img|br|hr|iframe|canvas|video|audio|svg:?)$/.test(n.localName) && n.namespaceURI === HTML_NS) src = n.localName === 'select' ? [] : src;
@@ -12218,8 +13377,10 @@
     var kcs = computedOf(k);
     if (kcs.display !== 'inline' || kcs.position === 'absolute' || kcs.position === 'fixed') return false;
     if (/^(img|input|textarea|select|button|br|iframe|video|audio|canvas|svg)$/.test(k.localName)) return false;
-    for (var i = 0; i < k._c.length; i++) {
-      var c = k._c[i];
+    // (what is drawn in it: a shadow tree, what a slot takes)
+    var hk = shadowCount && (k._sr || k.localName === 'slot') ? flatKids(k) : k._c;
+    for (var i = 0; i < hk.length; i++) {
+      var c = hk[i];
       if (c.nodeType !== 1) continue;
       var ccs = computedOf(c);
       if (ccs.position === 'absolute' || ccs.position === 'fixed' || (ccs.float && ccs.float !== 'none')) continue;
@@ -12259,7 +13420,7 @@
   }
   function splitInline(o) {
     var kids = o.c || [], out = [], run = [], runBlock = null, part = 0, inline = [];
-    var isBlock = function (k) { return k.s && BLOCK_LEVEL.test(k.s.display) && !(k.s.position === 'absolute' || k.s.position === 'fixed' || (k.s.float && k.s.float !== 'none')); };
+    var isBlock = function (k) { return !!k.s && BLOCK_LEVEL.test(k.s.display) && !(k.s.position === 'absolute' || k.s.position === 'fixed' || (k.s.float && k.s.float !== 'none')); };
     var flush = function () {
       if (!run.length) return;
       if (runBlock) {
@@ -12806,7 +13967,7 @@
     if (v === 'auto' || v === 'initial' || !v) return [['\u201c', '\u201d'], ['\u2018', '\u2019']];
     var out = [], re = /"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'/g, m, cur = [];
     while ((m = re.exec(v))) {
-      cur.push((m[1] !== undefined ? m[1] : m[2]).replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (_, h) { return String.fromCodePoint(parseInt(h, 16)); }).replace(/\\(.)/g, '$1'));
+      cur.push((m[1] !== undefined ? m[1] : m[2]).replace(CSS_ESC, cssEsc));
       if (cur.length === 2) { out.push(cur); cur = []; }
     }
     return out;
@@ -13090,10 +14251,14 @@
     s.width = f(W) + 'px'; s.height = f(H) + 'px';
     return 'data:image/svg+xml,' + encodeURIComponent(svg);
   }
+  // the escapes of a CSS string, each read once (`\\\\2022` is a backslash
+  // and digits)
+  var CSS_ESC = /\\(?:([0-9a-fA-F]{1,6})\s?|(.))/g;
+  function cssEsc(_, h, c) { return h ? String.fromCodePoint(parseInt(h, 16)) : c; }
   function pseudoBox(n, cs, pe) {
     var d = n.ownerDocument || doc;
     if (d !== doc) return null;
-    var any = false, list = cascadeSheets(d);
+    var any = false, list = scopeSheets(n, d);
     for (var q = 0; q < list.length; q++) if (list[q]._pseudo && !list[q].disabled) { any = true; break; }
     if (!any) return null;
     var spec = cascade(n, pe);
@@ -13124,7 +14289,7 @@
           for (var ai = 0; ai < at.length; ai++) if (at[ai].name === m[5]) text += at[ai].value || '';
         } else text += n.getAttribute(m[5]) || '';
       }
-      else text += (m[3] !== undefined ? m[3] : m[4]).replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (_, h) { return String.fromCodePoint(parseInt(h, 16)); }).replace(/\\(.)/g, '$1');
+      else text += (m[3] !== undefined ? m[3] : m[4]).replace(CSS_ESC, cssEsc);
     }
     var o = { i: n.__id + (pe === 'before' ? 'pb' : 'pa'), t: 'span', pe: 1 };
     var s = {};
@@ -13167,7 +14332,7 @@
       return null;
     }
     if (!t) return null;
-    var any = false, list = cascadeSheets(d);
+    var any = false, list = scopeSheets(n, d);
     for (var q = 0; q < list.length; q++) if (list[q]._pseudo && !list[q].disabled) { any = true; break; }
     if (!any || !cascade(n, pe)) return null;
     var m = pe === 'first-line' ? /^(\s*\S+)/.exec(t._data) : /^(\s*[\p{P}]*\s*[^\s\p{P}][\p{P}]*)/u.exec(t._data);
@@ -13730,7 +14895,7 @@
           if (!ct || ct === 'none' || ct === 'normal') continue;
           var lit = /^(["'])(.*)\1$/.exec(String(ct).trim());
           if (!lit) { ok = false; break; }
-          var w = 0, str = lit[2].replace(/\\([0-9a-fA-F]{1,6})\s?/g, function (m0, hx) { return String.fromCodePoint(parseInt(hx, 16)); }).replace(/\\(.)/g, '$1');
+          var w = 0, str = lit[2].replace(CSS_ESC, cssEsc);
           for (var q = 0; q < str.length; q++) w += str.charCodeAt(q) < 0x250 ? canvasTextWidth(str.charAt(q), { size: 1000, weight: '400' }) : 1000;
           info.extra[info.blockOf[i]] = (info.extra[info.blockOf[i]] || 0) + w * info.fs[i] / 1000 * 1.5;
         }
@@ -13955,6 +15120,7 @@
     // such a box itself, its children told, rxTell; no rows left out)
     var outOnly = rxOn;
     for (var oi = 0; oi < src.length && outOnly; oi++) if (src[oi]._attrs !== undefined) { var op = computedOf(src[oi]).position; outOnly = op === 'absolute' || op === 'fixed'; }
+    if (outOnly !== (n._rxOut === true)) rxSaw(n);
     if (outOnly) { n._rxOut = true; return virtDrop(n); }
     if (n._rxOut) n._rxOut = false;
     var tbl = cs.display === 'table-row-group';
@@ -13963,7 +15129,7 @@
     // (under a transform the viewport is not where the boxes say)
     for (var q = n; q && q.nodeType === 1; q = q.parentNode) { var qc = computedOf(q), tf = qc.transform; if ((tf && tf !== 'none') || (qc.zoom && qc.zoom !== '1' && qc.zoom !== 'normal')) return virtDrop(n); }
     var st = n._virt;
-    if (!st) { st = n._virt = { el: n, top: null, refs: {}, tried: {}, pins: [], plan: null, base: null, ver: 0, sv: 0, why: '' }; virts.push(st); }
+    if (!st) { rxSaw(n); st = n._virt = { el: n, top: null, refs: {}, tried: {}, pins: [], plan: null, base: null, ver: 0, sv: 0, why: '' }; virts.push(st); }
     if (tbl) { var tb = n.parentNode && n.parentNode.nodeType === 1 ? computedOf(n.parentNode) : null; st.sv = tb && tb['border-collapse'] !== 'collapse' ? virtPx(String(tb['border-spacing'] || '0').split(/\s+/).pop()) : 0; }
     var plan = virtPlan(n, cs, src, st);
     if (!plan) return virtDrop(n);
@@ -14041,6 +15207,7 @@
         vstat.again++; if (vstat.why.length < 10) vstat.why.push(measure ? (np ? (np.key === plan.key ? 'g' : 'k') : 'n') : 's');
         generation++;
         textStamp++;
+        rxSaw(n);
         for (var q = n; q; q = q.parentNode) q._rv = textStamp;
         if (measure) virtAgain = true;
       }
@@ -14101,6 +15268,7 @@
       if (st.pins.length > 64) st.pins.shift();
       generation++;
       textStamp++;
+      rxSaw(q.parentNode);
       for (var u = q.parentNode; u; u = u.parentNode) u._rv = textStamp;
       return true;
     }
@@ -14522,6 +15690,7 @@
   function render(delta) {
     if (!doc || !doc.documentElement) return JSON.stringify({ v: generation, root: null });
     flushTree();
+    if (rxAuto && !rxOn) rxMaybe();
     rxFrame();
     ctr = {}; qDepth = 0;
     marks = []; deltaOff = 0;
@@ -15158,7 +16327,7 @@
   var namedIds = {};
   function exposeIds() {
     if (!doc) return;
-    eachElement(doc, function (e) {
+    eachKeyed(doc, oneKey('[id'), function (e) {
       var id = e.id;
       if (!id || namedIds[id] || !/^[A-Za-z_$][\w$]*$/.test(id) || id in G) return;
       namedIds[id] = true;
@@ -15183,7 +16352,7 @@
     var out = [];
     if (!doc) return '[]';
     exposeIds();
-    eachElement(doc, function (e) {
+    eachKeyed(doc, oneKey('script'), function (e) {
       if (e.localName !== 'script' || e.namespaceURI !== HTML_NS) return;
       var type = e.getAttribute('type');
       if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return;
@@ -15348,21 +16517,31 @@
 
   // ---- text encoding, base64 -----------------------------------------------
 
+  var utf8Enc = typeof __utf8Encode === 'function' ? __utf8Encode : null, utf8Dec = typeof __utf8Decode === 'function' ? __utf8Decode : null;
   class TextEncoder {
     get encoding() { return 'utf-8'; }
     encode(s) {
       s = s === undefined ? '' : String(s);
-      var out = [];
-      for (var i = 0; i < s.length; i++) {
-        var c = s.charCodeAt(i);
+      // (the engine's own, where it has one: CEr)
+      if (utf8Enc) return utf8Enc(s);
+      // (ASCII up to the first other character straight into the array's
+      // own memory: pushing each byte to a list and copying that took 1.3 s
+      // of reui.io's 1.5 MB RSC payload)
+      var n = s.length, u = new Uint8Array(n), i = 0, c = 0;
+      for (; i < n; i++) { c = s.charCodeAt(i); if (c > 127) break; u[i] = c; }
+      if (i === n) return u;
+      var at = i, big = new Uint8Array(at + 3 * (n - at));
+      big.set(u.subarray(0, at));
+      for (; i < n; i++) {
+        c = s.charCodeAt(i);
         if (c >= 0xd800 && c < 0xdc00 && i + 1 < s.length) { var d = s.charCodeAt(i + 1); if (d >= 0xdc00 && d < 0xe000) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; } else c = 0xfffd; }
         else if (c >= 0xd800 && c < 0xe000) c = 0xfffd;
-        if (c < 0x80) out.push(c);
-        else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
-        else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
-        else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+        if (c < 0x80) big[at++] = c;
+        else if (c < 0x800) { big[at++] = 0xc0 | (c >> 6); big[at++] = 0x80 | (c & 63); }
+        else if (c < 0x10000) { big[at++] = 0xe0 | (c >> 12); big[at++] = 0x80 | ((c >> 6) & 63); big[at++] = 0x80 | (c & 63); }
+        else { big[at++] = 0xf0 | (c >> 18); big[at++] = 0x80 | ((c >> 12) & 63); big[at++] = 0x80 | ((c >> 6) & 63); big[at++] = 0x80 | (c & 63); }
       }
-      return new Uint8Array(out);
+      return big.slice(0, at);
     }
     encodeInto(s, dest) { var b = this.encode(s); var n = Math.min(b.length, dest.length); for (var i = 0; i < n; i++) dest[i] = b[i]; return { read: s.length, written: n }; }
   }
@@ -15386,6 +16565,7 @@
         if (b.length & 1) { if (this.fatal) throw new TypeError('The encoded data was not valid for encoding ' + this.encoding); parts.push('�'); }
         return parts.join('');
       }
+      if (utf8Dec && (this._enc === 'utf-8' || this._enc === 'utf8')) { var own = utf8Dec(b, this.fatal, this.ignoreBOM); if (own !== undefined) return own; }
       // (code units gathered and turned into text 4096 at a time: one
       // fromCodePoint and += per character took 23 s of reui.io's 1.5 MB
       // RSC payload on CEr)
@@ -15646,7 +16826,7 @@
       this.encoding = dec.encoding;
     }
   }
-  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', B64_N = null;
   function btoa(s) {
     s = String(s);
     var out = '';
@@ -15662,13 +16842,17 @@
     s = String(s).replace(/[\t\n\f\r ]/g, '');
     if (s.length % 4 === 0) s = s.replace(/==?$/, '');
     if (s.length % 4 === 1 || /[^A-Za-z0-9+\/]/.test(s)) throw DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError');
-    var out = '', bits = 0, acc = 0;
-    for (var i = 0; i < s.length; i++) {
-      acc = (acc << 6) | B64.indexOf(s.charAt(i));
-      bits += 6;
-      if (bits >= 8) { bits -= 8; out += String.fromCharCode((acc >> bits) & 255); }
+    if (!B64_N) { B64_N = []; for (var c = 0; c < 128; c++) B64_N.push(B64.indexOf(String.fromCharCode(c))); }
+    var out = [], t = B64_N, n = s.length, whole = n - n % 4, i = 0, v;
+    for (; i < whole; i += 4) {
+      v = (t[s.charCodeAt(i)] << 18) | (t[s.charCodeAt(i + 1)] << 12) | (t[s.charCodeAt(i + 2)] << 6) | t[s.charCodeAt(i + 3)];
+      out.push(String.fromCharCode(v >> 16, (v >> 8) & 255, v & 255));
     }
-    return out;
+    if (n - whole > 1) {
+      v = (t[s.charCodeAt(i)] << 12) | (t[s.charCodeAt(i + 1)] << 6) | (n - whole === 3 ? t[s.charCodeAt(i + 2)] : 0);
+      out.push(String.fromCharCode(v >> 10) + (n - whole === 3 ? String.fromCharCode((v >> 2) & 255) : ''));
+    }
+    return out.join('');
   }
 
   // ---- blobs, files, abort -------------------------------------------------
@@ -16265,7 +17449,8 @@
     delete resources[id];
     if (done) done(status, text, type || '');
   }
-  G.__resource = __resource;
+  // (an answer is news to the page, __calm)
+  G.__resource = function (id, status, text, type) { if (calm) calm.at = __clock; return __resource(id, status, text, type); };
   var STATUS_TEXT = { 200: 'OK', 404: 'Not Found' };
   class Headers {
     constructor(init) {
@@ -16487,18 +17672,17 @@
         ls._owners = all;
         changed();
         setTimeout(function () { dispatch(owner, new Event('load')); }, 0);
-        return String(ls._rules.length);
+        return String(ls._count);
       }
     }
     var s = new CSSStyleSheet(owner);
     if (owners.length > 1) s._owners = owners;
     s.href = owner ? owner.href : href ? String(href) : null;
-    s.cssRules = parseSheetText(text, s).cssRules;
-    s._rebuild();
+    s._load(text);
     s._text = text;
     linkSheets.push(s);
     if (owner) setTimeout(function () { dispatch(owner, new Event('load')); }, 0);
-    return String(s._rules.length);
+    return String(s._count);
   };
   G.__loaded = function () {
     doc.readyState = 'interactive';
@@ -16570,6 +17754,113 @@
     for (var i = 0; i < __timers.length; i++) if (!__timers[i].frame && !__timers[i].endless && __timers[i].due - __clock <= ms) return false;
     return true;
   };
+  // ---- settling (__calm) ---------------------------------------------------
+  //
+  // For a host that waits for a page to be done and has nobody watching (a
+  // headless picture): how far to move the clock for the page's next work,
+  // or that it is done. After Blood Browser's "settled"
+  // (github.com/context-dot-dev/blood-browser, docs/actions.md): the time
+  // until the next timer is not waited for but jumped over, and a place
+  // that keeps changing for ever no longer counts as a change.
+  //
+  // calm: null until the host asks the first time. at: __clock of the last
+  // change that counts, gen: `generation` then looked at, places: what was
+  // written since (node, part)*, moved: whether something that counts
+  // changed in this step, other: the Stir of changes that name no place
+  // (a canvas, a scroll, a style sheet)
+  var calm = null;
+  // a place (an attribute, the children or the text of a node) that has
+  // been changing for MOTION_MS of page time, in MOTION_TURNS turns or more,
+  // moves for ever: a spinner, a ticker, a typewriter
+  var MOTION_MS = 2000, MOTION_TURNS = 8;
+  // a frame of a page nobody watches, and a step of an animation of CSS's
+  var CALM_FRAME = 50, CALM_ANIM = 250;
+  // page time in one step once something changed: the host lays the page
+  // out then, for what the page reads of its boxes
+  var CALM_STEP = 250;
+  // in all: page time skipped, and time spent at it. And time in one step.
+  var CALM_SKIP_MAX = 10000, CALM_WALL_MAX = 10000, CALM_WALL_STEP = 2000;
+  function calmNote(n, type, x) {
+    // (writing what was there is no change)
+    if (type === 'attributes') { if (n.getAttribute(x.attributeName) === x.oldValue) return; }
+    else if (type === 'characterData') { if (n._data === x.oldValue) return; }
+    calm.places.push(n, type === 'attributes' ? x.attributeName : type === 'childList' ? '<' : '#');
+  }
+  function calmStir(s, t, kids) {
+    if (!s) s = { since: t, last: -1, turns: 0, kids: 0, grew: false, born: nextNodeId };
+    if (s.last !== t) { s.turns++; s.grew = false; }
+    s.last = t;
+    if (kids > s.kids) { s.grew = true; s.kids = kids; }
+    return s;
+  }
+  // (more children than it ever had is not motion: a list that fills up)
+  function calmMoving(s, t) { return !!s && s.turns >= MOTION_TURNS && t - s.since >= MOTION_MS && !(s.grew && s.last === t); }
+  function calmMotion(n, part, t) {
+    if (calmMoving(n._stir[part], t)) return true;
+    // a node the motion made itself: the next slide of a ticker
+    for (var id = n.__id, p = n.parentNode, k = 0; p && k < 32; id = p.__id, p = p.parentNode, k++) {
+      var s = p._stir && p._stir['<'];
+      if (s && id >= s.born && calmMoving(s, t)) return true;
+    }
+    return false;
+  }
+  // the children of n as text, when they are only text: the same written
+  // again (a clock's, a poll's) is no change. null for others
+  function calmText(n) {
+    for (var s = '', c = n._c, i = 0; i < c.length; i++) { if (c[i].nodeType !== 3 || i > 7) return null; s += c[i]._data; }
+    return s;
+  }
+  // what was written since the last look: calm.at moves on when it counts
+  function calmTurn() {
+    var ps = calm.places, t = __clock, real = false, i;
+    calm.places = [];
+    var other = !ps.length && generation !== calm.gen;
+    calm.gen = generation;
+    for (i = 0; i < ps.length; i += 2) {
+      var st = ps[i]._stir || (ps[i]._stir = {});
+      if (ps[i + 1] === '<') {
+        var tx = calmText(ps[i]);
+        if (tx !== null && st['='] === tx) { ps[i] = null; continue; }
+        st['='] = tx;
+      }
+      st[ps[i + 1]] = calmStir(st[ps[i + 1]], t, ps[i + 1] === '<' ? ps[i]._c.length : 0);
+    }
+    for (i = 0; i < ps.length && !real; i += 2) real = ps[i] !== null && ps[i].isConnected && !calmMotion(ps[i], ps[i + 1], t);
+    if (other) { calm.other = calmStir(calm.other, t, 0); real = !calmMoving(calm.other, t); }
+    if (real) { calm.at = t; calm.moved = true; }
+  }
+  // The page is done when nothing that counts has changed for `quiet` ms of
+  // page time, or can within it. spent: the page time this step has skipped
+  // (0 at its start, -1 to only ask whether the page is done). Answers the
+  // ms to move the clock by (__tick) before asking again, -1 when the page
+  // is done, -2 when the host has to go on first: it is asked for something
+  // (fetch, open), or to lay the page out.
+  G.__calm = function (quiet, spent) {
+    var t = __clock, i;
+    if (calm === null) calm = { at: t, gen: generation, places: [], moved: false, other: null, skipped: 0, wall: 0, stepAt: 0, stepWall: 0 };
+    if (spent === 0) { calm.stepAt = Date.now(); calm.stepWall = 0; calm.moved = false; }
+    calmTurn();
+    if (spent > 0) {
+      // (Date has moved on by what was skipped too)
+      var w = Math.max(0, Date.now() - calm.stepAt - spent);
+      calm.wall += w - calm.stepWall;
+      calm.stepWall = w;
+    }
+    for (i = 0; i < __out.length; i++) if (__out[i].tag === 'fetch' || __out[i].tag === 'open') return -2;
+    if (calm.skipped >= CALM_SKIP_MAX || calm.wall >= CALM_WALL_MAX) return -1;
+    var due = Infinity;
+    for (i = 0; i < __timers.length; i++) if (!__timers[i].frame && !__timers[i].endless) due = Math.min(due, __timers[i].due - t);
+    // (an animation that ends, or a transition, runs to its end; frames of
+    // endless ones alone are not waited for)
+    if (animTick && animEnds) { calm.at = t; due = Math.min(due, CALM_ANIM); }
+    if (frameCallbacks.length > (animTick ? 1 : 0)) due = Math.min(due, CALM_FRAME);
+    if (t + due > calm.at + quiet) return -1;
+    if (spent < 0 || calm.stepWall >= CALM_WALL_STEP || (calm.moved && spent >= CALM_STEP)) return -2;
+    // (timers of 0 ms set again and again: the clock has to get on)
+    due = Math.max(4, due);
+    calm.skipped += due;
+    return due;
+  };
   G.__layout = function (json) {
     var m = typeof json === 'string' ? JSON.parse(json) : json;
     var sizeChanged = false;
@@ -16586,14 +17877,20 @@
         var sv = boxSvgs[bs], sb = boxes[sv.__id];
         if (!sb) continue;
         var ub = svgUsedBox(sv);
-        if (sv._usedBox !== ub.w + ',' + ub.h) textChanged(sv);
+        if (sv._usedBox !== ub.w + ',' + ub.h) { if (sv._rxSize === tnS) rxSizeTell(sv); textChanged(sv); }
       }
     }
     if (m.boxes && pctTransforms.length) {
-      pctTransforms = pctTransforms.filter(function (e) { return e.isConnected; });
+      pctTransforms = pctTransforms.filter(function (e) {
+        if (e.isConnected) return true;
+        // (the host asks again)
+        if (e._rxBox === tnS) rsxOps.push('B\u0001' + e.__id + '\u0001-1\u0001-1');
+        e._rxBox = undefined;
+        return false;
+      });
       for (var pt = 0; pt < pctTransforms.length; pt++) {
         var pe = pctTransforms[pt], pb = boxes[pe.__id];
-        if (pb && pe._pctBox !== pb[2] + ',' + pb[3]) { dropComputed(pe); textChanged(pe); }
+        if (pb && pe._pctBox !== pctBoxOf(pe)) { if (pe._rxBox === tnS) rxBoxTell(pe); dropComputed(pe); textChanged(pe); }
       }
     }
     if (m.boxes && scrollers.length) clampScrolls();
@@ -16627,32 +17924,49 @@
       if (on === undefined) return rsxOn;
       var ok = false;
       if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001SP') === 'rsx1'; } catch (e) { ok = false; } }
-      rsxOn = ok; rsxDoc = null; rsxRs = null; rsxOps = [];
+      rsxOn = ok; tnStop();
       changed();
       return rsxOn;
     },
     // computed styles and render nodes in Rust (RX, needs rsx on);
     // rxCheck(true) renders each frame again without it and compares,
+    // rxCheck(1) from the next frame on, what is styled kept;
     // rxCheck() gives what differed and the counts
     rx: function (on) {
       if (on === undefined) return rxOn;
       var ok = false;
       if (on && rsxOn) { try { ok = __hostSync('\u0001SV\u00010') !== ''; } catch (e) { ok = false; } }
-      rxOn = ok; rsxDoc = null; rsxRs = null; rsxOps = []; rxUsed = false;
+      rxOn = ok; tnStop(); rxUsed = false;
       changed();
       return rxOn;
     },
+    // roles, names and states in the render tree (on unless the host says)
+    ax: function (on) { if (on !== undefined && axOn !== !!on) { axOn = !!on; rxBaseHN = -2; changed(); } return axOn; },
+    // rsx and rx on when the page grows large enough for them (rxMaybe)
+    rxAuto: function (on) { if (on !== undefined) rxAuto = !!on; return rxAuto; },
+    // searches answered by the host's table of the elements (tnSearch);
+    // nodesCheck(true): each also here, {told, asked, ops, checked, bad}
+    nodes: function (on) { if (on !== undefined) { tnOn = !!on; tnStop(); } return tnOn; },
+    // the host's tree beside the page's: 'same', or where they differ
+    treeCheck: function () { return tnTreeCheck(); },
+    nodesCheck: function (on) { if (on !== undefined) tnCheckOn = !!on; return tnN; },
     // (the selectors DomStyle leaves to webapi.js for el)
     rxLeft: function (el) { var q = rsxOn ? rsxQuery(el, scopeRuleSet(doc, null), '') : null; return q ? q.check.map(function (w) { return w.r.sel.text || JSON.stringify(w.r.sel).slice(0, 120); }) : null; },
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },
-    rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
+    rxCheck: function (on) { if (on !== undefined) { rxCheckOn = !!on; rxBad = []; rxChecked = 0; if (on === true) changed(); return rxCheckOn; } return JSON.stringify({ bad: rxBad, checked: rxChecked, n: rxN }); },
     // a sheet's text read by the host (CssParse): on when the host answers;
     // rcssCheck(true) reads each sheet in webapi.js too, rcssCheck() gives
     // where the two differed and the counts
+    // rcssWhole(false): a large sheet's rules all made at once, none left in
+    // the host (lzRead); lzStat: how many sheets, rules, requests, sheets made
+    rcssWhole: function (on) { if (on !== undefined) rcssWhole = !!on; return rcssWhole; },
+    lzStat: function () { return lzN; },
+    rcssWholeCheck: function () { return lzCheck(); },
+    rcssKeep: function (on) { if (on !== undefined) rcssKeep = !!on; return rcssKeep; },
     rcss: function (on) {
       if (on === undefined) return rcssOn;
       var ok = false;
-      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001SC\u0001') === '[]'; } catch (e) { ok = false; } }
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001C\u0001') === '[]'; } catch (e) { ok = false; } }
       rcssOn = ok;
       return rcssOn;
     },
@@ -16666,7 +17980,7 @@
       return rhtmlOn;
     },
     rhtmlCheck: function (on) { if (on !== undefined) { rhtmlCheckOn = !!on; rhtmlBad = []; return rhtmlCheckOn; } return JSON.stringify({ bad: rhtmlBad, n: rhtmlN }); },
-    rsxCheck: function (on) { if (on !== undefined) { rsxCheckOn = !!on; rsxBad = []; if (on) changed(); return rsxCheckOn; } return JSON.stringify({ bad: rsxBad, n: rsxN }); },
+    rsxCheck: function (on) { if (on !== undefined) { rsxCheckOn = !!on; rsxBad = []; if (on) { rsxForget(); changed(); } return rsxCheckOn; } return JSON.stringify({ bad: rsxBad, n: rsxN }); },
     restyleAll: function () { changed(); }, matchCount: function () { return matchCount; }, reach: function () { return doc ? selectorReach() : 0; }, overlay: function (on) { overlayOn = !!on; changed(); }, computedOf: computedOf, cascade: cascade, parseSelectorList: parseSelectorList, normalizeColor: normalizeColor, resolveURL: resolveURL, nodeById: nodeById, lengthPx: lengthPx,
     // an <svg>'s markup as the render tree gives it ("svg"): a host that
     // changed only a shape in it sends this as a paint patch
@@ -16887,7 +18201,7 @@
       constructor(el) { this._el = el; this._s = new Set(); }
       get size() { return this._s.size; }
       has(v) { return this._s.has(v); }
-      add(v) { if (!this._s.has(v)) { this._s.add(v); changed(); } return this; }
+      add(v) { if (!this._s.has(v)) { this._s.add(v); tnStSaw(this._el); changed(); } return this; }
       delete(v) { var r = this._s.delete(v); if (r) changed(); return r; }
       clear() { if (this._s.size) { this._s.clear(); changed(); } }
       forEach(fn, self) { var t = this; this._s.forEach(function (v) { fn.call(self, v, v, t); }); }
@@ -16962,7 +18276,7 @@
     var attach0 = EP.attachShadow;
     EP.attachShadow = function (init) {
       var r = attach0.call(this, init);
-      if (init) { r._slotMode = init.slotAssignment === 'manual' ? 'manual' : 'named'; r._clonable = !!init.clonable; r._serializable = !!init.serializable; }
+      if (init) { r._slotMode = init.slotAssignment === 'manual' ? 'manual' : 'named'; if (r._slotMode === 'manual' && tnS && r._tn === tnS) tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001m'); r._clonable = !!init.clonable; r._serializable = !!init.serializable; }
       return r;
     };
     HTMLSlotElement.prototype.assign = function () {

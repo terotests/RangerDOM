@@ -344,6 +344,12 @@ impl JsonMemo {
         self.table = HashMap::new();
         self.epoch = epoch;
     }
+    /// a new epoch of a page without a table: the styles read by their
+    /// text are the same in any epoch, and stay
+    pub fn begin(&mut self, epoch: i64) {
+        self.table = HashMap::new();
+        self.epoch = epoch;
+    }
     /// "st": the bases it adds to the table
     pub fn addTable(&mut self, st: &Rc<RefCell<JsonValue>>) {
         if st.borrow().kind != 5 {
