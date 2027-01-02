@@ -327,6 +327,16 @@ class RealmTest {
         def got (r.eval("var o = [], b = document.body, $ = function (i) { return document.getElementById(i); }, cs = function (i, p) { return getComputedStyle($(i)).getPropertyValue(p); }, k = function () { __render(); o.push(__styleCheck() === ''); }; k(); var s = document.createElement('style'); s.textContent = 'body[data-lock]{overflow:hidden;--gap:4px}.lock-x{color:rgb(2,2,2)}[data-v]::-webkit-scrollbar{display:none}'; document.head.appendChild(s); k(); o.push(cs('lx', 'color'), cs('u', 'padding-left')); b.setAttribute('data-lock', ''); k(); o.push(cs('u', 'padding-left')); b.style.pointerEvents = 'none'; k(); o.push(cs('lx', 'pointer-events')); b.style.pointerEvents = ''; b.removeAttribute('data-lock'); k(); o.push(cs('lx', 'pointer-events'), cs('u', 'padding-left')); var tr = document.createElement('tr'); tr.id = 'tr2'; tr.innerHTML = '<td>2</td>'; $('tb').appendChild(tr); k(); o.push(cs('tr2', 'color'), $('tb').firstChild.style.color === '' && getComputedStyle($('tb').firstChild).color); $('hx').appendChild(document.createElement('b')); k(); o.push(cs('hx', 'padding-top')); document.head.removeChild(s); k(); o.push(cs('lx', 'color')); document.documentElement.style.color = 'rgb(3,3,3)'; k(); o.push(cs('u', 'color')); o.join()"))
         this.check(("a <style> for some elements, an inherited change, :has() ancestors, an escaped class name (" + got + ")") (got == "true,true,rgb(2, 2, 2),1px,true,4px,true,none,true,auto,1px,true,rgb(7, 7, 7),rgb(0, 0, 0),true,5px,true,rgb(0, 0, 0),true,rgb(3, 3, 3)"))
     }
+    ; a <style> with @font-face and @supports rules is as scoped as their
+    ; own rules; the engine's own UTF-8 or webapi.js's, alike
+    fn scopedAtRules:void () {
+        def r:DomRealm (this.realm("<html><body><p id=a class=a>a</p><p id=b class=b>b</p></body></html>"))
+        r.runScripts()
+        def got (r.eval("var o = [], a = document.getElementById('a'), b = document.getElementById('b'), c = function (e) { return getComputedStyle(e).color; }, k = function () { __render(); o.push(__styleCheck() === '', c(a), c(b)); }; k(); var add = function (t) { var s = document.createElement('style'); s.textContent = t; document.head.appendChild(s); return s; }; add('@font-face{font-family:F;src:url(f.woff)}.a{color:rgb(1,1,1)}'); k(); var s = add('@supports (display:grid){.b{color:rgb(2,2,2)}}@supports (display:nonsense){*{color:rgb(9,9,9)}}'); k(); document.head.removeChild(s); k(); o.join()"))
+        this.check(("a <style> with @font-face and @supports (" + got + ")") (got == "true,rgb(0, 0, 0),rgb(0, 0, 0),true,rgb(1, 1, 1),rgb(0, 0, 0),true,rgb(1, 1, 1),rgb(2, 2, 2),true,rgb(1, 1, 1),rgb(0, 0, 0)"))
+        def enc (r.eval("var d = new TextDecoder(), t = String.fromCharCode(97, 228, 8364, 0xd83d, 0xde00, 122), u = new TextEncoder().encode(t), f = ''; try { new TextDecoder('utf-8', { fatal: true }).decode(new Uint8Array([97, 255])); } catch (e) { f = e.name; } [u.length, u instanceof Uint8Array, d.decode(u) === t, d.decode(new Uint8Array([0xef, 0xbb, 0xbf, 98])), new TextDecoder('utf-8', { ignoreBOM: true }).decode(new Uint8Array([0xef, 0xbb, 0xbf, 98])).length, d.decode(new Uint8Array([97, 255, 98])) === String.fromCharCode(97, 0xfffd, 98), new TextEncoder().encode(String.fromCharCode(0xd800)).join('.'), f].join()"))
+        this.check(("TextEncoder and TextDecoder (" + enc + ")") (enc == "11,true,true,b,2,true,239.191.189,TypeError"))
+    }
     fn detachedImage:void () {
         def r:DomRealm (this.realm("<html><body><p>i</p></body></html>"))
         r.runScripts()
@@ -447,6 +457,7 @@ class RealmTest {
         this.windowScroll()
         this.styleElement()
         this.scopedStyles()
+        this.scopedAtRules()
         this.detachedImage()
         this.movedRender()
         this.movedPatch()
