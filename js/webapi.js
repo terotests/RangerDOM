@@ -676,7 +676,7 @@
       if (!keysInDoc(keys)) continue;
       var tk = tnKeyed(at, keys);
       if (tk) {
-        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); eachElement(tk[t0], dropStyle); }
+        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); eachElement(tk[t0], dropStyle); undrawn(tk[t0], at); }
         continue;
       }
       var st = [], ks = keySplit(keys);
@@ -684,11 +684,14 @@
       while (st.length) {
         var e = st.pop();
         if (e._attrs === undefined) continue;
-        if (keyedIn(e, ks)) { dropStyle(e); eachElement(e, dropStyle); continue; }
+        if (keyedIn(e, ks)) { dropStyle(e); eachElement(e, dropStyle); undrawn(e, at); continue; }
         for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
       }
     }
   }
+  // e under top is drawn again: so is what it is in (top's own render goes
+  // by its _rv)
+  function undrawn(e, top) { for (var p = e.parentNode; p && p !== top; p = p.parentNode) p._rj = null; }
   function sibKeyHit(a, sk) {
     for (var k = 0; k < a._c.length; k++) if (a._c[k].nodeType === 1 && hasKeyHit(a._c[k], sk)) return true;
     return false;
@@ -736,6 +739,15 @@
       var sel = rules[q].sel;
       if (!sel || !sel.parts) return null;
       var parts = sel.parts;
+      // (Tailwind's `.x:is(:where(.group):has(.y) *)`: above the subject,
+      // in a list of its own compound)
+      if (!sib) {
+        var up = hasOverSubject(parts[0].c), sk = up.length ? compoundKeys(parts[0].c) : null;
+        for (var ui = 0; ui < up.length; ui++) {
+          var uk = compoundKeys(up[ui]) || [':root'];
+          for (var uj = 0; uj < uk.length; uj++) out.push({ key: uk[uj], subj: sk });
+        }
+      }
       for (var k = sib ? 0 : 1; k < parts.length; k++) {
         var cs = [];
         hasCompounds(parts[k].c, cs, 0);
@@ -801,6 +813,37 @@
       if ((p.n === 'is' || p.n === 'where' || p.n === 'matches') && p.list && depth < 4)
         for (var j = 0; j < p.list.length; j++) for (var k = 0; k < p.list[j].parts.length; k++) hasCompounds(p.list[j].parts[k].c, out, depth + 1);
     }
+  }
+  // hasAnchorsParsed's keys into the page's
+  function takeAnchors(into, ap) {
+    for (var i = 0; i < ap.length; i++) {
+      var key = ap[i].key, km = into.k || (into.k = {}), sj = ap[i].subj;
+      if (ap[i].kids) { (into.kk || (into.kk = {}))[key] = 1; continue; }
+      if (sj === null || km[key] === true) km[key] = true;
+      else { var m = km[key] || (km[key] = {}); for (var q = 0; q < sj.length; q++) m[sj[q]] = 1; }
+    }
+  }
+  // t has a :has() in the list of an :is() or the like
+  function hasInList(t) {
+    if (!/:(is|where|matches)\(/i.test(t)) return false;
+    for (var i = 0, d = 0; i < t.length; i++) {
+      var c = t.charAt(i);
+      if (c === '(') d++;
+      else if (c === ')') d--;
+      else if (d > 0 && c === ':' && t.substr(i, 5).toLowerCase() === ':has(') return true;
+    }
+    return false;
+  }
+  // the compounds with a :has() above the subject in the :is() and :where()
+  // lists of the subject's compound c
+  function hasOverSubject(c) {
+    var out = [];
+    for (var i = 0; i < c.length; i++) {
+      var p = c[i];
+      if (p.t !== 'pseudo' || !p.list || (p.n !== 'is' && p.n !== 'where' && p.n !== 'matches')) continue;
+      for (var j = 0; j < p.list.length; j++) for (var k = 1; k < p.list[j].parts.length; k++) hasCompounds(p.list[j].parts[k].c, out, 1);
+    }
+    return out;
   }
   function hasKeyHit(a, hk) {
     if (hk.tag[a.localName] === 1 || (a.id && hk.id[String(a.id).toLowerCase()] === 1)) return true;
@@ -1018,7 +1061,12 @@
       // relative to siblings (:has(+ x)) or above the subject: the page
       if (/:has\(/i.test(t)) {
         var sibHas = /:has\(\s*[+~]/i.test(t);
-        if (sibHas || pseudoPlace(t, /:has\(/i) === 2) {
+        var abv = sibHas || pseudoPlace(t, /:has\(/i) === 2, inList = !sibHas && hasInList(t);
+        // (in a list of the subject's own compound, Tailwind's group-has-*:
+        // by the parsed selectors, none when it is the subject's)
+        var apl = inList ? hasAnchorsParsed(rules, j, false) : null;
+        if (apl && apl.length) { takeAnchors(hasKeys, apl); has = 2; }
+        else if (abv) {
           // (above the subject: what is under the compound it is in; with
           // a + or ~ first in it: what is under the compound's parent)
           var an = hasAnchors(traw, sibHas), into = sibHas ? hasKeys.sib : hasKeys;
@@ -1029,12 +1077,7 @@
             var ap = hasAnchorsParsed(rules, j, sibHas);
             if (!ap) { reach = 0; break; }
             if (sibHas) hasKeys.sibOn = true;
-            for (var ak = 0; ak < ap.length; ak++) {
-              var akey = ap[ak].key, akm = into.k || (into.k = {});
-              if (ap[ak].kids) { (into.kk || (into.kk = {}))[akey] = 1; continue; }
-              if (ap[ak].subj === null || akm[akey] === true) akm[akey] = true;
-              else { var asm = akm[akey] || (akm[akey] = {}); for (var as = 0; as < ap[ak].subj.length; as++) asm[ap[ak].subj[as]] = 1; }
-            }
+            takeAnchors(into, ap);
             has = 2;
             continue;
           }
@@ -9445,16 +9488,31 @@
       p._rxKE = rsxChg; p._rxKS = rsxSession; p._rxKv = cv;
     }
   }
+  // the elements under a hole and their places, for a :has() of an element
+  // above it (an <svg> in a button, which has rules for what is in it)
+  function rsxUnder(el) {
+    var ks = el._c, l = '', cv = el._cv || 0, tell = el._rxKS !== rsxSession || el._rxKv !== cv || el._rxB >= 0;
+    for (var i = 0; i < ks.length; i++) {
+      if (ks[i].nodeType !== 1) continue;
+      rsxDescribe(ks[i]);
+      if (tell) l += (l ? ',' : '') + ks[i].__id;
+      rsxUnder(ks[i]);
+    }
+    if (tell) rsxOps.push('k\u0001' + el.__id + '\u0001' + l + '\u00011');
+    // (what RX was told of it as a box is let go of: told again if it is one)
+    if (el._rxB >= 0) el._rxB = -1;
+    el._rxKE = rsxChg; el._rxKS = rsxSession; el._rxKv = cv;
+  }
   // the page again, from the start (a new document, a new host, more
   // attribute values to send)
-  var rsxSel = new Map(), rsxSelSt = [], rsxSelSib = [], rsxHostN = 0;
+  var rsxSel = new Map(), rsxSelSt = [], rsxSelSib = [], rsxSelHas = [], rsxHostN = 0;
   // (lost: the host answered that it does not have what it was told, so
   // the sheets it read may be gone as well: their selectors are sent)
   var rsxLostN = 0;
   function rsxStart(lost) {
     if (lost) rsxLostN++;
     rsxOps = ['R\u0001' + (doc.contentType === 'application/xhtml+xml' ? '1' : '') + '\u0001' + (++rsxSession)];
-    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxSelSib = []; rsxStruct = false; rsxHostN++;
+    rsxDoc = doc; rsxRs = null; rsxN.sync++; rsxSel = new Map(); rsxSelSt = []; rsxSelSib = []; rsxSelHas = []; rsxStruct = false; rsxHostN++;
   }
   // the rule set (scopeRuleSet): its rules (each w once), their flags and
   // webapi.js's index of them
@@ -9474,7 +9532,7 @@
       if (rs._rxVW !== viewport.w || rs._rxVH !== viewport.h) rsxMedia();
       return;
     }
-    var nos = [], recs = [], base = 0, st = false, sib = false, ch = [], lzm = [], lbs = [];
+    var nos = [], recs = [], base = 0, st = false, sib = false, hs = false, ch = [], lzm = [], lbs = [];
     for (var s = 0; s < rs.list.length; s++) {
       var rec = rsxSheet(rs.list[s]);
       if (!rec) continue;
@@ -9484,8 +9542,9 @@
       base += rec.n;
       if (rec.st) st = true;
       if (rec.sib) sib = true;
+      if (rec.hs) hs = true;
     }
-    rs._rxRec = recs; rs._rxN = base; rs._rxW = []; rs._rxF = Object.create(null); rs._rxH = new Map(); rs._rxSt = st; rs._rxSib = sib;
+    rs._rxRec = recs; rs._rxN = base; rs._rxW = []; rs._rxF = Object.create(null); rs._rxH = new Map(); rs._rxSt = st; rs._rxSib = sib; rs._rxHas = hs;
     rs._rxB = lbs;
     for (var ci = 0; ci < ch.length; ci += 2) rs._rxF[ch[ci]] = ch[ci + 1];
     rs._rxn = ++rsxSetN;
@@ -9535,18 +9594,19 @@
         // (one the host read itself, in a sheet it keeps: a run of them
         // named by their places in it)
         var asks = r.src.asks.charCodeAt(r.sn) - 48;
-        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push((asks & 1) !== 0); rsxSelSib.push((asks & 2) !== 0);
+        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push((asks & 1) !== 0); rsxSelSib.push((asks & 2) !== 0); rsxSelHas.push((asks & 4) !== 0);
         if (asks & 4) rsxHasNeeds(sl);
         if (run && run.src === r.src && run.sn + run.n === r.sn && run.no + run.n === no) run.n++;
         else { if (run) tellRun(); run = { src: r.src, no: no, sn: r.sn, n: 1 }; }
       } else if (no === undefined) {
         var t = JSON.stringify(sl);
-        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t)); rsxSelSib.push(RSX_SIB.test(t));
+        no = rsxSelSt.length; rsxSel.set(sl, no); rsxSelSt.push(RSX_STRUCT.test(t)); rsxSelSib.push(RSX_SIB.test(t)); rsxSelHas.push(t.indexOf('"n":"has"') >= 0);
         rsxOps.push('S\u0001' + no + '\u0001' + t);
         if (t.indexOf('"n":"has"') >= 0) rsxHasNeeds(sl);
       }
       if (rsxSelSt[no]) rec.st = true;
       if (rsxSelSib[no]) rec.sib = true;
+      if (rsxSelHas[no]) rec.hs = true;
       if (r.media) rec.mr.push(i);
       sels.push(no); pes.push(r._rxPe); flags.push(rsxFlagOf(r, sheet, r._rxPe));
     }
@@ -9580,7 +9640,7 @@
       for (var i = 0; i < lz.ask.length; i += 2) ds.push({ decls: [{ name: lz.ask[i], value: lz.ask[i + 1], important: false }] });
       lz.hx = rxDecls(ds);
     }
-    rec = lz.rec = { host: rsxHostN, decls: rxOn, pindex: null, ua: !!sheet._ua, sheet: sheet, lz: lz, no: ++rsxSheetN, n: lz.n, bits: lzBits(lz), st: (lz.asks & 1) !== 0, sib: (lz.asks & 2) !== 0 };
+    rec = lz.rec = { host: rsxHostN, decls: rxOn, pindex: null, ua: !!sheet._ua, sheet: sheet, lz: lz, no: ++rsxSheetN, n: lz.n, bits: lzBits(lz), st: (lz.asks & 1) !== 0, sib: (lz.asks & 2) !== 0, hs: (lz.asks & 4) !== 0 };
     for (var h = 0; h < lz.has.length; h++) rsxHasNeed(lz.has[h]);
     rsxOps.push('t\u0001' + rec.no + '\u0001' + lz.key + '\u0001' + (rec.ua ? '1' : '') + '\u0001' + rec.bits + '\u0001' + (rxOn ? '1' : '') + '\u0001' + (rxOn ? lz.hx : ''));
     return rec;
@@ -9903,15 +9963,15 @@
     if (!rxOneOn || rxSuspend || !rxLight(el) || !parent || !doc || el.ownerDocument !== doc || !el.isConnected || (el._waapi && el._waapi.length)) return null;
     var html = el.namespaceURI === HTML_NS, svg = el.namespaceURI === SVG_NS;
     if (!html && !svg) return null;
+    // (a hole of the walk under way: its style came with the answer)
+    var ow = el._rxOw;
+    if (ow) {
+      el._rxOw = null;
+      if (ow.g === styleGen && ow.p === parent) { el._ia = ow.ia; rxN.own = (rxN.own || 0) + 1; return ow.cs; }
+    }
     var rs = scopeRuleSet(doc, null), rpx = rootFontPx();
     rxPrepAll(rs);
-    var psN = rxPs(parent), hint = '', at = el._attrs, has = html && (el.localName === 'td' || el.localName === 'th');
-    for (var i = 0; i < at.length && !has; i++) { var an = at[i].name; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
-    if (has) {
-      var ho = {};
-      presentationalHints(el, ho);
-      for (var hn in ho) { if (hint) hint += '\u0003'; hint += hn + '\u0002' + rsxClean(ho[hn]) + '\u0002'; }
-    }
+    var psN = rxPs(parent), hint = rxHintOf(el, html);
     rsxDescribe(el);
     var fr = rxFresh();
     if (rs._rxSib) rsxKids(el, fr);
@@ -9929,6 +9989,24 @@
     rxN.one = (rxN.one || 0) + 1;
     el._ia = p[2] === '1';
     return cs;
+  }
+  // the declarations el's attributes stand for, as rxInlineOf writes them
+  function rxHintOf(el, html) {
+    var hint = '', at = el._attrs, has = html && (el.localName === 'td' || el.localName === 'th');
+    for (var i = 0; i < at.length && !has; i++) { var an = at[i].name; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
+    if (has) {
+      var ho = {};
+      presentationalHints(el, ho);
+      for (var hn in ho) { if (hint) hint += '\u0003'; hint += hn + '\u0002' + rsxClean(ho[hn]) + '\u0002'; }
+    }
+    return hint;
+  }
+  // a hole's inline style and hints (i), for its style in the walk's answer
+  function rxTellHole(k) {
+    var html = k.namespaceURI === HTML_NS, svg = k.namespaceURI === SVG_NS;
+    if ((!html && !svg) || (k._waapi && k._waapi.length)) return;
+    if (k._rxB >= 0) k._rxB = -1;
+    rsxOps.push('i\u0001' + k.__id + '\u0001' + rxInlineOf(k) + '\u0001' + rxHintOf(k, html) + '\u0001' + (svg ? '1' : ''));
   }
   // renderNode's attributes of an element the host renders
   function rxAttrs(n) {
@@ -9997,7 +10075,7 @@
         if (kids) kids += ',';
         // (the holes by number, for the host's list of them: only those, as
         // anything kept here stays in the page's heap and its snapshot)
-        if (rxHole(k)) { kids += (k._sr ? 'H' : 'h') + k.__id; rsxDescribe(k); rxEls.set(k.__id, k); }
+        if (rxHole(k)) { kids += (k._sr ? 'H' : 'h') + k.__id; rsxDescribe(k); if (rsxRs._rxHas) rsxUnder(k); rxTellHole(k); rxEls.set(k.__id, k); }
         else { kids += 'e' + k.__id; if (!many) (walk || (walk = [])).push(k); }
       }
     }
@@ -10077,10 +10155,11 @@
     else if (f[0] === 'H') {
       if (f[2]) { var sl = f[2].split('\u0003'); for (var s = 0; s < sl.length; s++) { var sp = sl[s].indexOf('\u0002'); rxCsOf(+sl[s].slice(0, sp), sl[s].slice(sp + 1)); } }
       var hl = f[1].split(';'), out = [], hm0 = marks.length;
+      rxFindAll(n, hl);
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
       for (var i = 0; i < hl.length; i++) {
-        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id) || rxFind(n, id);
+        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = rxEls.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
         var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = null;
         if (pel) {
@@ -10095,6 +10174,10 @@
         }
         // (its transitions go from the style the host drew it with)
         if (hp[2]) { var tb0 = rxCsOf(+hp[2]); if (tb0) { el._trBase = tb0; delete computedCache.map[id]; } }
+        // (its own style, when the host has it: not asked for again. One
+        // the host tried to draw it does not try alone either)
+        if (hp[3]) { var ocs = rxCsOf(+hp[3]); el._rxOw = ocs ? { g: styleGen, p: pcs, cs: ocs, ia: hp[4] === '1' } : null; }
+        if (!hp[2] && !rxHole(el)) el._rxNo = el._rv;
         // (as a delta when the host shares the nodes it keeps, rxHoleDelta:
         // what it has is named, {"r": n}; values over a kept node are not
         // sent, as DomStyle does not put them together)
@@ -10102,6 +10185,7 @@
         var dm = marks.length, sv = deltaOff, svp = deltaPatch;
         if (hd) deltaPatch = false; else deltaOff = 1;
         var hj = renderJson(el, pcs);
+        if (hp[3]) el._rxOw = null;
         if (hd) { deltaPatch = svp; if (lastDelta) hj = lastDelta; }
         else { deltaOff = sv; unmark(dm); }
         out.push('J\u0001' + id + '\u0001' + hj);
@@ -10117,16 +10201,21 @@
     rxUsed = true;
     return '{"rx":' + h + '}';
   }
-  // (a hole under n by its number, when the list let go of it)
-  function rxFind(n, id) {
-    var st = [n];
-    while (st.length) {
+  // (the holes of an answer the list does not have, boxes the host could
+  // not draw: found in one walk of what is under n)
+  function rxFindAll(n, hl) {
+    var want = null, left = 0;
+    for (var h = 0; h < hl.length; h++) {
+      var id = parseInt(hl[h], 10);
+      if (!rxEls.get(id)) { (want || (want = new Set())).add(id); left++; }
+    }
+    var st = want ? [n] : [];
+    while (st.length && left) {
       var q = st.pop();
-      if (q.__id === id) { rxEls.set(id, q); return q; }
-      var ks = flatKids(q);
+      if (want.has(q.__id)) { rxEls.set(q.__id, q); left--; }
+      var ks = q._sr ? flatKids(q) : q._c;
       for (var i = 0; i < ks.length; i++) if (ks[i].nodeType === 1) st.push(ks[i]);
     }
-    return null;
   }
   // (what the host matched for elements alike, let go of: an oracle asks
   // again)
