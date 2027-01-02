@@ -13,6 +13,7 @@
 
 mod css_keep;
 mod css_parse;
+mod dom_nodes;
 mod dom_style;
 mod dom_tree;
 mod html_parse;

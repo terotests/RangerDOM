@@ -672,12 +672,17 @@
       // (`:root:has(.x) .excalidraw` on a page with no .excalidraw: each
       // change anywhere walked the whole page for one)
       if (!keysInDoc(keys)) continue;
-      var st = [];
+      var tk = tnKeyed(at, keys);
+      if (tk) {
+        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); eachElement(tk[t0], dropStyle); }
+        continue;
+      }
+      var st = [], ks = keySplit(keys);
       for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
       while (st.length) {
         var e = st.pop();
         if (e._attrs === undefined) continue;
-        if (keyedBy(e, keys)) { dropStyle(e); eachElement(e, dropStyle); continue; }
+        if (keyedIn(e, ks)) { dropStyle(e); eachElement(e, dropStyle); continue; }
         for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
       }
     }
@@ -1169,10 +1174,13 @@
   // el's classes as a set, split again only when the attribute changed
   // the class names in the document, as of one ancEpoch
   var docClsCache = { d: null, set: null };
+  // (a count of the classes put in it, and of the sets made: unchanged,
+  // there is no class the page did not have before)
+  var docClsN = 0;
   function docClsAdd(e, deep) {
     var set = docClsCache.set;
     if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
-    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) set[c] = true; } }
+    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) if (set[c] !== true) { set[c] = true; docClsN++; } } }
     one(e);
     if (deep) eachElement(e, one);
   }
@@ -1201,6 +1209,7 @@
       eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
     }
     docClsCache = { d: doc, set: set };
+    docClsN++;
     return set;
   }
   // a class the subject of a :has() argument needs, or null
@@ -1878,6 +1887,7 @@
       adopt(c, this.ownerDocument || this);
       if (isText(c) && (textEdit || wasEmpty === emptyEl(this))) textChanged(this);
       else treeChanged(this, c);
+      if (tnS && c._attrs !== undefined) tnPut(this, c, at);
       queueMutation(this, 'childList', { addedNodes: [c], removedNodes: [], previousSibling: at > 0 ? this._c[at - 1] : null, nextSibling: ref || null });
       if (!wasConnected && nowConnected) connected(c);
       return c;
@@ -1973,6 +1983,7 @@
     var wasEmpty = isText(c) ? emptyEl(p) : false;
     p._c.splice(i, 1);
     p._cv = (p._cv || 0) + 1;
+    if (tnS && c._tn === tnS) tnTake(c);
     c.parentNode = null;
     if (isText(c) && (textEdit || wasEmpty === emptyEl(p))) textChanged(p);
     else treeChanged(p, null, c, i);
@@ -2331,7 +2342,7 @@
   class DocumentFragment extends Node {
     get nodeType() { return 11; }
     get nodeName() { return '#document-fragment'; }
-    getElementById(id) { var f = null; eachElement(this, function (e) { if (e.id === id) { f = e; return true; } }); return f; }
+    getElementById(id) { return elementById(this, id); }
   }
   mixin(DocumentFragment, ParentNode);
 
@@ -2963,6 +2974,7 @@
       var i = this._find(n);
       var old = i < 0 ? null : this._attrs[i]._v;
       if (i < 0) this._attrs.push(new Attr(n, v, this)); else this._attrs[i]._v = v;
+      if (tnS && this._tn === tnS && tnSkip[n] !== 1 && old !== v) tnOp('a\u0001' + this.__id + '\u0001' + rsxClean(n) + '\u0001' + rsxClean(v));
       this._attrChanged(n, old, v);
     }
     setAttributeNS(ns, n, v) {
@@ -2975,6 +2987,7 @@
       if (i < 0) return;
       var old = this._attrs[i]._v;
       this._attrs.splice(i, 1);
+      if (tnS && this._tn === tnS) tnOp('r\u0001' + this.__id + '\u0001' + rsxClean(n));
       this._attrChanged(n, old, null);
     }
     removeAttributeNS(ns, n) { this.removeAttribute(n); }
@@ -4777,10 +4790,7 @@
     importNode(n, deep) { var c = n.cloneNode(!!deep); adopt(c, this); return c; }
     adoptNode(n) { if (n.parentNode) n.parentNode.removeChild(n); adopt(n, this); return n; }
     getElementById(id) {
-      id = String(id);
-      var f = null;
-      eachElement(this, function (e) { if (e.getAttribute('id') === id) { f = e; return true; } });
-      return f;
+      return elementById(this, id);
     }
     getElementsByName(n) { var out = []; eachElement(this, function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
     elementFromPoint(x, y) { var e = hitTest(x, y); return shadowCount && e ? retarget(e, this) : e; }
@@ -7011,12 +7021,29 @@
   // ---- selectors -----------------------------------------------------------
 
   var selectorCache = {};
+  // (a comma escaped, in a string or in brackets is part of a selector:
+  // `.transition-\\[color\\,box-shadow\\]`, `[data-x="a,b"]`)
+  function splitSelectors(t) {
+    if (!/[\\"'\[]/.test(t)) return splitComma(t);
+    var out = [], depth = 0, start = 0, q = 0;
+    for (var i = 0; i < t.length; i++) {
+      var c = t.charCodeAt(i);
+      if (c === 92) { i++; continue; }
+      if (q) { if (c === q) q = 0; continue; }
+      if (c === 34 || c === 39) q = c;
+      else if (c === 40 || c === 91) depth++;
+      else if (c === 41 || c === 93) depth--;
+      else if (c === 44 && depth === 0) { out.push(t.slice(start, i).trim()); start = i + 1; }
+    }
+    out.push(t.slice(start).trim());
+    return out;
+  }
   function parseSelectorList(text) {
     text = String(text);
     var c = selectorCache[text];
     if (c) return c;
     var list = [];
-    var parts = splitComma(text);
+    var parts = splitSelectors(text);
     for (var i = 0; i < parts.length; i++) {
       var s = parseComplex(parts[i]);
       if (!s) throw DOMException("Failed to execute 'querySelectorAll' on 'Document': '" + text + "' is not a valid selector.", 'SyntaxError');
@@ -7379,11 +7406,9 @@
           if (rk !== null && el.ownerDocument === doc && !(shadowCount && inShadowScope(el)) && !docClasses()[rk]) continue;
           if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
-          } else {
-            eachElement(el, function (d) {
-              if ((rel.rel !== '>' || d.parentNode === el) && matchComplex(d, rel, el)) { found = true; return true; }
-            });
-          }
+          } else if (rel.rel === '>') {
+            for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk]._attrs !== undefined && matchComplex(el._c[hk], rel, el)) found = true;
+          } else found = selectIn(el, [rel._sub || subjectNeed(rel)], el, true).length > 0;
           if (found) return true;
         }
         return false;
@@ -7462,15 +7487,208 @@
   }
 
   function querySelectorAll(root, s, firstOnly) {
-    var list = parseSelectorList(s);
-    var out = [];
-    var scope = root.nodeType === 1 ? root : null;
-    eachElement(root, function (el) {
-      for (var i = 0; i < list.length; i++) {
-        if (!list[i].pseudo && matchComplex(el, list[i], scope)) { out.push(el); return firstOnly ? true : undefined; }
+    var list = parseSelectorList(s), need = [];
+    for (var i = 0; i < list.length; i++) if (!list[i].pseudo) need.push(list[i]._sub || subjectNeed(list[i]));
+    return need.length ? selectIn(root, need, root.nodeType === 1 ? root : null, firstOnly) : [];
+  }
+  // the elements under root one of the selectors matches (need: each one's
+  // subjectNeed), in tree order; firstOnly: the first
+  function selectIn(root, need, scope, firstOnly) {
+    // (what each selector's subject must have, looked at before it is
+    // matched: most elements end there. Next.js's loader asks for
+    // `script[src="…"],script[src^="…"]` once a chunk, and each walked
+    // reui.io's 4 000 elements through matchComplex twice, 45 ms)
+    var out = [], q, v, i, j, stack = [], c = root._c, seen = 0;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      // (an element: only they have _attrs)
+      if (at === undefined) continue;
+      // (a large tree: asked of the host's table of it)
+      if (++seen === TN_WALK && tnOn) {
+        var got = tnSearch(root, need, firstOnly ? 'f' : 'a');
+        if (got !== null) {
+          if (tnCheckOn) tnCompare(got, root, need, scope, firstOnly);
+          return got;
+        }
       }
-    });
+      var ln = n.localName;
+      for (i = 0; i < need.length; i++) {
+        q = need[i];
+        if (q.tag !== null && ln !== q.tag && (n.namespaceURI === HTML_NS || ln.toLowerCase() !== q.tag)) continue;
+        if (q.id !== null && attrOf(n, 'id') !== q.id) continue;
+        if (q.cls !== null && ((v = attrOf(n, 'class')) === null || v.indexOf(q.cls) < 0)) continue;
+        if (q.attr !== null && attrOf(n, q.attr) === null && n.namespaceURI === HTML_NS) continue;
+        if (!matchComplex(n, q.sel, scope)) continue;
+        out.push(n);
+        if (firstOnly) return out;
+        break;
+      }
+      c = n._c;
+      for (j = c.length - 1; j >= 0; j--) stack.push(c[j]);
+    }
     return out;
+  }
+  // ---- the host's table of the document's elements (style/ dom_nodes.rs)
+  // A search through more than TN_WALK elements is the host's: it is told
+  // the document's elements once, when such searches have come (TN_START
+  // elements walked), then each change with the next search. What a
+  // selector asks that is not of the tree and the attributes (a
+  // pseudo-class, the style attribute) is matched here, as is a search in
+  // a shadow tree or out of the page. tnS: the telling's number, on each
+  // element told (_tn); 0: nothing told.
+  var TN_WALK = 64, TN_START = 3000, tnOn = true, tnCheckOn = false, tnS = 0, tnNo = 0, tnWork = 0, tnDoc = null, tnOps = [], tnMap = null;
+  var tnN = { told: 0, asked: 0, ops: 0, checked: 0, bad: [] };
+  // (attributes whose values are long or change often, and no selector
+  // reads: told as empty, a selector that reads one is matched here)
+  var tnSkip = { style: 1, d: 1, srcset: 1, points: 1 };
+  function tnStop() { tnS = 0; tnOps = []; tnMap = null; }
+  function tnOp(o) {
+    tnOps.push(o);
+    // (nothing has searched for long: told anew when something does)
+    if (tnOps.length > 20000) { tnStop(); tnWork = 0; }
+  }
+  function tnTree(n, f) {
+    var at = n._attrs, k = n._c;
+    f.push('e', n.__id, n.namespaceURI === HTML_NS ? '' : 'x', rsxClean(n.localName), at.length);
+    for (var i = 0; i < at.length; i++) f.push(rsxClean(at[i].name), tnSkip[at[i].name] === 1 ? '' : rsxClean(at[i]._v));
+    n._tn = tnS;
+    tnMap.set(n.__id, n);
+    for (var j = 0; j < k.length; j++) if (k[j]._attrs !== undefined) tnTree(k[j], f);
+    f.push('/');
+  }
+  function tnPut(p, c, at) {
+    if (p !== tnDoc && p._tn !== tnS) return;
+    var f = ['+', p.__id, 0], k = p._c;
+    for (var i = at + 1; i < k.length; i++) if (k[i]._attrs !== undefined) { f[2] = k[i].__id; break; }
+    tnTree(c, f);
+    tnOp(f.join('\u0001'));
+  }
+  function tnTake(c) {
+    tnOp('-\u0001' + c.__id);
+    if (!tnS) return;
+    var st = [c];
+    while (st.length) {
+      var n = st.pop();
+      n._tn = 0;
+      tnMap.delete(n.__id);
+      for (var i = 0; i < n._c.length; i++) if (n._c[i]._attrs !== undefined) st.push(n._c[i]);
+    }
+  }
+  function tnStart() {
+    tnStop();
+    if (!doc || doc.contentType === 'application/xhtml+xml') return false;
+    tnS = ++tnNo; tnDoc = doc; tnMap = new Map();
+    tnOps.push('R\u0001' + tnS + '\u0001' + doc.__id);
+    var f = ['+', doc.__id, 0];
+    for (var i = 0; i < doc._c.length; i++) if (doc._c[i]._attrs !== undefined) tnTree(doc._c[i], f);
+    tnOps.push(f.join('\u0001'));
+    tnN.told++;
+    return true;
+  }
+  // the selector as the host's table reads it, '' for one it does not
+  function tnSel(sel) {
+    if (sel._tns !== undefined) return sel._tns;
+    var out = [sel.parts.length], ok = true;
+    for (var i = 0; i < sel.parts.length && ok; i++) {
+      var c = sel.parts[i].c, p = i + 1 < sel.parts.length ? sel.parts[i].comb : '-';
+      if (p !== '-' && p !== ' ' && p !== '>' && p !== '+' && p !== '~') ok = false;
+      out.push(p, c.length);
+      for (var j = 0; j < c.length && ok; j++) {
+        var x = c[j];
+        if (x.t === 'tag') out.push('t', x.v, x.raw === undefined ? x.v : x.raw, '', '', '');
+        else if (x.t === 'id') out.push('i', x.v, '', '', '', '');
+        else if (x.t === 'class') out.push('c', x.v, '', '', '', '');
+        else if (x.t === 'attr' && !(tnSkip[x.n] === 1 && x.op)) out.push('a', x.op ? x.v : '', x.n, x.op || '', x.i ? 1 : '', HTML_CI_ATTRS.test(x.n) ? 1 : '');
+        else ok = false;
+      }
+    }
+    for (var k = 0; k < out.length && ok; k++) if (typeof out[k] === 'string' && /[\u0000\u0001]/.test(out[k])) ok = false;
+    Object.defineProperty(sel, '_tns', { value: ok ? out.join('\u0001') : '', enumerable: false });
+    return sel._tns;
+  }
+  // the elements under root that need's selectors match, null when it is
+  // for webapi.js to find them
+  function tnSearch(root, need, how) {
+    if (root !== doc && !(tnS && root._tn === tnS) && !root.isConnected) return null;
+    var sels = '';
+    for (var i = 0; i < need.length; i++) { var t = tnSel(need[i].sel); if (!t) return null; sels += '\u0001' + t; }
+    return tnAsk(root, sels, how);
+  }
+  function tnAsk(root, sels, how) {
+    if (!rcssOn || typeof __hostSync !== 'function') return null;
+    if (!tnS || tnDoc !== doc) {
+      // (a few searches do not pay for the telling: about the cost of two)
+      if (tnDoc !== doc) { tnStop(); tnDoc = doc; tnWork = 0; }
+      tnWork += 1000;
+      if (tnWork <= TN_START || !tnStart()) return null;
+    }
+    for (var a = 0; a < 2; a++) {
+      if (root !== doc && root._tn !== tnS) return null;
+      tnN.asked++; tnN.ops += tnOps.length;
+      tnOps.push('q\u0001' + tnS + '\u0001' + root.__id + '\u0001' + how + sels);
+      var ans = __hostSync('\u0001S\u0001T\u0001' + tnOps.join('\u0000'));
+      tnOps = [];
+      if (typeof ans === 'string' && ans !== '!' && /^[\d,]*$/.test(ans)) {
+        var out = [], l = ans ? ans.split(',') : out;
+        for (var i = 0; i < l.length; i++) out.push(tnMap.get(+l[i]));
+        return out;
+      }
+      // (a new host, after a snapshot: told again; one without the table)
+      if (ans !== '!' || a || !tnStart()) { tnOn = false; tnStop(); return null; }
+    }
+    return null;
+  }
+  // the topmost elements under root with one of keys (keyedIn), null when
+  // it is for webapi.js to find them
+  function tnKeyed(root, keys) {
+    if (!tnOn || !tnS || (root !== doc && root._tn !== tnS)) return null;
+    var sels = '';
+    for (var k in keys) {
+      if (!keys[k]) continue;
+      var c = k.charAt(0), v = k.slice(1);
+      if (c === ':' || /[\u0000\u0001]/.test(k)) return null;
+      sels += '\u00011\u0001-\u00011\u0001' + (c === '#' ? ['i', v, '', '', '', ''] : c === '.' ? ['c', v, '', '', '', ''] : c === '[' ? ['a', '', v, '', '', ''] : ['t', k, k, '', '', '']).join('\u0001');
+    }
+    return sels ? tnAsk(root, sels, 't') : null;
+  }
+  // (__webdom.nodesCheck: each search of the host's done here as well)
+  function tnCompare(got, root, need, scope, firstOnly) {
+    tnN.checked++;
+    tnOn = false;
+    var own = selectIn(root, need, scope, firstOnly);
+    tnOn = true;
+    var same = own.length === got.length;
+    for (var i = 0; i < own.length && same; i++) same = own[i] === got[i];
+    if (!same && tnN.bad.length < 20) tnN.bad.push(need.map(function (q) { return q.sel._tns; }).join(' | ').replace(/\u0001/g, ' ') + ': ' + own.length + ' here, ' + got.length + ' of the host');
+  }
+  function subjectNeed(sel) {
+    var c = sel.parts[0].c, o = { sel: sel, tag: null, id: null, cls: null, attr: null };
+    for (var i = 0; i < c.length; i++) {
+      if (c[i].t === 'tag') o.tag = c[i].v;
+      else if (c[i].t === 'id') o.id = c[i].v;
+      else if (c[i].t === 'class') o.cls = c[i].v;
+      else if (c[i].t === 'attr') o.attr = c[i].n;
+    }
+    // (an id or a class says more than an attribute)
+    if (o.id !== null || o.cls !== null) o.attr = null;
+    Object.defineProperty(sel, '_sub', { value: o, enumerable: false });
+    return o;
+  }
+  // the first element under root, in tree order, whose id is id
+  function elementById(root, id) {
+    id = String(id);
+    if (!id) return null;
+    var stack = [], c = root._c, i;
+    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    while (stack.length) {
+      var n = stack.pop(), at = n._attrs;
+      if (at === undefined) continue;
+      for (i = 0; i < at.length; i++) if (at[i].name === 'id') { if (at[i]._v === id) return n; break; }
+      c = n._c;
+      for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
+    }
+    return null;
   }
 
   var hoverEl = null;
@@ -8473,7 +8691,8 @@
     if (!any || computedCache.gen !== styleGen) return;
     textStamp++;
     var hit = [];
-    eachElement(doc, function (e) { if (keyedBy(e, keys)) hit.push(e); });
+    var ks = keySplit(keys);
+    eachElement(doc, function (e) { if (keyedIn(e, ks)) hit.push(e); });
     for (var i = 0; i < hit.length; i++) {
       var e = hit[i];
       for (var p = e; p && p._rv !== textStamp; p = p.parentNode) p._rv = textStamp;
@@ -8502,6 +8721,33 @@
     if (keys) return keys;
     k = attrKey(r.sel.parts[0].c);
     return k === '*' ? null : [k];
+  }
+  // the same keys by what they name, for a walk that asks keyedBy of many
+  // elements (keyedIn): no name is made for each one. `:root:has(.x)
+  // header` walked reui.io's 3 400 elements for two headers at each change
+  // of an attribute, 130 ms; the tags alone are 10.
+  function keySplit(keys) {
+    var o = { root: !!keys[':root'], tag: null, id: null, cls: null, attr: null, rest: false };
+    for (var k in keys) {
+      if (!keys[k] || k === ':root') continue;
+      var c = k.charAt(0), f = c === '#' ? 'id' : c === '.' ? 'cls' : c === '[' ? 'attr' : 'tag';
+      (o[f] || (o[f] = Object.create(null)))[f === 'tag' ? k : k.slice(1)] = true;
+      if (f !== 'tag') o.rest = true;
+    }
+    return o;
+  }
+  function keyedIn(e, o) {
+    if (o.tag !== null && o.tag[e.localName] === true) return true;
+    if (o.root && e === doc.documentElement) return true;
+    if (!o.rest) return false;
+    var at = e._attrs;
+    for (var i = 0; i < at.length; i++) {
+      var n = at[i].name;
+      if (o.attr !== null && o.attr[n] === true) return true;
+      if (n === 'id') { if (o.id !== null && o.id[at[i]._v] === true) return true; }
+      else if (n === 'class' && o.cls !== null) { var cs = classSet(e); for (var c in cs) if (o.cls[c] === true) return true; }
+    }
+    return false;
   }
   // e has one of the index keys (indexSheet): its tag, #id, .class, [attr,
   // :root
@@ -9360,7 +9606,11 @@
   }
   function rsxHasTell() {
     if (rsxHasH !== rsxHostN || !rsxHasN) return;
-    var dc = docClasses(), out = [];
+    // (asked before each question to the host: looked through again only
+    // for a new class in the page or a new one to ask for)
+    var dc = docClasses(), at = rsxHasN + ',' + docClsN, out = [];
+    if (at === rsxHasToldN) return;
+    rsxHasToldN = at;
     for (var c in rsxHasCk) if (!rsxHasTold[c] && dc[c]) { rsxHasTold[c] = true; out.push(c); }
     if (out.length) rsxOps.push('O\u0001' + out.join(' '));
   }
@@ -17239,6 +17489,10 @@
     ax: function (on) { if (on !== undefined && axOn !== !!on) { axOn = !!on; rxBaseHN = -2; changed(); } return axOn; },
     // rsx and rx on when the page grows large enough for them (rxMaybe)
     rxAuto: function (on) { if (on !== undefined) rxAuto = !!on; return rxAuto; },
+    // searches answered by the host's table of the elements (tnSearch);
+    // nodesCheck(true): each also here, {told, asked, ops, checked, bad}
+    nodes: function (on) { if (on !== undefined) { tnOn = !!on; tnStop(); } return tnOn; },
+    nodesCheck: function (on) { if (on !== undefined) tnCheckOn = !!on; return tnN; },
     // (the selectors DomStyle leaves to webapi.js for el)
     rxLeft: function (el) { var q = rsxOn ? rsxQuery(el, scopeRuleSet(doc, null), '') : null; return q ? q.check.map(function (w) { return w.r.sel.text || JSON.stringify(w.r.sel).slice(0, 120); }) : null; },
     rxHoleDelta: function (on) { rxHoleDelta = !!on; return rxHoleDelta; },
