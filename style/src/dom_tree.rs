@@ -2454,6 +2454,23 @@ impl DomTree {
         rgb_string(rgb[0], rgb[1], rgb[2], a)
     }
 
+    /// webapi.js colorRGBA: [r, g, b, a], empty for none
+    pub fn rgba(&mut self, v: &str) -> Vec<f64> {
+        if v.is_empty() {
+            return Vec::new();
+        }
+        let t = self.normalizeColor(v);
+        parse_rgba(&t)
+    }
+
+    pub fn inheritedNames(&self) -> HashMap<String, bool> {
+        let mut out: HashMap<String, bool> = HashMap::new();
+        for &n in self.inhOrder.iter() {
+            out.insert(self.names[n].clone(), true);
+        }
+        out
+    }
+
     /// webapi.js normalizeColor
     pub fn normalizeColor(&mut self, v: &str) -> String {
         let s = collapse_spaces(v.trim()).replace("( ", "(").replace(" )", ")").replace(" ,", ",");

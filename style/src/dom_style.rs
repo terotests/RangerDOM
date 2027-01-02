@@ -45,10 +45,12 @@
 //! The rules come as webapi.js parsed them (parseComplex), so both match
 //! the same selectors; the index (key to rules) is webapi.js's too.
 
+use crate::box_kids::{anon_tables, blank_text, collapse_table, copy_node, copy_obj, disp_of, group_order, needs_split, st_text, BoxKids, TableMemo};
+use crate::box_text::{border_picture, box_node, color_over, content_pieces, counts, fills_box, first_part, has_small, has_word, mask_background, mask_known, no_text, pre_line, quote_mark, small_caps, st_del, transformed, Counters, Piece};
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{json_str, Complex, CssParse, SelItem};
 use crate::dom_nodes::{NodeTable, TreeNode};
-use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, Cs, Ctx, DomTree};
+use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, split_comma, split_value, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
 use crate::svg_text::{attr_in, current_color, escape_attr, escape_text, is_number, js_num2, only_px, put_own, px_hint, svg_axis, svg_hint, svg_own_ratio, svg_paint, svg_painted, svg_used_size, view_box};
 use ranger::cell::RefCell;
@@ -333,6 +335,27 @@ pub struct RxEl {
     /// its ::before and ::after boxes as JSON ("" none)
     pub pb: String,
     pub pa: String,
+    /// the styles of those whose text counts (counters, quotes: theirs is
+    /// found in the walk's order, rxCount), of its ::first-letter and its
+    /// ::first-line box (0 none); pe: it has any of the four
+    pub pbs: usize,
+    pub pas: usize,
+    pub pls: usize,
+    pub pns: usize,
+    pub pe: bool,
+    /// a list item's number among its parent's
+    pub item: i64,
+    /// a table: its columns' backgrounds (-1 none) and whether each is
+    /// collapsed (none when no column has either)
+    pub colBg: Vec<i64>,
+    pub colGone: Vec<bool>,
+    /// a cell over collapsed columns: how many others it spans
+    pub cut: i64,
+    /// a collapsed table's parts, and the inlines broken around a block
+    /// with their pieces, as the last node has them
+    pub table: Option<Rc<TableMemo>>,
+    pub splitOf: Vec<Rc<RefCell<JsonValue>>>,
+    pub splitTo: Vec<Vec<Rc<RefCell<JsonValue>>>>,
     /// more members of its node, as JSON (what it shows is not of its
     /// style: a picture's pixels, "t" drawn as another tag)
     pub more: String,
@@ -396,6 +419,18 @@ impl RxEl {
             patched: Vec::new(),
             pb: String::new(),
             pa: String::new(),
+            pbs: 0,
+            pas: 0,
+            pls: 0,
+            pns: 0,
+            pe: false,
+            item: 0,
+            colBg: Vec::new(),
+            colGone: Vec::new(),
+            cut: 0,
+            table: None,
+            splitOf: Vec::new(),
+            splitTo: Vec::new(),
             more: String::new(),
             svg: String::new(),
             svgFrom: Vec::new(),
@@ -617,6 +652,17 @@ pub struct DomStyle {
     /// why the <svg> being drawn is webapi.js's ("" it is not), and the
     /// styles elements in one had before, for their transitions
     svgBad: String,
+    boxKids: BoxKids,
+    vListItem: i64,
+    /// the counters in scope in a walk (rxCount), and whether any box of
+    /// the page's shows one
+    ctr: Counters,
+    ctrUsed: bool,
+    /// what rxBox found besides the box: the style of one whose text counts
+    boxS: usize,
+    /// the rules of ::first-letter and ::first-line (rxSpec)
+    rxPl: Vec<usize>,
+    rxPn: Vec<usize>,
     /// a length in it is of the picture's size: its markup is not kept
     svgPct: bool,
     /// why the elements webapi.js was left with were, and how often (T)
@@ -665,7 +711,7 @@ impl DomStyle {
             attrRead: HashMap::new(),
             placeRead: false,
             tagNs: HashMap::new(),
-            holeTags: wordMap("canvas table caption colgroup col thead tbody tfoot tr td th slot dialog option optgroup frame frameset math"),
+            holeTags: wordMap("canvas slot option optgroup frame frameset math"),
             drawnAttrs: wordMap("src alt href placeholder type role aria-label aria-hidden aria-expanded aria-selected aria-checked title viewBox d points cx cy r rx ry x y x1 y1 x2 y2 width height transform fill-rule clip-rule stroke-linecap stroke-linejoin tabindex contenteditable id class style rows clear colspan rowspan span"),
             xhtml: false,
             sels: HashMap::new(),
@@ -712,6 +758,13 @@ impl DomStyle {
             ext: Rc::new(RefCell::new(JsonNodes::new())),
             holeMiss: false,
             svgBad: String::new(),
+            boxKids: BoxKids::new(),
+            vListItem: 0,
+            ctr: Counters::new(),
+            ctrUsed: false,
+            boxS: 0,
+            rxPl: Vec::new(),
+            rxPn: Vec::new(),
             svgPct: false,
             holeWhy: HashMap::new(),
             rxBases: Vec::new(),
@@ -1135,6 +1188,8 @@ impl DomStyle {
                 "I" => {
                     if f.len() >= 2 {
                         self.tree.setTables(f[1]);
+                        self.vListItem = self.tree.value("list-item");
+                        self.boxKids.inh = HashMap::new();
                         self.rxEpoch += 1;
                     }
                 }
@@ -2492,7 +2547,7 @@ impl DomStyle {
         // One of ::before and ::after without content is none, pseudoBox;
         // with content it is made once the element's own style is, rxBox:
         // Tailwind's `*, ::before, ::after` rules reach every element's)
-        let pes = ["before", "after", "first-letter", "first-line", "marker"];
+        let pes = ["before", "after", "first-letter", "first-line"];
         // (P: a replaced element has no boxes of its own, nor an <svg>)
         let noPe = self.one || self.rx[at].flags.contains('P') || !self.els[at].html;
         for pe in pes.iter() {
@@ -2506,8 +2561,20 @@ impl DomStyle {
             let mut pc: Vec<usize> = Vec::new();
             self.queryList(id, pe, &mut ph, &mut pc, &mut miss, true);
             let mut boxed = !pc.is_empty() || !self.sibMiss.borrow().is_empty();
-            if *pe != "before" && *pe != "after" {
-                boxed = boxed || !ph.is_empty();
+            if *pe == "first-letter" || *pe == "first-line" {
+                for &h in ph.iter() {
+                    boxed = boxed || h >= dset.decls.len();
+                }
+                if boxed {
+                    self.rxPe = format!("::{}", pe);
+                    break;
+                }
+                if *pe == "first-letter" {
+                    self.rxPl = ph;
+                } else {
+                    self.rxPn = ph;
+                }
+                continue;
             }
             let mut content = false;
             for &h in ph.iter() {
@@ -2650,11 +2717,28 @@ impl DomStyle {
         }
     }
 
+    /// the computed style of a box of the element's own (::before …) from
+    /// the rules in hits, under its style cs (0: DomTree cannot style it)
+    fn rxPeStyle(&mut self, hits: &Vec<usize>, cs: usize) -> usize {
+        let mut spec = Cs::new();
+        let none: Vec<(usize, i64, bool)> = Vec::new();
+        self.oneHint = Vec::new();
+        self.rxDeclsOf(hits, &none, &mut spec);
+        self.tree.bad = false;
+        let ps = self.tree.compute(&spec, cs, false, self.rxRootPx, self.rxVw, self.rxVh);
+        if self.tree.bad {
+            return 0;
+        }
+        ps
+    }
+
     /// webapi.js pseudoBox: the ::before or ::after box (its JSON) of the
     /// element in slot at, of computed style cs, from the rules in hits;
-    /// "" none, "!" one left to webapi.js (counters, quotes, pictures, a
-    /// table part, a block in an inline)
+    /// "" none, "!" one left to webapi.js. One whose text depends on what
+    /// came before it in the page is made in the walk's order (rxCount):
+    /// its style in boxS.
     fn rxBox(&mut self, at: usize, hits: &Vec<usize>, pe: &str, cs: usize) -> String {
+        self.boxS = 0;
         if hits.is_empty() {
             return String::new();
         }
@@ -2670,9 +2754,8 @@ impl DomStyle {
         if spec.get(self.tree.nContent) < 0 || ct0 == "none" || ct0 == "normal" {
             return String::new();
         }
-        self.tree.bad = false;
-        let ps = self.tree.compute(&spec, cs, false, self.rxRootPx, self.rxVw, self.rxVh);
-        if self.tree.bad || ps == 0 {
+        let ps = self.rxPeStyle(hits, cs);
+        if ps == 0 {
             return "!style".to_string();
         }
         let c = self.tree.style(ps);
@@ -2681,36 +2764,64 @@ impl DomStyle {
         if d == "none" || content.is_empty() || content == "none" || content == "normal" {
             return String::new();
         }
-        if d.starts_with("table") || d.starts_with("inline-table") || d == "contents" {
-            return "!table part".to_string();
-        }
-        let mut text = String::new();
-        if !content_text(&content, &mut text) {
-            return "!content".to_string();
-        }
-        for &n in [self.tree.nCounterReset, self.tree.nCounterIncrement].iter() {
-            let v = c.get(n);
-            if v >= 0 && self.tree.values[v as usize] != "none" {
-                return "!counter".to_string();
-            }
-        }
         if self.tree.text(c.get(self.tree.nTransform)).contains('%') {
             return "!translate %".to_string();
         }
-        // (a block in an inline: the inline is split around it)
-        let pos = self.tree.text(c.get(self.tree.nPosition));
-        let fl = self.tree.text(c.get(self.tree.nFloat));
-        let flow = pos != "absolute" && pos != "fixed" && (fl.is_empty() || fl == "none");
-        if flow && !d.starts_with("inline") && self.tree.styles[cs].get(self.tree.nDisplay) == self.tree.vInline {
-            return "!block in inline".to_string();
+        let pieces = content_pieces(&content);
+        let mut cts = counts(&pieces);
+        for &n in [self.tree.nCounterReset, self.tree.nCounterIncrement].iter() {
+            let v = c.get(n);
+            if v >= 0 && self.tree.values[v as usize] != "none" {
+                cts = true;
+            }
         }
-        if text.contains('\n') {
-            return "!lines".to_string();
+        if cts {
+            // (the page's walk alone goes past all that counts)
+            if self.els[self.rxRootAt].parent != 0 {
+                return "!counter".to_string();
+            }
+            self.ctrUsed = true;
+            self.boxS = ps;
+            return String::new();
         }
+        let text = self.rxBoxText(at, &pieces, ps);
+        self.rxBoxJson(at, pe, ps, cs, &text)
+    }
+
+    /// the text of a box's content
+    fn rxBoxText(&mut self, at: usize, pieces: &Vec<Piece>, ps: usize) -> String {
+        let id = self.rxIdOf(at);
+        let mut out = String::new();
+        for p in pieces.iter() {
+            if p.kind == 0 {
+                out.push_str(&p.text);
+            } else if p.kind == 1 {
+                let n = if self.els[at].html { p.text.to_lowercase() } else { p.text.clone() };
+                self.attrRead.insert(p.text.to_lowercase(), true);
+                if let Some(v) = self.els[at].attr(&n) {
+                    out.push_str(v);
+                }
+            } else if p.kind == 2 {
+                let t = self.ctr.one(&p.text, &p.style, id);
+                out.push_str(&t);
+            } else if p.kind == 3 {
+                let t = self.ctr.all(&p.text, &p.sep, &p.style, id);
+                out.push_str(&t);
+            } else {
+                let c = self.tree.style(ps);
+                let q = self.svgValue(&c, "quotes");
+                let t = quote_mark(&mut self.ctr, p.kind, &q);
+                out.push_str(&t);
+            }
+        }
+        out
+    }
+
+    /// what a style writes of itself under the one it inherits from: names
+    /// and values, side by side
+    fn rxStyleOwn(&self, ps: usize, cs: usize, calc: bool, names: &mut Vec<String>, vals: &mut Vec<String>) {
+        let c = self.tree.style(ps);
         let p = self.tree.style(cs);
-        let mut out = format!("{{\"i\":\"{}{}\",\"t\":\"span\",\"pe\":1,\"s\":{{", self.rxIdOf(at), pe);
-        let mut shown = false;
-        let mut many = false;
         for &n in c.order.iter() {
             let v = c.vals[n];
             if v < 0 || n == self.tree.nContent {
@@ -2723,36 +2834,284 @@ impl DomStyle {
             } else if self.tree.initial[n] == v {
                 continue;
             }
-            let nm = self.tree.names[n].clone();
-            let mut t = self.tree.values[v as usize].clone();
-            // (an empty box that is a mask's picture or a triangle of
-            // borders, maskBackground and borderPicture)
-            if text.is_empty() && (nm.contains("mask") || (nm.starts_with("border-") && nm.ends_with("-color") && (t == "transparent" || t.starts_with("rgba(")))) {
-                return "!picture".to_string();
+            let t = self.tree.values[v as usize].clone();
+            names.push(self.tree.names[n].clone());
+            vals.push(if calc && t.starts_with("calc(") { flat_calc(&t) } else { t });
+        }
+    }
+
+    /// a ::before or ::after box of style ps and its text, as JSON
+    fn rxBoxJson(&mut self, at: usize, pe: &str, ps: usize, cs: usize, text: &str) -> String {
+        let mut names: Vec<String> = Vec::new();
+        let mut vals: Vec<String> = Vec::new();
+        self.rxStyleOwn(ps, cs, true, &mut names, &mut vals);
+        if !names.contains(&"display".to_string()) {
+            names.push("display".to_string());
+            vals.push("inline".to_string());
+        }
+        let c = self.tree.style(ps);
+        let mut tag = "span";
+        let mut a = String::new();
+        if text.is_empty() {
+            if !mask_known(&self.tree.text(c.get(self.tree.nMask))) || !mask_known(&self.tree.text(c.get(self.tree.nWebkitMask))) {
+                return "!mask".to_string();
             }
-            if t.starts_with("calc(") {
-                t = flat_calc(&t);
+            let bg = self.svgValue(&c, "background-color");
+            let rgb = self.tree.rgba(&bg);
+            if !mask_background(&mut names, &mut vals, &rgb) {
+                let col = self.tree.text(c.get(self.tree.nColor));
+                let pic = border_picture(&mut names, &mut vals, &col);
+                if !pic.is_empty() {
+                    tag = "img";
+                    a = format!(",\"a\":{{\"src\":{}}}", JsonValue::quote(&pic));
+                }
             }
-            if n == self.tree.nDisplay {
-                shown = true;
-            }
-            if many {
+        }
+        let id = format!("{}{}", self.rxIdOf(at), pe);
+        let mut out = format!("{{\"i\":\"{}\",\"t\":\"{}\",\"pe\":1{},\"s\":{{", id, tag, a);
+        let mut i = 0;
+        while i < names.len() {
+            if i > 0 {
                 out.push(',');
             }
-            many = true;
-            out.push_str(&JsonValue::quote(&nm));
+            out.push_str(&JsonValue::quote(&names[i]));
             out.push(':');
-            out.push_str(&JsonValue::quote(&t));
-        }
-        if !shown {
-            out.push_str(if many { ",\"display\":\"inline\"" } else { "\"display\":\"inline\"" });
+            out.push_str(&JsonValue::quote(&vals[i]));
+            i += 1;
         }
         out.push('}');
         if !text.is_empty() {
-            out.push_str(&format!(",\"c\":[{{\"i\":\"{}{}t\",\"x\":{}}}]", self.rxIdOf(at), pe, JsonValue::quote(&text)));
+            out.push_str(",\"c\":[");
+            if text.contains('\n') && self.tree.text(c.get(self.tree.nWhiteSpace)) == "pre-line" {
+                let mut first = true;
+                for n in pre_line(&format!("{}t", id), text).iter() {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str(&n.borrow().toJson());
+                }
+            } else {
+                out.push_str(&format!("{{\"i\":\"{}t\",\"x\":{}}}", id, JsonValue::quote(text)));
+            }
+            out.push(']');
         }
         out.push('}');
         out
+    }
+
+    /// the counters of the page in the order it is painted (ctrApply,
+    /// ctrLeave), and the texts of the boxes that show them; whether any of
+    /// those under slot at changed
+    fn rxCount(&mut self, at: usize, owner: i64) -> bool {
+        let st = self.rx[at].state;
+        let cs = self.rx[at].cs;
+        if st == 2 || st == 0 || cs == 0 || !self.els[at].html {
+            return false;
+        }
+        let id = self.rxIdOf(at);
+        let c = self.tree.style(cs);
+        let mut reset = self.tree.text(c.get(self.tree.nCounterReset));
+        let mut inc = self.tree.text(c.get(self.tree.nCounterIncrement));
+        let t = self.els[at].tag.clone();
+        // (CSS Lists 4.4: the lists reset list-item, an <ol> to start - 1,
+        // and a list item adds 1 to it)
+        if (t == "ol" || t == "ul" || t == "menu") && !has_word(&reset, "list-item") {
+            let mut n = 0.0;
+            if t == "ol" {
+                if let Some(v) = self.els[at].attr("start") {
+                    let s = parse_int(v);
+                    n = if is_nan(s) || s == 0.0 { 0.0 } else { s - 1.0 };
+                }
+            }
+            if reset == "none" {
+                reset = String::new();
+            }
+            reset = format!("{} list-item {}", reset, js_num(n));
+        }
+        if self.tree.text(c.get(self.tree.nDisplay)) == "list-item" && !has_word(&inc, "list-item") {
+            if inc == "none" {
+                inc = String::new();
+            }
+            inc = format!("{} list-item 1", inc);
+        }
+        self.ctr.apply(&reset, &inc, owner);
+        let mut changed = false;
+        if st == 1 {
+            let pbs = self.rx[at].pbs;
+            if pbs != 0 && self.rxCountBox(at, id, pbs, true) {
+                changed = true;
+            }
+            let codes = self.rx[at].order.clone();
+            for &code in codes.iter() {
+                if code % 4 != 1 {
+                    let ks = self.slotOf(code / 4);
+                    if ks < self.rx.len() && self.rxCount(ks, id) {
+                        changed = true;
+                    }
+                }
+            }
+            let pas = self.rx[at].pas;
+            if pas != 0 && self.rxCountBox(at, id, pas, false) {
+                changed = true;
+            }
+        }
+        self.ctr.leave(id);
+        if changed {
+            self.rx[at].fresh = true;
+        }
+        changed
+    }
+
+    fn rxCountBox(&mut self, at: usize, id: i64, ps: usize, before: bool) -> bool {
+        let c = self.tree.style(ps);
+        let reset = self.tree.text(c.get(self.tree.nCounterReset));
+        let inc = self.tree.text(c.get(self.tree.nCounterIncrement));
+        self.ctr.apply(&reset, &inc, id);
+        let pieces = content_pieces(&self.tree.text(c.get(self.tree.nContent)));
+        let text = self.rxBoxText(at, &pieces, ps);
+        let cs = self.rx[at].cs;
+        let mut j = self.rxBoxJson(at, if before { "pb" } else { "pa" }, ps, cs, &text);
+        if j.starts_with('!') {
+            j = String::new();
+        }
+        let r = &mut self.rx[at];
+        if before {
+            if r.pb == j {
+                return false;
+            }
+            r.pb = j;
+        } else {
+            if r.pa == j {
+                return false;
+            }
+            r.pa = j;
+        }
+        true
+    }
+
+    /// webapi.js insideMarker: a list item's marker inside it, its first
+    /// box ("" none)
+    fn rxMarker(&mut self, at: usize, c: &Rc<Cs>) -> String {
+        if self.tree.text(c.get(self.tree.nDisplay)) != "list-item" || self.tree.text(c.get(self.tree.nListPos)) != "inside" {
+            return String::new();
+        }
+        let mut ty = self.tree.text(c.get(self.tree.nListType));
+        if ty.is_empty() {
+            ty = "disc".to_string();
+        }
+        if ty == "none" {
+            return String::new();
+        }
+        let id = self.rxIdOf(at);
+        let sym = match ty.as_str() {
+            "disc" => "\u{2022}",
+            "circle" => "\u{25e6}",
+            "square" => "\u{25aa}",
+            _ => "",
+        };
+        if !sym.is_empty() {
+            let f = parse_float(&self.tree.text(c.get(self.tree.nFontSize)));
+            let w = crate::dom_tree::js_round((if is_nan(f) || f == 0.0 { 16.0 } else { f }) * 1.3 + 2.0);
+            return format!("{{\"i\":\"{}pm\",\"t\":\"span\",\"pe\":1,\"s\":{{\"display\":\"inline-block\",\"width\":\"{}px\"}},\"c\":[{{\"i\":\"{}pmt\",\"x\":\"{}\"}}]}}", id, js_num(w), id, sym);
+        }
+        let n = self.rx[at].item;
+        let t = match ty.as_str() {
+            "lower-alpha" | "lower-latin" => letter(96 + n),
+            "upper-alpha" | "upper-latin" => letter(64 + n),
+            "lower-roman" | "upper-roman" => crate::box_text::fmt_counter(n, &ty),
+            _ => n.to_string(),
+        };
+        format!("{{\"i\":\"{}pm\",\"t\":\"span\",\"pe\":1,\"s\":{{\"display\":\"inline\"}},\"c\":[{{\"i\":\"{}pmt\",\"x\":{}}}]}}", id, id, JsonValue::quote(&format!("{}. ", t)))
+    }
+
+    /// webapi.js firstLetter: the ::first-letter (or ::first-line) box of
+    /// the element in slot at, among its children codes: the place of the
+    /// child it comes of (-1 none), the box and what is left of the text;
+    /// keep: the child stays after it
+    fn rxFirst(&mut self, at: usize, codes: &Vec<i64>, line: bool, keep: &mut bool, out: &mut Vec<Rc<RefCell<JsonValue>>>) -> i64 {
+        let ps = if line { self.rx[at].pns } else { self.rx[at].pls };
+        let cs = self.rx[at].cs;
+        if ps == 0 {
+            return -1;
+        }
+        let c = self.tree.style(cs);
+        let d = self.tree.text(c.get(self.tree.nDisplay));
+        if !(d == "block" || d == "inline-block" || d == "list-item" || d == "table-cell" || d == "table-caption" || d == "flow-root") {
+            return -1;
+        }
+        let id = self.rxIdOf(at);
+        let mut i = 0;
+        let mut t = String::new();
+        let mut found = false;
+        while i < codes.len() && !found {
+            let kid = codes[i] / 4;
+            if codes[i] % 4 == 1 {
+                if let Some(s) = self.texts.get(&kid) {
+                    if !no_text(s) {
+                        t = s.clone();
+                        found = true;
+                        continue;
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let ks = self.slotOf(kid);
+            let kc = self.tree.style(self.rx[ks].cs);
+            let kd = self.tree.text(kc.get(self.tree.nDisplay));
+            let pos = self.tree.text(kc.get(self.tree.nPosition));
+            let fl = self.tree.text(kc.get(self.tree.nFloat));
+            if kd == "none" || pos == "absolute" || pos == "fixed" || (!fl.is_empty() && fl != "none") {
+                i += 1;
+                continue;
+            }
+            // (a line that starts with an inline box: a zero-width space
+            // before it)
+            if line && (kd.is_empty() || kd.starts_with("inline")) {
+                t = "\u{200b}".to_string();
+                found = true;
+                *keep = true;
+                continue;
+            }
+            return -1;
+        }
+        if !found {
+            return -1;
+        }
+        let m = if *keep { t.clone() } else { first_part(&t, line, &self.tree.text(c.get(self.tree.nWhiteSpace))) };
+        if m.is_empty() {
+            return -1;
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut vals: Vec<String> = Vec::new();
+        self.rxStyleOwn(ps, cs, false, &mut names, &mut vals);
+        st_del(&mut names, &mut vals, "display");
+        let fl = self.tree.text(self.tree.styles[ps].get(self.tree.nFloat));
+        let block = !line && !fl.is_empty() && fl != "none";
+        if line {
+            st_del(&mut names, &mut vals, "float");
+        }
+        let b = box_node(JsonValue::mkStr(format!("{}pl", id)), "span", if block { "block" } else { "inline" }, vec![crate::box_text::text_node(format!("{}plt", id), m.clone())]);
+        let s = b.borrow().get("s");
+        let mut j = 0;
+        while j < names.len() {
+            s.borrow_mut().put(&names[j], JsonValue::mkStr(vals[j].clone()));
+            j += 1;
+        }
+        b.borrow_mut().put("pe", JsonValue::mkInt(1));
+        // (the same node for the same box)
+        let bt = b.borrow().toJson();
+        if let Some(n) = self.rxJson(&bt) {
+            out.push(n);
+        }
+        if !*keep && m.len() < t.len() {
+            let rest = format!("{{\"i\":{},\"x\":{}}}", codes[i] / 4, JsonValue::quote(&t[m.len()..]));
+            if let Some(n) = self.rxJson(&rest) {
+                out.push(n);
+            }
+        }
+        i as i64
     }
 
     fn rxHints(&mut self, spec: &mut Cs) {
@@ -2769,6 +3128,8 @@ impl DomStyle {
         self.rxPe = String::new();
         self.rxPb = Vec::new();
         self.rxPa = Vec::new();
+        self.rxPl = Vec::new();
+        self.rxPn = Vec::new();
         let root = self.els[at].parent == 0;
         let of = [self.rxEpoch as f64, self.cur as f64, self.rxVw, self.rxVh, self.rxRootPx];
         let mut same = self.csOf.len() == 5 && !root;
@@ -2866,46 +3227,35 @@ impl DomStyle {
     fn rxDrawable(&mut self, cs: usize, over: bool) -> bool {
         let c = self.tree.style(cs);
         let d = self.tree.text(c.get(self.tree.nDisplay));
-        if !(d == "block" || d == "inline" || d == "inline-block" || d == "flex" || d == "inline-flex" || d == "grid" || d == "inline-grid" || d == "flow-root" || d == "list-item" || d == "-webkit-box" || d == "-webkit-inline-box" || d == "none") {
+        if !(d == "block" || d == "inline" || d == "inline-block" || d == "flex" || d == "inline-flex" || d == "grid" || d == "inline-grid" || d == "flow-root" || d == "list-item" || d == "-webkit-box" || d == "-webkit-inline-box" || d == "none" || d == "contents" || d.starts_with("table") || d == "inline-table") {
             self.tree.why = format!("display {}", d);
-            return false;
-        }
-        let fl = c.get(self.tree.nFloat);
-        if fl >= 0 && self.tree.values[fl as usize] != "none" {
-            self.tree.why = "float".to_string();
-            return false;
-        }
-        if self.tree.text(c.get(self.tree.nVisibility)) == "collapse" {
-            self.tree.why = "visibility collapse".to_string();
             return false;
         }
         if d == "none" {
             return true;
-        }
-        if d == "list-item" && self.tree.text(c.get(self.tree.nListPos)) == "inside" && c.get(self.tree.nListType) != self.tree.vNone {
-            self.tree.why = "inside marker".to_string();
-            return false;
         }
         if self.tree.oneTransform(&c) == "%" {
             self.tree.why = "translate %".to_string();
             return false;
         }
         let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nMask, self.tree.nWebkitMask, self.tree.nAnimation, self.tree.nAnimationName];
+        let page = self.els[self.rxRootAt].parent == 0;
         for &n in none_or_absent.iter() {
             // (webapi.js told what its animations give it, m)
             if over && (n == self.tree.nAnimation || n == self.tree.nAnimationName) {
                 continue;
             }
             let v = c.get(n);
+            if page && (n == self.tree.nCounterReset || n == self.tree.nCounterIncrement) {
+                continue;
+            }
+            if (n == self.tree.nMask || n == self.tree.nWebkitMask) && mask_known(&self.tree.text(v)) {
+                continue;
+            }
             if v >= 0 && self.tree.values[v as usize] != "none" {
                 self.tree.why = format!("property {}", self.tree.names[n]);
                 return false;
             }
-        }
-        let bs = c.get(self.tree.nBoxShadow);
-        if bs >= 0 && self.tree.values[bs as usize].contains("inset") {
-            self.tree.why = "inset shadow".to_string();
-            return false;
         }
         true
     }
@@ -2947,13 +3297,13 @@ impl DomStyle {
             // (only inline values G set, under the same parent style and
             // rules: the last style with those values)
             let pc0 = self.rx[at].cs;
-            let canPatch = !force && !self.rx[at].overOn && self.rx[at].patchOk && !self.rx[at].patch.is_empty() && self.rx[at].state == 1 && pc0 != 0 && samePcs && sameEp && self.rx[at].pb.is_empty() && self.rx[at].pa.is_empty();
+            let canPatch = !force && !self.rx[at].overOn && self.rx[at].patchOk && !self.rx[at].patch.is_empty() && self.rx[at].state == 1 && pc0 != 0 && samePcs && sameEp && !self.rx[at].pe && self.rx[at].cut == 0;
             let mut pcsx: usize = 0;
             if canPatch {
                 pcsx = self.rxPatch(at, pc0);
             }
             // (only what its animations give it moved on: its own style holds)
-            let onlyOver = pcsx == 0 && !force && self.rx[at].overOnly && self.rx[at].cs0 != 0 && samePcs && sameEp && self.rx[at].state == 1 && self.rx[at].pb.is_empty() && self.rx[at].pa.is_empty();
+            let onlyOver = pcsx == 0 && !force && self.rx[at].overOnly && self.rx[at].cs0 != 0 && samePcs && sameEp && self.rx[at].state == 1 && !self.rx[at].pe;
             self.rx[at].overOnly = false;
             self.rx[at].patched = Vec::new();
             if pcsx != 0 {
@@ -2969,32 +3319,48 @@ impl DomStyle {
                 self.rxPe = String::new();
                 self.rxPb = Vec::new();
                 self.rxPa = Vec::new();
+                self.rxPl = Vec::new();
+                self.rxPn = Vec::new();
             }
             // (one with a pseudo-element box: an inline is not told apart
             // from one holding a block)
             let mut pe = if pcsx != 0 { String::new() } else { self.rxPe.clone() };
             if pcsx == 0 {
-                self.rx[at].pb = String::new();
-                self.rx[at].pa = String::new();
+                let any = !(self.rxPb.is_empty() && self.rxPa.is_empty() && self.rxPl.is_empty() && self.rxPn.is_empty());
+                let r = &mut self.rx[at];
+                r.pb = String::new();
+                r.pa = String::new();
+                r.pbs = 0;
+                r.pas = 0;
+                r.pls = 0;
+                r.pns = 0;
+                r.pe = any;
             }
             if pcsx == 0 && cs != 0 && pe.is_empty() && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) != "none" {
                 let hb = self.rxPb.clone();
                 let ha = self.rxPa.clone();
                 let b = self.rxBox(at, &hb, "pb", cs);
+                let bs = self.boxS;
                 let a = self.rxBox(at, &ha, "pa", cs);
+                let bas = self.boxS;
+                let hl = self.rxPl.clone();
+                let hn = self.rxPn.clone();
+                let ls = if hl.is_empty() { 0 } else { self.rxPeStyle(&hl, cs) };
+                let ns = if hn.is_empty() { 0 } else { self.rxPeStyle(&hn, cs) };
                 if b.starts_with('!') {
                     pe = format!("::before {}", &b[1..]);
                 } else if a.starts_with('!') {
                     pe = format!("::after {}", &a[1..]);
+                } else if (!hl.is_empty() && ls == 0) || (!hn.is_empty() && ns == 0) {
+                    pe = "::first-letter style".to_string();
                 } else {
+                    self.rx[at].pbs = bs;
+                    self.rx[at].pas = bas;
+                    self.rx[at].pls = ls;
+                    self.rx[at].pns = ns;
                     self.rx[at].pb = b;
                     self.rx[at].pa = a;
                 }
-            }
-            if cs != 0 && !pe.is_empty() && self.tree.styles[cs].get(self.tree.nDisplay) == self.tree.vInline {
-                self.tree.why = pe.clone();
-                pe = String::new();
-                cs = 0;
             }
             self.rx[at].base = 0;
             // (transitions run, and its own style changed: webapi.js finds
@@ -3008,6 +3374,10 @@ impl DomStyle {
                 cs = self.rxOverStyle(at, cs);
             }
             self.rx[at].cs0 = cs0;
+            self.rx[at].cut = 0;
+            if cs != 0 && self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) == "table-cell" {
+                cs = self.rxCell(at, cs);
+            }
             self.rx[at].cs = cs;
             if cs == 0 {
                 let w = if self.rx[at].told { self.tree.why.clone() } else { "not described".to_string() };
@@ -3051,22 +3421,20 @@ impl DomStyle {
             return 3;
         }
         let c = self.tree.style(cs);
-        if self.tree.text(c.get(self.tree.nDisplay)) == "none" {
+        let d0 = self.tree.text(c.get(self.tree.nDisplay));
+        let mut gone = d0 == "none" || self.rx[at].cut < 0;
+        if d0 == "contents" {
+            gone = self.table.nodes[at].first == 0;
+        }
+        // (CSS 2.1 17.5.5: a collapsed row or column takes no room)
+        if d0.starts_with("table-") && d0 != "table-cell" && d0 != "table-caption" && self.tree.text(c.get(self.tree.nVisibility)) == "collapse" {
+            gone = true;
+        }
+        if gone {
             self.rx[at].state = 2;
             self.rx[at].byJs = false;
             self.rx[at].complete = true;
             return 2;
-        }
-        // (the walk's root inline: webapi.js renders it, see rxWalk; nothing
-        // under it styled first)
-        if at == self.rxRootAt && self.tree.text(c.get(self.tree.nDisplay)) == "inline" {
-            self.rx[at].fresh = true;
-            self.rx[at].byJs = true;
-            self.rx[at].state = 3;
-            self.rx[at].why = "inline root".to_string();
-            self.rx[at].dirty = true;
-            self.rx[at].overOnly = false;
-            return 3;
         }
         let kids = self.rx[at].kids.clone();
         let leaf = svgRoot || self.rx[at].flags.contains('L');
@@ -3095,6 +3463,18 @@ impl DomStyle {
         }
         let mut kcs: Vec<usize> = Vec::new();
         let mut nEl = 0;
+        // (a table's columns, walked before its rows; a list's items)
+        let isTable = d0 == "table" || d0 == "inline-table";
+        let mut colsTold = false;
+        let mut colBg: Vec<i64> = Vec::new();
+        let mut colGone: Vec<bool> = Vec::new();
+        let mut item = 0;
+        if self.els[at].html && self.els[at].tag == "ol" {
+            if let Some(v) = self.els[at].attr("start") {
+                let s = parse_int(v);
+                item = if is_nan(s) || s == 0.0 { 0 } else { s as i64 - 1 };
+            }
+        }
         let holes0 = self.rxHoles.len();
         let mut ok = true;
         let mut why = String::new();
@@ -3104,14 +3484,6 @@ impl DomStyle {
                 let kind = code % 4;
                 if kind == 1 {
                     kcs.push(0);
-                    let t = match self.texts.get(&kid) {
-                        Some(s) => s.clone(),
-                        None => String::new(),
-                    };
-                    if !t.is_empty() && !self.rxTextOk(&c, &t) {
-                        ok = false;
-                        why = "text".to_string();
-                    }
                     continue;
                 }
                 nEl += 1;
@@ -3143,8 +3515,28 @@ impl DomStyle {
                     kcs.push(self.rx[ks].cs);
                     continue;
                 }
+                if isTable && !colsTold && self.els[ks].tag != "col" && self.els[ks].tag != "colgroup" && self.els[ks].tag != "caption" {
+                    colsTold = true;
+                    self.rxColsSet(at, &kids, &colBg, &colGone);
+                }
                 self.rxA(ks, cs, force);
-                kcs.push(self.rx[ks].cs);
+                let kc = self.rx[ks].cs;
+                kcs.push(kc);
+                if kc == 0 {
+                    continue;
+                }
+                let kdv = self.tree.styles[kc].get(self.tree.nDisplay);
+                if kdv == self.vListItem {
+                    item += 1;
+                    if self.rx[ks].item != item {
+                        self.rx[ks].item = item;
+                        if self.tree.text(self.tree.styles[kc].get(self.tree.nListPos)) == "inside" {
+                            self.rx[ks].fresh = true;
+                        }
+                    }
+                } else if isTable && !colsTold {
+                    self.rxColAdd(ks, kc, &mut colBg, &mut colGone);
+                }
             }
         }
         if nEl >= 32 && self.rxVirt {
@@ -3164,36 +3556,14 @@ impl DomStyle {
             }
         }
         if ok && !leaf {
-            let pd = self.tree.text(c.get(self.tree.nDisplay));
-            let fg = pd == "flex" || pd == "inline-flex" || pd == "grid" || pd == "inline-grid";
-            let mut i = 0;
-            while i < kids.len() && ok {
-                let code = kids[i];
+            for &code in kids.iter() {
                 if code % 4 != 1 {
                     let ks = self.slotOf(code / 4);
-                    let kc = kcs[i];
-                    if kc == 0 {
-                        // (one DomTree could not style: a picture or a
-                        // control, which no rule below makes a table part or
-                        // an inline holding a block; another is a hole too,
-                        // its node checked once webapi.js rendered it, rxB,
-                        // unless that found it needs this box rendered there)
-                        if !self.rxPlainHole(ks) && (self.rx[ks].holeBad || pd == "inline" || pd == "contents") {
-                            ok = false;
-                            why = "unknown child".to_string();
-                        }
-                    } else {
-                        let kd = self.tree.text(self.tree.styles[kc].get(self.tree.nDisplay));
-                        if !fg && kd.starts_with("table") {
-                            ok = false;
-                            why = "table child".to_string();
-                        } else if kd == "inline" && (self.rx[ks].holeBad || self.rxHoldsBlock(ks, kc)) {
-                            ok = false;
-                            why = "block in inline".to_string();
-                        }
+                    if self.rx[ks].holeBad {
+                        ok = false;
+                        why = "unknown child".to_string();
                     }
                 }
-                i += 1;
             }
         }
         if !ok {
@@ -3614,24 +3984,46 @@ impl DomStyle {
         }
     }
 
-    /// renderNode's text checks: no text-transform, small caps or
-    /// pre-line breaks (smallCapsText's other paths)
-    fn rxTextOk(&self, c: &Rc<Cs>, t: &str) -> bool {
-        let tt = self.tree.text(c.get(self.tree.nTextTransform));
-        if !tt.is_empty() && tt != "none" {
-            return false;
+    /// how the texts of a style are drawn: "" as they are, else what
+    /// smallCapsText goes by
+    fn rxTextHow(&self, c: &Rc<Cs>) -> String {
+        let mut tt = self.tree.text(c.get(self.tree.nTextTransform));
+        if tt == "none" {
+            tt = String::new();
         }
         let mut fv = self.tree.text(c.get(self.tree.nFontVariantCaps));
         if fv.is_empty() {
             fv = self.tree.text(c.get(self.tree.nFontVariant));
         }
-        if fv.contains("small-caps") {
-            return false;
+        let caps = fv.contains("small-caps");
+        let pre = self.tree.text(c.get(self.tree.nWhiteSpace)) == "pre-line";
+        if tt.is_empty() && !caps && !pre {
+            return String::new();
         }
-        if self.tree.text(c.get(self.tree.nWhiteSpace)) == "pre-line" && t.contains('\n') {
-            return false;
+        format!("{}|{}{}", tt, if caps { "c" } else { "" }, if pre { "p" } else { "" })
+    }
+
+    /// webapi.js smallCapsText: the node of a text that is not drawn as it
+    /// stands (how: rxTextHow)
+    fn rxTextNode(&self, id: i64, t0: &str, how: &str, c: &Rc<Cs>) -> Rc<RefCell<JsonValue>> {
+        let cutAt = match how.find('|') {
+            Some(x) => x,
+            None => 0,
+        };
+        let t = transformed(t0, &how[0..cutAt]);
+        let rest = how[cutAt + 1..].to_string();
+        let sid = id.to_string();
+        if rest.contains('p') && t.contains('\n') {
+            return box_node(JsonValue::mkInt(id), "span", "inline", pre_line(&sid, &t));
         }
-        true
+        if rest.contains('c') && has_small(&t) {
+            let f = parse_float(&self.tree.text(c.get(self.tree.nFontSize)));
+            return box_node(JsonValue::mkInt(id), "span", "inline", small_caps(&sid, &t, if is_nan(f) || f == 0.0 { 16.0 } else { f }));
+        }
+        let o = JsonValue::mkObj();
+        o.borrow_mut().put("i", JsonValue::mkInt(id));
+        o.borrow_mut().put("x", JsonValue::mkStr(t));
+        o
     }
 
     /// a hole DomTree could not style that needs nothing of its parent's
@@ -3649,123 +4041,206 @@ impl DomStyle {
     }
 
     /// whether a hole's node (webapi.js's render of a child DomTree could
-    /// not style) sits in box `at`'s node as it is: no table part out of a
-    /// flex or grid box, no inline holding a block, nothing that the box's
-    /// painting order would move (a z-index)
-    fn rxHoleFits(&mut self, at: usize, n: &Rc<RefCell<JsonValue>>) -> bool {
-        if n.borrow().kind != 5 {
-            return false;
-        }
-        let s = n.borrow().get("s");
-        if s.borrow().kind != 5 {
-            return false;
-        }
-        // (an initial value is left out of a node: an inline)
-        let d0 = s.borrow().getText("display");
-        let d = if d0.is_empty() { "inline".to_string() } else { d0 };
-        let pos = s.borrow().getText("position");
-        let z = s.borrow().getText("z-index");
-        let cs = self.rx[at].cs;
-        let pd = if cs == 0 { String::new() } else { self.tree.text(self.tree.styles[cs].get(self.tree.nDisplay)) };
-        let fg = pd == "flex" || pd == "inline-flex" || pd == "grid" || pd == "inline-grid";
-        if d == "contents" || (!fg && d.starts_with("table")) {
-            return false;
-        }
-        if pos != "" && pos != "static" && z != "" && z != "auto" {
-            return false;
-        }
-        if d == "inline" && DomStyle::holdsBlockJson(n) {
-            return false;
-        }
-        true
-    }
-    fn inlineHoldsBlock(n: &Rc<RefCell<JsonValue>>) -> bool {
-        if n.borrow().kind != 5 {
-            return false;
-        }
-        let s = n.borrow().get("s");
-        if s.borrow().kind != 5 {
-            return false;
-        }
-        let d = s.borrow().getText("display");
-        let pos = s.borrow().getText("position");
-        (d.is_empty() || d == "inline") && pos != "absolute" && pos != "fixed" && DomStyle::holdsBlockJson(n)
-    }
-    /// a rendered inline's node holding an in-flow block (through inlines)
-    fn holdsBlockJson(n: &Rc<RefCell<JsonValue>>) -> bool {
-        let c = n.borrow().get("c");
-        if c.borrow().kind != 4 {
-            return false;
-        }
-        let items = c.borrow().items.clone();
-        for k in items.iter() {
-            if k.borrow().kind != 5 || k.borrow().keyAt("x") >= 0 {
-                continue;
-            }
-            let s = k.borrow().get("s");
-            if s.borrow().kind != 5 {
-                return true;
-            }
-            let d = s.borrow().getText("display");
-            let pos = s.borrow().getText("position");
-            if pos == "absolute" || pos == "fixed" || d == "none" {
-                continue;
-            }
-            if d.is_empty() || d == "inline" || d == "contents" {
-                if DomStyle::holdsBlockJson(k) {
-                    return true;
-                }
-                continue;
-            }
-            if !d.starts_with("inline-") {
-                return true;
-            }
-        }
-        false
-    }
-    /// webapi.js holdsBlock: an inline (in HTML) holding an in-flow block
-    fn rxHoldsBlock(&mut self, ks: usize, kc: usize) -> bool {
-        if !self.els[ks].html {
-            return false;
-        }
-        let c = self.tree.style(kc);
-        let d = self.tree.text(c.get(self.tree.nDisplay));
-        let pos = self.tree.text(c.get(self.tree.nPosition));
-        if d != "inline" || pos == "absolute" || pos == "fixed" {
-            return false;
-        }
-        let t = self.els[ks].lower.clone();
-        if t == "img" || t == "input" || t == "textarea" || t == "select" || t == "button" || t == "br" || t == "iframe" || t == "video" || t == "audio" || t == "canvas" || t == "svg" {
-            return false;
-        }
-        if ks >= self.rx.len() {
+    /// not style) keeps its place among its parent's children: nothing that
+    /// the painting order would move (a z-index)
+    fn rxHoleFits(&self, n: &Rc<RefCell<JsonValue>>) -> bool {
+        let pos = st_text(n, "position");
+        let z = st_text(n, "z-index");
+        if (pos != "absolute" && pos != "fixed") || z.is_empty() || z == "auto" {
             return true;
         }
+        let zn = parse_int(&z);
+        let top = st_text(n, "top");
+        let bot = st_text(n, "bottom");
+        is_nan(zn) || zn == 0.0 || ((top.is_empty() || top == "auto") && (bot.is_empty() || bot == "auto"))
+    }
+
+    /// the background of a style as a cell takes it from its column: -1 for
+    /// none
+    fn rxBgOf(&mut self, cs: usize) -> i64 {
+        if cs == 0 {
+            return -1;
+        }
+        let n = self.tree.name("background-color");
+        let v = self.tree.styles[cs].get(n);
+        if v < 0 {
+            return -1;
+        }
+        let t = self.tree.text(v);
+        if t.is_empty() || t == "transparent" || t.replace(" ", "") == "rgba(0,0,0,0)" {
+            return -1;
+        }
+        v
+    }
+
+    fn rxSpan(&self, k: usize, name: &str) -> i64 {
+        let v = match self.els[k].attr(name) {
+            Some(t) => parse_int(t),
+            None => 1.0,
+        };
+        if is_nan(v) || v < 1.0 { 1 } else { v as i64 }
+    }
+
+    /// a table's column or column group (slot ks, style kc) among its
+    /// columns: each one's background, its group's when it has none, and
+    /// whether it is collapsed
+    fn rxColAdd(&mut self, ks: usize, kc: usize, bg: &mut Vec<i64>, gone: &mut Vec<bool>) {
+        let d = self.tree.text(self.tree.styles[kc].get(self.tree.nDisplay));
+        let hid = self.tree.text(self.tree.styles[kc].get(self.tree.nVisibility)) == "collapse";
+        let own = self.rxBgOf(kc);
+        if d == "table-column" {
+            let mut q = self.rxSpan(ks, "span");
+            while q > 0 {
+                bg.push(own);
+                gone.push(hid);
+                q -= 1;
+            }
+            return;
+        }
+        if d != "table-column-group" {
+            return;
+        }
+        let mut any = false;
         let kids = self.rx[ks].kids.clone();
         for &code in kids.iter() {
             if code % 4 == 1 {
                 continue;
             }
-            let gs = self.slotOf(code / 4);
-            if gs >= self.rx.len() || self.rx[gs].cs == 0 {
-                return true;
-            }
-            let gc = self.tree.style(self.rx[gs].cs);
-            let gp = self.tree.text(gc.get(self.tree.nPosition));
-            let gf = self.tree.text(gc.get(self.tree.nFloat));
-            if gp == "absolute" || gp == "fixed" || (!gf.is_empty() && gf != "none") {
+            let q = self.slotOf(code / 4);
+            let mut qc = self.rx[q].cs;
+            if qc == 0 && !hid {
                 continue;
             }
-            let gd = self.tree.text(gc.get(self.tree.nDisplay));
-            if gd == "block" || gd == "list-item" || gd == "table" || gd == "flex" || gd == "grid" || gd == "flow-root" || gd == "grid-lanes" {
-                return true;
+            // (in a collapsed group: not walked)
+            if qc == 0 {
+                qc = kc;
+            } else if self.tree.text(self.tree.styles[qc].get(self.tree.nDisplay)) != "table-column" {
+                continue;
             }
-            let gcs = self.rx[gs].cs;
-            if self.rxHoldsBlock(gs, gcs) {
-                return true;
+            any = true;
+            let qb = self.rxBgOf(qc);
+            let qh = hid || self.tree.text(self.tree.styles[qc].get(self.tree.nVisibility)) == "collapse";
+            let mut n = self.rxSpan(q, "span");
+            while n > 0 {
+                bg.push(if qb >= 0 { qb } else { own });
+                gone.push(qh);
+                n -= 1;
             }
         }
-        false
+        if !any {
+            let mut n = self.rxSpan(ks, "span");
+            while n > 0 {
+                bg.push(own);
+                gone.push(hid);
+                n -= 1;
+            }
+        }
+    }
+
+    /// a table's columns as its cells see them: the rows styled again when
+    /// that changed
+    fn rxColsSet(&mut self, at: usize, kids: &Vec<i64>, bg: &Vec<i64>, gone: &Vec<bool>) {
+        let mut some = false;
+        let mut i = 0;
+        while i < bg.len() {
+            if bg[i] >= 0 || gone[i] {
+                some = true;
+            }
+            i += 1;
+        }
+        let mut same = self.rx[at].colBg.len() == (if some { bg.len() } else { 0 });
+        i = 0;
+        while same && some && i < bg.len() {
+            same = self.rx[at].colBg[i] == bg[i] && self.rx[at].colGone[i] == gone[i];
+            i += 1;
+        }
+        if same {
+            return;
+        }
+        self.rx[at].colBg = if some { bg.clone() } else { Vec::new() };
+        self.rx[at].colGone = if some { gone.clone() } else { Vec::new() };
+        for &code in kids.iter() {
+            if code % 4 == 1 {
+                continue;
+            }
+            let ks = self.slotOf(code / 4);
+            let t = self.els[ks].tag.clone();
+            if t != "col" && t != "colgroup" {
+                self.rxDirtyDown(ks);
+            }
+        }
+    }
+
+    /// a cell's style with what its column gives it: a background shows
+    /// where the cell, its row and its row group have none (CSS 2.1
+    /// 17.5.1), and the columns collapsed under it are cut off it (cut:
+    /// what is left of its span, -1 nothing)
+    fn rxCell(&mut self, at: usize, cs: usize) -> usize {
+        let mut p = self.els[at].pslot;
+        let mut plain = self.rxBgOf(cs) < 0;
+        let bi = self.tree.style(cs);
+        let img = self.svgValue(&bi, "background-image");
+        if !img.is_empty() && img != "none" {
+            plain = false;
+        }
+        let mut inRow = false;
+        let mut steps = 0;
+        while p != 0 && steps < 3 {
+            let pc = self.rx[p].cs;
+            if pc == 0 {
+                return cs;
+            }
+            let d = self.tree.text(self.tree.styles[pc].get(self.tree.nDisplay));
+            if d == "table" || d == "inline-table" {
+                break;
+            }
+            let row = d == "table-row";
+            if (steps == 0 && !row) || (steps == 1 && d != "table-row-group" && d != "table-header-group" && d != "table-footer-group") || steps == 2 {
+                return cs;
+            }
+            inRow = true;
+            if self.rxBgOf(pc) >= 0 {
+                plain = false;
+            }
+            p = self.els[p].pslot;
+            steps += 1;
+        }
+        if p == 0 || self.rx[p].colBg.is_empty() {
+            return cs;
+        }
+        let mut col: i64 = 0;
+        let mut k = self.table.nodes[at].prev;
+        while k > 0 {
+            if self.table.nodes[k].kind == 1 {
+                let kc = self.rx[k].cs;
+                if kc != 0 && self.tree.text(self.tree.styles[kc].get(self.tree.nDisplay)) == "table-cell" {
+                    col += self.rxSpan(k, "colspan");
+                } else if !inRow {
+                    break;
+                }
+            }
+            k = self.table.nodes[k].prev;
+        }
+        let n = self.rxSpan(at, "colspan");
+        let cols = self.rx[p].colBg.len() as i64;
+        let mut left = 0;
+        let mut i = col;
+        while i < col + n {
+            if i >= cols || !self.rx[p].colGone[i as usize] {
+                left += 1;
+            }
+            i += 1;
+        }
+        if left != n {
+            self.rx[at].cut = if left == 0 { -1 } else { left };
+        }
+        if !plain || col >= cols || self.rx[p].colBg[col as usize] < 0 {
+            return cs;
+        }
+        let mut o = bi.copy();
+        let bn = self.tree.name("background-color");
+        o.set(bn, self.rx[p].colBg[col as usize]);
+        self.tree.intern(o)
     }
 
     /// what renderNode writes of a style under its parent's (the own
@@ -3865,6 +4340,7 @@ impl DomStyle {
             let size = parse_float(&self.rx[at].flags[fi.unwrap() + 1..]);
             self.rxFieldWidth(&c, &p, hasP, size, &mut names, &mut vals);
         }
+        self.rxOwnMore(at, &c, &p, hasP, &mut names, &mut vals);
         let mut extra: Vec<String> = Vec::new();
         let mut xv: Vec<String> = Vec::new();
         let mut bsi: i64 = -1;
@@ -3939,6 +4415,113 @@ impl DomStyle {
         }
         out.push('}');
         out
+    }
+
+    /// what renderNode changes of a style that few have: an inset shadow
+    /// that fills the box as its background, an empty box under a mask as
+    /// the mask's picture, and what does not apply to a table's parts
+    fn rxOwnMore(&mut self, at: usize, c: &Rc<Cs>, p: &Rc<Cs>, hasP: bool, names: &mut Vec<usize>, vals: &mut Vec<String>) {
+        let mut inset: i64 = -1;
+        let mut mask = false;
+        let mut i = 0;
+        while i < names.len() {
+            if names[i] == self.tree.nBoxShadow && vals[i].contains("inset") {
+                inset = i as i64;
+            }
+            if names[i] == self.tree.nMask || names[i] == self.tree.nWebkitMask {
+                mask = true;
+            }
+            i += 1;
+        }
+        if inset >= 0 {
+            let v = vals[inset as usize].clone();
+            let mut lens: Vec<String> = Vec::new();
+            let mut col = String::new();
+            if split_comma(&v).len() == 1 {
+                for t in split_value(&v).iter() {
+                    if t == "inset" {
+                        continue;
+                    }
+                    let f = parse_float(t);
+                    if is_nan(f) {
+                        col = t.clone();
+                    } else {
+                        lens.push(t.clone());
+                    }
+                }
+            }
+            if fills_box(&lens) {
+                names.remove(inset as usize);
+                vals.remove(inset as usize);
+                let rgb = self.tree.rgba(&col);
+                if rgb.len() == 4 && rgb[3] > 0.0 {
+                    let bn = self.tree.name("background-color");
+                    let mut bi: i64 = -1;
+                    i = 0;
+                    while i < names.len() {
+                        if names[i] == bn {
+                            bi = i as i64;
+                        }
+                        i += 1;
+                    }
+                    let under = if bi >= 0 { self.tree.rgba(&vals[bi as usize].clone()) } else { Vec::new() };
+                    let t = color_over(&rgb, &under);
+                    put_own(names, vals, bn, t);
+                }
+            }
+        }
+        if mask {
+            let kids = self.rx[at].kids.clone();
+            for &code in kids.iter() {
+                if code % 4 != 1 {
+                    mask = false;
+                } else if let Some(t) = self.texts.get(&(code / 4)) {
+                    if !no_text(t) {
+                        mask = false;
+                    }
+                }
+            }
+        }
+        if mask {
+            let mut nm: Vec<String> = Vec::new();
+            for &n in names.iter() {
+                nm.push(self.tree.names[n].clone());
+            }
+            let bg = self.svgValue(c, "background-color");
+            let rgb = self.tree.rgba(&bg);
+            if mask_background(&mut nm, vals, &rgb) {
+                names.clear();
+                for n in nm.iter() {
+                    let k = self.tree.name(n);
+                    names.push(k);
+                }
+            }
+        }
+        let d = self.tree.text(c.get(self.tree.nDisplay));
+        if !d.starts_with("table-") {
+            return;
+        }
+        let row = d == "table-row" || d == "table-row-group" || d == "table-header-group" || d == "table-footer-group";
+        if !row && d != "table-column" && d != "table-column-group" {
+            return;
+        }
+        let fl = self.tree.text(c.get(self.tree.nFloat));
+        let pos = self.tree.text(c.get(self.tree.nPosition));
+        let pd = if hasP { self.tree.text(p.get(self.tree.nDisplay)) } else { String::new() };
+        if (!fl.is_empty() && fl != "none") || pos == "absolute" || pos == "fixed" || pd.contains("flex") || pd.contains("grid") {
+            return;
+        }
+        let off = if row { ["width", "min-width", "max-width"] } else { ["height", "min-height", "max-height"] };
+        i = 0;
+        while i < names.len() {
+            let n = self.tree.names[names[i]].clone();
+            if n == off[0] || n == off[1] || n == off[2] {
+                names.remove(i);
+                vals.remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// renderNode's width of a text field of `size` characters: with an
@@ -4212,15 +4795,48 @@ impl DomStyle {
         let own = format!("{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}", sText, r.a, r.ax, if ia { "1" } else { "" }, r.sc, self.els[at].tag);
         let own = format!("{}\u{1}{}\u{1}{}", own, r.more, r.svg);
         let codes = r.order.clone();
+        let cut = r.cut;
+        let own = format!("{}\u{1}{}", own, cut);
         let mut kidNodes: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        // (a text of white space only, by its place in kidNodes)
+        let mut blank: Vec<usize> = Vec::new();
+        let c = self.tree.style(cs);
+        let how = self.rxTextHow(&c);
+        let pm = if self.els[at].html { self.rxMarker(at, &c) } else { String::new() };
+        if let Some(mn) = self.rxJson(&pm) {
+            kidNodes.push(mn);
+        }
         let pb = self.rx[at].pb.clone();
+        let mut first = self.rx[at].pls != 0 || self.rx[at].pns != 0;
         if let Some(bn) = self.rxJson(&pb) {
+            if bn.borrow().has("c") {
+                first = false;
+            }
             kidNodes.push(bn);
         }
+        let mut firstAt: i64 = -1;
+        let mut firstKeep = false;
+        let mut firstBox: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        if first {
+            firstAt = self.rxFirst(at, &codes, false, &mut firstKeep, &mut firstBox);
+            if firstAt < 0 {
+                firstAt = self.rxFirst(at, &codes, true, &mut firstKeep, &mut firstBox);
+            }
+        }
         let mut all = true;
+        let mut ci: i64 = -1;
         for &code in codes.iter() {
             let kid = code / 4;
             let kind = code % 4;
+            ci += 1;
+            if ci == firstAt {
+                for n in firstBox.iter() {
+                    kidNodes.push(n.clone());
+                }
+                if !firstKeep {
+                    continue;
+                }
+            }
             if kind == 1 {
                 let t = match self.texts.get(&kid) {
                     Some(s) => s.clone(),
@@ -4229,7 +4845,10 @@ impl DomStyle {
                 if t.is_empty() {
                     continue;
                 }
-                let key = format!("{}\u{1}{}", kid, t);
+                if blank_text(&t) {
+                    blank.push(kidNodes.len());
+                }
+                let key = if how.is_empty() { format!("{}\u{1}{}", kid, t) } else { format!("{}\u{1}{}\u{1}{}\u{1}{}", kid, t, how, c.fontPx) };
                 // (no guard in the match: Ranger's C++ read the value
                 // before it knew there was one)
                 let mut tn: Option<Rc<RefCell<JsonValue>>> = None;
@@ -4241,9 +4860,14 @@ impl DomStyle {
                 let node = if tn.is_some() {
                     tn.unwrap()
                 } else {
-                    let o = JsonValue::mkObj();
-                    o.borrow_mut().put("i", JsonValue::mkInt(kid));
-                    o.borrow_mut().put("x", JsonValue::mkStr(t.clone()));
+                    let o = if how.is_empty() {
+                        let o1 = JsonValue::mkObj();
+                        o1.borrow_mut().put("i", JsonValue::mkInt(kid));
+                        o1.borrow_mut().put("x", JsonValue::mkStr(t.clone()));
+                        o1
+                    } else {
+                        self.rxTextNode(kid, &t, &how, &c)
+                    };
                     self.textNodes.insert(kid, (key, o.clone()));
                     o
                 };
@@ -4261,14 +4885,10 @@ impl DomStyle {
                     }
                 }
                 if let Some(n) = self.rx[ks].node.clone() {
-                    // (a shadow host: an inline holding a block is split
-                    // around it by webapi.js's render of this box)
-                    // (and any other hole, as a <picture> with a block
-                    // image: what is under it is not told here)
-                    let fits = if self.rx[ks].opaque { self.rxHoleFits(at, &n) } else { self.rxPlainHole(ks) || !DomStyle::inlineHoldsBlock(&n) };
+                    let fits = self.rxPlainHole(ks) || self.rx[ks].cs != 0 || self.rxHoleFits(&n);
                     if !fits {
                         if self.missWhy.is_empty() {
-                            self.missWhy = "hole holds a block".to_string();
+                            self.missWhy = "hole with a z-index".to_string();
                         }
                         self.rx[ks].holeBad = true;
                         self.rx[at].dirty = true;
@@ -4283,7 +4903,7 @@ impl DomStyle {
                 // (a hole DomTree could not style: one webapi.js's render of
                 // this box would treat apart is not taken, and this box is
                 // a hole the next walk)
-                if self.rx[ks].state == 3 && self.rx[ks].cs == 0 && !self.rxPlainHole(ks) && !self.rxHoleFits(at, &n) {
+                if self.rx[ks].state == 3 && self.rx[ks].cs == 0 && !self.rxPlainHole(ks) && !self.rxHoleFits(&n) {
                     if self.missWhy.is_empty() {
                         self.missWhy = format!("child {}", self.rx[ks].why);
                     }
@@ -4338,6 +4958,12 @@ impl DomStyle {
         if let Some(av) = self.rxJson(&a) {
             o.borrow_mut().put("a", av);
         }
+        if cut > 0 {
+            let a0 = o.borrow().get("a");
+            let a1 = if a0.borrow().kind == 5 { copy_obj(&a0) } else { JsonValue::mkObj() };
+            a1.borrow_mut().put("colspan", JsonValue::mkStr(cut.to_string()));
+            o.borrow_mut().put("a", a1);
+        }
         let ax = self.rx[at].ax.clone();
         if let Some(xv) = self.rxJson(&ax) {
             o.borrow_mut().put("ax", xv);
@@ -4364,9 +4990,10 @@ impl DomStyle {
                 }
             }
         }
-        if !kidNodes.is_empty() {
+        let drawn = self.rxKids(at, &c, &o, &kidNodes, &blank);
+        if !drawn.is_empty() {
             let arr = JsonValue::mkArr();
-            arr.borrow_mut().items = kidNodes.clone();
+            arr.borrow_mut().items = drawn;
             o.borrow_mut().put("c", arr);
         }
         let r = &mut self.rx[at];
@@ -4374,6 +5001,96 @@ impl DomStyle {
         r.kidNodes = kidNodes;
         r.node = Some(o.clone());
         Some(o)
+    }
+
+    /// the children of the box in slot at (its node o, of style c) as the
+    /// host lays them out: an inline broken around a block in it, table
+    /// parts in their order and in anonymous boxes, a collapsed table's
+    /// borders; blank: the places of the texts of white space
+    fn rxKids(&mut self, at: usize, c: &Rc<Cs>, o: &Rc<RefCell<JsonValue>>, raw: &Vec<Rc<RefCell<JsonValue>>>, blank: &Vec<usize>) -> Vec<Rc<RefCell<JsonValue>>> {
+        let pd = self.tree.text(c.get(self.tree.nDisplay));
+        let mut table = pd.starts_with("table") || pd == "inline-table";
+        let mut kids: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        let mut kd: Vec<String> = Vec::new();
+        let mut splitOf: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        let mut splitTo: Vec<Vec<Rc<RefCell<JsonValue>>>> = Vec::new();
+        let mut bi = 0;
+        let mut i = 0;
+        while i < raw.len() {
+            let n = raw[i].clone();
+            if bi < blank.len() && blank[bi] == i {
+                bi += 1;
+                kids.push(n);
+                kd.push("#ws".to_string());
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let d = disp_of(&n);
+            if d == "inline" && needs_split(&n) {
+                let mut got: i64 = -1;
+                let mut q = 0;
+                while q < self.rx[at].splitOf.len() {
+                    if Rc::ptr_eq(&self.rx[at].splitOf[q], &n) {
+                        got = q as i64;
+                    }
+                    q += 1;
+                }
+                if self.boxKids.inh.is_empty() {
+                    self.boxKids.inh = self.tree.inheritedNames();
+                }
+                let ps = if got >= 0 { self.rx[at].splitTo[got as usize].clone() } else { self.boxKids.split(&n) };
+                for p in ps.iter() {
+                    kids.push(p.clone());
+                    kd.push(disp_of(p));
+                }
+                splitOf.push(n);
+                splitTo.push(ps);
+                continue;
+            }
+            if d.starts_with("table") {
+                table = true;
+            }
+            kids.push(n);
+            kd.push(d);
+        }
+        self.rx[at].splitOf = splitOf;
+        self.rx[at].splitTo = splitTo;
+        if !table {
+            return kids;
+        }
+        let whole = pd == "table" || pd == "inline-table";
+        if whole {
+            let go = group_order(&kd);
+            if !go.is_empty() {
+                let mut k2: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+                let mut d2: Vec<String> = Vec::new();
+                for &x in go.iter() {
+                    k2.push(kids[x].clone());
+                    d2.push(kd[x].clone());
+                }
+                kids = k2;
+                kd = d2;
+            }
+        }
+        let id = self.rxIdOf(at).to_string();
+        let anon = anon_tables(&pd, &kids, &kd, &id);
+        if anon.is_some() {
+            kids = anon.unwrap();
+        }
+        if whole && self.svgValue(c, "border-collapse") == "collapse" {
+            // (its style written: its own)
+            let own = copy_node(o);
+            let col = self.tree.text(c.get(self.tree.nColor));
+            let was0 = self.rx[at].table.clone();
+            let was = if was0.is_some() { was0.unwrap() } else { Rc::new(TableMemo::new()) };
+            let mut now = TableMemo::new();
+            kids = collapse_table(&own, &kids, &col, &was, &mut now);
+            self.rx[at].table = Some(Rc::new(now));
+            let s = own.borrow().get("s");
+            o.borrow_mut().put("s", s);
+        }
+        kids
     }
 
     /// Z: a walk from element id under parent style psN (webapi.js's
@@ -4435,15 +5152,13 @@ impl DomStyle {
         if st == 2 {
             return "0".to_string();
         }
-        // (an inline one may be split around a block in it by its parent,
-        // which webapi.js does with its JSON)
-        let rd = self.tree.text(self.tree.styles[self.rx[at].cs].get(self.tree.nDisplay));
-        if rd == "inline" {
-            self.rx[at].fresh = true;
-            return "-inline root".to_string();
+        if self.ctrUsed && self.els[at].parent == 0 {
+            self.ctr = Counters::new();
+            self.rxCount(at, 0);
         }
         if self.rxHoles.is_empty() {
-            return format!("N\u{1}{}", self.rxFinish(at));
+            let h = self.rxFinish(at);
+            return if h.starts_with('-') { h } else { format!("N\u{1}{}", h) };
         }
         let mut holes = String::new();
         let mut styles = String::new();
@@ -4518,6 +5233,14 @@ impl DomStyle {
             return "0".to_string();
         }
         let node = n.unwrap();
+        // (an inline holding a block is broken around it by its parent,
+        // which webapi.js renders, from its JSON)
+        if needs_split(&node) {
+            self.rxByJs(at);
+            self.rx[at].byJs = true;
+            self.rx[at].state = 0;
+            return "-inline root".to_string();
+        }
         // (a hole under it that webapi.js did not give: it renders this one)
         if !self.rx[at].complete {
             return format!("-incomplete: {}", self.missWhy);
@@ -5273,58 +5996,11 @@ fn spaced(v: &str) -> String {
     out
 }
 
-/// a ::before's content into out, when it is strings alone; false for
-/// one with attr(), counters, quotes or a picture
-fn content_text(v: &str, out: &mut String) -> bool {
-    let cs: Vec<char> = v.chars().collect();
-    let mut i: usize = 0;
-    while i < cs.len() {
-        let q = cs[i];
-        if q == ' ' || q == '\t' || q == '\n' {
-            i += 1;
-            continue;
-        }
-        if q != '"' && q != '\'' {
-            return false;
-        }
-        i += 1;
-        while i < cs.len() && cs[i] != q {
-            if cs[i] != '\\' {
-                out.push(cs[i]);
-                i += 1;
-                continue;
-            }
-            i += 1;
-            if i >= cs.len() || cs[i] == '\n' {
-                return false;
-            }
-            let mut n: i64 = 0;
-            let mut k = 0;
-            while k < 6 && i < cs.len() && hexOf(cs[i]) >= 0 {
-                n = n * 16 + hexOf(cs[i]);
-                i += 1;
-                k += 1;
-            }
-            if k == 0 {
-                out.push(cs[i]);
-                i += 1;
-                continue;
-            }
-            if i < cs.len() && (cs[i] == ' ' || cs[i] == '\t' || cs[i] == '\n') {
-                i += 1;
-            }
-            // (a backslash written by its number would be read again)
-            if n == 0 || n == 92 || n > 0x10ffff || (n >= 0xd800 && n < 0xe000) {
-                return false;
-            }
-            out.push(char::from_u32(n as u32).unwrap());
-        }
-        if i >= cs.len() {
-            return false;
-        }
-        i += 1;
+fn letter(n: i64) -> String {
+    match char::from_u32(n as u32) {
+        Some(c) => c.to_string(),
+        None => String::new(),
     }
-    true
 }
 
 fn hexOf(c: char) -> i64 {

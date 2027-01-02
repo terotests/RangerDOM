@@ -9843,7 +9843,7 @@
   var rxHoleDelta = false;
   var rxN = { walks: 0, rx: 0, fb: 0, holes: 0, why: {} }, rxCheckOn = false, rxBad = [], rxChecked = 0, rxUsed = false;
   // elements webapi.js renders itself, whatever their style
-  var RX_HOLE_TAGS = /^(canvas|table|caption|colgroup|col|thead|tbody|tfoot|tr|td|th|slot|dialog|option|optgroup|frame|frameset|math)$/;
+  var RX_HOLE_TAGS = /^(canvas|slot|option|optgroup|frame|frameset|math)$/;
   function rxHole(e) {
     if (e._sr || e._top || e._virt) return true;
     // (an <svg> is drawn whole, its markup from its elements' styles)
@@ -10154,7 +10154,7 @@
       rsxOps = [];
     }
     if (h === '0') { rxN.rx++; return ''; }
-    if (!h || h.charAt(0) === '-') { if (hm0 !== undefined) unmark(hm0); rxNote(h ? h.slice(1) : 'incomplete'); return null; }
+    if (!h || h.charAt(0) === '-') { if (hm0 !== undefined) unmark(hm0); rxNote(h ? h.slice(1) : 'incomplete'); if (h === '-inline root') n._rxNo = n._rv; return null; }
     rxN.rx++;
     rxUsed = true;
     return '{"rx":' + h + '}';
@@ -10195,12 +10195,13 @@
   }
   function rxDiff(a, b, path) {
     if (a === b) return null;
-    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return path + ': ' + JSON.stringify(a).slice(0, 300) + ' != ' + JSON.stringify(b).slice(0, 300);
+    if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return path + ': ' + String(JSON.stringify(a)).slice(0, 300) + ' != ' + String(JSON.stringify(b)).slice(0, 300);
     if (Array.isArray(a) !== Array.isArray(b)) return path + ': array';
     if (Array.isArray(a)) {
       if (a.length !== b.length) return path + ': ' + a.length + ' children != ' + b.length + ' [' + a.map(function (x) { return x && x.i; }).join(',') + '] [' + b.map(function (x) { return x && x.i; }).join(',') + ']';
-      for (var i = 0; i < a.length; i++) { var d = rxDiff(a[i], b[i], path + '/' + (a[i] && a[i].i !== undefined ? a[i].i : i)); if (d) return d; }
-      return null;
+      var ds = [];
+      for (var i = 0; i < a.length && ds.length < 4; i++) { var d = rxDiff(a[i], b[i], path + '/' + (a[i] && a[i].i !== undefined ? a[i].i : i)); if (d) ds.push(d); }
+      return ds.length ? ds.join(' ;; ') : null;
     }
     var ks = {}, k;
     for (k in a) ks[k] = 1;
@@ -10210,7 +10211,7 @@
       if (k === 'c') continue;
       if (JSON.stringify(sortedJson(JSON.stringify(a[k] === undefined ? null : a[k]))) !== JSON.stringify(sortedJson(JSON.stringify(b[k] === undefined ? null : b[k])))) {
         if (k === 's' && a.s && b.s) { var sk = {}; for (var q in a.s) sk[q] = 1; for (q in b.s) sk[q] = 1; var o = []; for (q in sk) if (a.s[q] !== b.s[q]) o.push(q + ': ' + a.s[q] + ' != ' + b.s[q]); return path + ' ' + who + ' s ' + o.join('; ').slice(0, 400); }
-        return path + ' ' + who + ' ' + k + ': ' + JSON.stringify(a[k]).slice(0, 200) + ' != ' + JSON.stringify(b[k]).slice(0, 200);
+        return path + ' ' + who + ' ' + k + ': ' + String(JSON.stringify(a[k])).slice(0, 200) + ' != ' + String(JSON.stringify(b[k])).slice(0, 200);
       }
     }
     return rxDiff(a.c || [], b.c || [], path + ' ' + who);
@@ -13172,7 +13173,7 @@
   }
   function splitInline(o) {
     var kids = o.c || [], out = [], run = [], runBlock = null, part = 0, inline = [];
-    var isBlock = function (k) { return k.s && BLOCK_LEVEL.test(k.s.display) && !(k.s.position === 'absolute' || k.s.position === 'fixed' || (k.s.float && k.s.float !== 'none')); };
+    var isBlock = function (k) { return !!k.s && BLOCK_LEVEL.test(k.s.display) && !(k.s.position === 'absolute' || k.s.position === 'fixed' || (k.s.float && k.s.float !== 'none')); };
     var flush = function () {
       if (!run.length) return;
       if (runBlock) {

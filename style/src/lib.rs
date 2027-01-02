@@ -11,6 +11,8 @@
 
 #![allow(non_snake_case)]
 
+mod box_kids;
+mod box_text;
 mod css_keep;
 mod css_parse;
 mod dom_nodes;
