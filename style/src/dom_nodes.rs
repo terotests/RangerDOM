@@ -175,6 +175,31 @@ impl NodeTable {
         self.nodes[k].next = 0;
     }
 
+    /// k, about to be told again, out of the place it has here, as far as
+    /// that place still names it. What is taken out of the page stays linked
+    /// under what went with it, and one of those put back alone left its old
+    /// parent pointing into the page: a walk of the old tree never ended.
+    pub fn unhook(&mut self, k: usize) {
+        let p = self.nodes[k].up;
+        if p == 0 {
+            return;
+        }
+        let prev = self.nodes[k].prev;
+        let next = self.nodes[k].next;
+        if prev > 0 && self.nodes[prev].next == k {
+            self.nodes[prev].next = next;
+        }
+        if next > 0 && self.nodes[next].prev == k {
+            self.nodes[next].prev = prev;
+        }
+        if self.nodes[p].first == k {
+            self.nodes[p].first = next;
+        }
+        if self.nodes[p].last == k {
+            self.nodes[p].last = prev;
+        }
+    }
+
     /// the next element after n in tree order under root, 0 none; over: not
     /// what is under n
     pub fn after(&self, root: usize, n0: usize, over: bool) -> usize {
