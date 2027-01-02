@@ -4368,7 +4368,8 @@ impl DomStyle {
             let ma = self.attrsOf(mk);
             let w0 = parse_float(&self.svgValue(c, "stroke-width"));
             let sw = if is_nan(w0) || w0 == 0.0 { 1.0 } else { w0 };
-            out.push_str(&marker_group(&ma, &pts, e == 1, sw));
+            let end = e == 1;
+            out.push_str(&marker_group(&ma, &pts, end, sw));
             out.push_str(&self.svgInside(mk, root));
             out.push_str("</g>");
         }
