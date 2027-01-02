@@ -188,3 +188,64 @@ pub fn put_own(names: &mut Vec<usize>, vals: &mut Vec<String>, n: usize, v: Stri
     names.push(n);
     vals.push(v);
 }
+
+/// whether an SVG attribute stands for a property: 1, 2 a length (px when
+/// it has no unit)
+pub fn svg_hint(n: &str) -> i64 {
+    match n {
+        "font-size" | "letter-spacing" | "word-spacing" | "baseline-shift" => 2,
+        "fill" | "stroke" | "stroke-width" | "opacity" | "fill-opacity" | "stroke-opacity" | "display" | "visibility" | "transform" | "fill-rule" | "stroke-linecap" | "stroke-linejoin" | "stop-color" | "stop-opacity" => 1,
+        "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit" | "clip-rule" | "color" | "cursor" | "pointer-events" | "paint-order" | "shape-rendering" | "text-rendering" | "image-rendering" => 1,
+        "font-family" | "font-weight" | "font-style" | "font-variant" | "font-stretch" | "text-anchor" | "dominant-baseline" | "alignment-baseline" => 1,
+        "text-decoration" | "writing-mode" | "direction" | "unicode-bidi" | "marker-start" | "marker-mid" | "marker-end" | "vector-effect" => 1,
+        "flood-color" | "flood-opacity" | "lighting-color" | "color-interpolation" | "color-interpolation-filters" => 1,
+        _ => 0,
+    }
+}
+
+/// a width or height attribute as a length: a bare number in px
+pub fn px_hint(v: &str) -> String {
+    if digits(v) {
+        format!("{}px", v)
+    } else {
+        v.to_string()
+    }
+}
+
+/// [-+]digits[.digits][e[-+]digits], the whole of t
+pub fn is_number(t: &str) -> bool {
+    let bs = t.as_bytes();
+    let mut i = 0;
+    if i < bs.len() && (bs[i] == 43 || bs[i] == 45) {
+        i += 1;
+    }
+    let mut n = 0;
+    while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+        i += 1;
+        n += 1;
+    }
+    if i < bs.len() && bs[i] == 46 {
+        i += 1;
+        while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+            i += 1;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return false;
+    }
+    if i < bs.len() && (bs[i] == 101 || bs[i] == 69) {
+        i += 1;
+        if i < bs.len() && (bs[i] == 43 || bs[i] == 45) {
+            i += 1;
+        }
+        let d = i;
+        while i < bs.len() && bs[i] >= 48 && bs[i] <= 57 {
+            i += 1;
+        }
+        if i == d {
+            return false;
+        }
+    }
+    i == bs.len()
+}
