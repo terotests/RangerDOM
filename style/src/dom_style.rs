@@ -48,7 +48,7 @@
 use crate::box_kids::{anon_tables, blank_text, collapse_table, copy_node, copy_obj, disp_of, group_order, needs_split, st_text, BoxKids, TableMemo};
 use crate::box_text::{border_picture, box_node, color_over, content_pieces, counts, fills_box, first_part, has_small, has_word, mask_background, mask_known, no_text, pre_line, quote_mark, small_caps, st_del, transformed, Counters, Piece};
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
-use crate::css_parse::{json_str, Complex, CssParse, SelItem};
+use crate::css_parse::{json_str, parse_selector_list, Complex, CssParse, SelItem};
 use crate::dom_nodes::{NodeTable, TreeNode};
 use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, split_comma, split_value, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
@@ -382,6 +382,10 @@ pub struct RxEl {
     pub byJs: bool,
     pub overCs: usize,
     pub overVal: Vec<i64>,
+    /// its border box in the last layout (B: told when its style needs
+    /// it), -1 not told
+    pub bw: f64,
+    pub bh: f64,
 }
 
 impl RxEl {
@@ -442,6 +446,8 @@ impl RxEl {
             svgFrom: Vec::new(),
             over: Vec::new(),
             overOn: false,
+            bw: -1.0,
+            bh: -1.0,
             overOnly: false,
             cs0: 0,
             byJs: false,
@@ -570,6 +576,10 @@ pub struct RuleSet {
     /// the compounds with a :has() that style other elements than their
     /// own (hasUps): a change under one restyles what is under it
     pub ups: Vec<Vec<i64>>,
+    /// of a shadow tree: the rules for its host (:host), and for what its
+    /// slots take (::slotted)
+    pub hosts: Vec<usize>,
+    pub slotted: Vec<usize>,
 }
 
 pub struct DomStyle {
@@ -682,6 +692,21 @@ pub struct DomStyle {
     rxHoles: Vec<(i64, usize)>,
     handleN: i64,
     rxEpoch: i64,
+    /// the page has a shadow tree
+    shadows: bool,
+    /// the rule sets of shadow trees by number (k), and the number of each
+    /// shadow root's (w)
+    scopes: HashMap<i64, Rc<RefCell<RuleSet>>>,
+    scopeOf: HashMap<usize, i64>,
+    /// while an element in a shadow tree is styled: its host, the number
+    /// of its rules (-1 not told), and the page's rules
+    ctxHost: usize,
+    scNo: i64,
+    pageRs: Rc<RefCell<RuleSet>>,
+    /// the declarations a host and a slotted element have from inside a
+    /// shadow tree, in the cascade's order, and what names them
+    inner: Vec<Rc<RuleDecl>>,
+    innerKey: String,
     rxEp: i64,
     rxEpKey: String,
     rxRootPx: f64,
@@ -708,7 +733,7 @@ impl Default for DomStyle {
 
 impl RuleSet {
     pub fn new() -> RuleSet {
-        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false, side: false, ups: Vec::new() }
+        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false, side: false, ups: Vec::new(), hosts: Vec::new(), slotted: Vec::new() }
     }
 }
 
@@ -721,7 +746,7 @@ impl DomStyle {
             attrRead: HashMap::new(),
             placeRead: false,
             tagNs: HashMap::new(),
-            holeTags: wordMap("slot option optgroup frame frameset math"),
+            holeTags: wordMap("option optgroup frame frameset math"),
             drawnAttrs: wordMap("src alt href placeholder type role aria-label aria-hidden aria-expanded aria-selected aria-checked title viewBox d points cx cy r rx ry x y x1 y1 x2 y2 width height transform fill-rule clip-rule stroke-linecap stroke-linejoin tabindex contenteditable id class style rows clear colspan rowspan span"),
             xhtml: false,
             sels: HashMap::new(),
@@ -782,6 +807,14 @@ impl DomStyle {
             rxHoles: Vec::new(),
             handleN: 0,
             rxEpoch: 0,
+            shadows: false,
+            scopes: HashMap::new(),
+            scopeOf: HashMap::new(),
+            ctxHost: 0,
+            scNo: 0,
+            pageRs: Rc::new(RefCell::new(RuleSet::new())),
+            inner: Vec::new(),
+            innerKey: String::new(),
             rxEp: 0,
             rxEpKey: String::new(),
             rxRootPx: 16.0,
@@ -815,6 +848,11 @@ impl DomStyle {
         self.placeRead = false;
         self.sels = HashMap::new();
         self.sets = HashMap::new();
+        self.scopes = HashMap::new();
+        self.scopeOf = HashMap::new();
+        self.shadows = false;
+        self.ctxHost = 0;
+        self.scNo = 0;
         self.cur = -1;
         self.rs = Rc::new(RefCell::new(RuleSet::new()));
         self.hasRules = false;
@@ -1161,6 +1199,24 @@ impl DomStyle {
                         }
                     }
                 }
+                "k" => {
+                    // (a shadow tree's rule set; the page's comes back, U)
+                    if f.len() >= 3 {
+                        let ep = self.rxEpoch;
+                        let cur = self.cur;
+                        let n = num(f[1]);
+                        self.setRules(n, f[2]);
+                        self.scopes.insert(n, self.rs.clone());
+                        self.setScoped();
+                        self.cur = cur;
+                        self.rxEpoch = ep;
+                    }
+                }
+                "w" => {
+                    if f.len() >= 3 {
+                        self.treeScope(num(f[1]), num(f[2]));
+                    }
+                }
                 "s" => {
                     if f.len() >= 8 {
                         self.sheetRules(&f);
@@ -1268,6 +1324,19 @@ impl DomStyle {
                         let k = self.slotOf(num(f[1]));
                         self.rxEl(k);
                         self.rx[k].cv = f[2].to_string();
+                        self.rx[k].patchOk = false;
+                        self.rx[k].dirty = true;
+                        self.rx[k].overOnly = false;
+                        self.rxTick += 1;
+                        self.rxTouchUp(k);
+                    }
+                }
+                "B" => {
+                    if f.len() >= 4 {
+                        let k = self.slotOf(num(f[1]));
+                        self.rxEl(k);
+                        self.rx[k].bw = parse_float(f[2]);
+                        self.rx[k].bh = parse_float(f[3]);
                         self.rx[k].patchOk = false;
                         self.rx[k].dirty = true;
                         self.rx[k].overOnly = false;
@@ -1394,6 +1463,7 @@ impl DomStyle {
                 self.table.nodes[k].manual = f[i + 2] == "m";
                 self.table.nodes[k].up = p;
                 self.table.nodes[p].shadow = k;
+                self.shadows = true;
                 open.push(k);
                 i += 3;
                 continue;
@@ -1465,6 +1535,7 @@ impl DomStyle {
         self.table.nodes[k].manual = mode == "m";
         self.table.nodes[k].up = h;
         self.table.nodes[h].shadow = k;
+        self.shadows = true;
         self.table.mark(h, C_OWN);
     }
 
@@ -1969,6 +2040,28 @@ impl DomStyle {
         for &k in kids.iter() {
             self.treeKids(k, &mut sel);
         }
+        if self.shadows {
+            // (a host and its slots draw other than their own children)
+            let mut hosts: Vec<usize> = Vec::new();
+            for &k in list.iter() {
+                let r = self.treeRoot(k);
+                let up = self.table.nodes[k].up;
+                for &h in [k, up, if r != 0 { self.table.nodes[r].up } else { 0 }].iter() {
+                    if h != 0 && self.table.nodes[h].shadow > 0 && !hosts.contains(&h) {
+                        hosts.push(h);
+                    }
+                }
+            }
+            for &h in hosts.iter() {
+                self.treeReflat(h);
+            }
+            for &k in kids.iter() {
+                self.scopeDirty(k);
+            }
+            for &k in sel.iter() {
+                self.scopeDirty(k);
+            }
+        }
         for &k in sel.iter() {
             // (what selectors see of it changed: its styles and all under
             // it, the filters below it made again)
@@ -2093,7 +2186,9 @@ impl DomStyle {
         }
         self.rxEl(k);
         self.rxTouchUp(k);
-        if self.rx[k].kids != kids {
+        // (treeReflat's, which comes after)
+        let flat = self.shadows && (self.table.nodes[k].shadow > 0 || (self.treeIsSlot(k) && self.treeRoot(k) != 0));
+        if !flat && self.rx[k].kids != kids {
             self.rx[k].patchOk = false;
             self.rx[k].patch = Vec::new();
             self.rx[k].holeBad = false;
@@ -2311,7 +2406,7 @@ impl DomStyle {
             }
         }
         // (at most 64 kept: the page sends again one let go of)
-        if self.sets.len() >= 64 {
+        if self.sets.len() >= 256 {
             self.sets = HashMap::new();
         }
         self.rs = Rc::new(RefCell::new(set));
@@ -2497,7 +2592,9 @@ impl DomStyle {
                 break;
             }
             self.rx[q].touch = t;
-            q = self.treeOver(q);
+            // (drawn in the slot that takes it)
+            let sl = if self.shadows { self.treeSlotOf(q) } else { 0 };
+            q = if sl != 0 { sl } else { self.treeOver(q) };
             guard += 1;
         }
     }
@@ -2562,6 +2659,15 @@ impl DomStyle {
             }
             i += 1;
         }
+        let tr = self.tree.text(out.get(self.tree.nTranslate));
+        if tr.contains('%') {
+            self.rxBoxOf(at);
+            if self.tree.boxOf(&mut out) {
+                self.tree.translatePct(&mut out, self.rxRootPx, self.rxVw, self.rxVh);
+            }
+        } else {
+            out.tr = String::new();
+        }
         // (another number when what its children take from it changed: what
         // is kept by the number of a parent's style is not theirs then)
         if below {
@@ -2580,6 +2686,10 @@ impl DomStyle {
         let mut check: Vec<usize> = Vec::new();
         let mut miss: Vec<usize> = Vec::new();
         self.sibMiss.borrow_mut().clear();
+        if self.scNo < 0 {
+            self.tree.why = "shadow rules not told".to_string();
+            return false;
+        }
         if self.queryList(id, "", &mut hits, &mut check, &mut miss, true) == 0 {
             self.tree.why = "not told".to_string();
             return false;
@@ -2672,7 +2782,12 @@ impl DomStyle {
         let inl = if self.one { self.oneInl.clone() } else { self.rx[at].inline.clone() };
         // (elements with the same rules and inline style under the same
         // parent style have one style)
+        self.innerOf(at);
         let mut key = self.csPcs.to_string();
+        if self.scNo != 0 {
+            key.push_str(&format!(":{}", self.scNo));
+        }
+        key.push_str(&self.innerKey);
         for &h in hits.iter() {
             key.push(',');
             key.push_str(&h.to_string());
@@ -2698,7 +2813,253 @@ impl DomStyle {
         if self.csHit == 0 {
             self.rxDeclsOf(&hits, &inl, spec);
         }
+        self.inner = Vec::new();
         true
+    }
+
+    /// the rules of the element in slot at are those of the tree it is in:
+    /// until rxBack
+    fn rxInto(&mut self, at: usize) {
+        if self.scopeOf.is_empty() {
+            return;
+        }
+        let root = self.treeRoot(at);
+        if root == 0 {
+            return;
+        }
+        self.pageRs = self.rs.clone();
+        let n = match self.scopeOf.get(&root) {
+            Some(&x) => x,
+            None => -1,
+        };
+        self.scNo = n;
+        self.ctxHost = self.table.nodes[root].up;
+        if n >= 0 {
+            self.rs = self.scopes.get(&n).unwrap().clone();
+        }
+    }
+
+    fn rxBack(&mut self) {
+        if self.scNo != 0 {
+            self.rs = self.pageRs.clone();
+            self.scNo = 0;
+            self.ctxHost = 0;
+        }
+    }
+
+    /// webapi.js innerHits: what the rules inside shadow trees give a host
+    /// (:host) and an element a slot takes (::slotted), into inner
+    fn innerOf(&mut self, at: usize) {
+        self.inner = Vec::new();
+        self.innerKey = String::new();
+        if self.scopeOf.is_empty() {
+            return;
+        }
+        let ctx = self.ctxHost;
+        let sr = self.table.nodes[at].shadow;
+        if sr > 0 {
+            if let Some(&n) = self.scopeOf.get(&sr) {
+                let set = self.scopes.get(&n).unwrap().clone();
+                let rs = set.borrow();
+                self.ctxHost = at;
+                let mut i = 0;
+                while i < rs.hosts.len() {
+                    let h = rs.hosts[i];
+                    i += 1;
+                    let sel = rs.rules[h].clone();
+                    if rs.flags[h] & 1 != 0 && h < rs.decls.len() && self.matchFrom(at, &sel, 0) {
+                        self.innerPut(n, h, rs.decls[h].clone());
+                    }
+                }
+                self.ctxHost = ctx;
+            }
+        }
+        let p = self.els[at].pslot;
+        if p != 0 && self.table.nodes[p].shadow > 0 {
+            let sp = self.table.nodes[p].shadow;
+            let slot = self.treeSlotOf(at);
+            if slot != 0 {
+                if let Some(&n) = self.scopeOf.get(&sp) {
+                    let set = self.scopes.get(&n).unwrap().clone();
+                    let rs = set.borrow();
+                    let mut i = 0;
+                    while i < rs.slotted.len() {
+                        let h = rs.slotted[i];
+                        i += 1;
+                        if rs.flags[h] & 1 == 0 || h >= rs.decls.len() {
+                            continue;
+                        }
+                        let sel = rs.rules[h].clone();
+                        let mut ok = false;
+                        for x in sel.parts[0].items.iter() {
+                            if x.kind == K_PSEUDOEL {
+                                for l in x.list.iter() {
+                                    if self.matchOuter(at, l, 0) {
+                                        ok = true;
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            self.ctxHost = p;
+                            ok = self.matchFrom(slot, &sel, 0);
+                            self.ctxHost = ctx;
+                        }
+                        if ok {
+                            self.innerPut(n, h, rs.decls[h].clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn innerPut(&mut self, n: i64, h: usize, d: Rc<RuleDecl>) {
+        self.innerKey.push_str(&format!("i{}.{}", n, h));
+        let mut p = self.inner.len();
+        while p > 0 {
+            let q = self.inner[p - 1].clone();
+            if q.s0 < d.s0 || (q.s0 == d.s0 && (q.s1 < d.s1 || (q.s1 == d.s1 && q.s2 <= d.s2))) {
+                break;
+            }
+            p -= 1;
+        }
+        self.inner.insert(p, d);
+    }
+
+    /// the slot in the shadow tree of its parent that takes slot k, 0 none
+    fn treeSlotOf(&self, k: usize) -> usize {
+        let p = self.table.nodes[k].up;
+        if p == 0 || self.table.nodes[p].shadow == 0 {
+            return 0;
+        }
+        let r = self.table.nodes[p].shadow;
+        let name = self.treeSlotName(k, "slot");
+        let mut c = self.table.after(r, r, false);
+        while c > 0 && !(self.treeIsSlot(c) && self.treeSlotName(c, "name") == name) {
+            c = self.table.after(r, c, false);
+        }
+        c
+    }
+
+    /// w: the rule set of a shadow tree
+    fn treeScope(&mut self, root: i64, n: i64) {
+        let k = match self.slot.get(&root) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if !self.scopes.contains_key(&n) {
+            self.session = -1;
+            return;
+        }
+        if k == 0 {
+            return;
+        }
+        self.scopeOf.insert(k, n);
+        let h = self.table.nodes[k].up;
+        if h != 0 {
+            self.rxTick += 1;
+            self.rxTouchUp(h);
+            self.rxDirtyDown(h);
+        }
+    }
+
+    /// the rules of the set just made that are for a host or for slotted
+    /// elements
+    fn setScoped(&mut self) {
+        let n = self.rs.borrow().rules.len();
+        let mut i = 0;
+        while i < n {
+            let sel = self.rs.borrow().rules[i].clone();
+            let mut host = false;
+            let mut slotted = false;
+            if !sel.parts.is_empty() {
+                for x in sel.parts[0].items.iter() {
+                    if x.kind == K_PSEUDO && x.pc == P_HOST {
+                        host = true;
+                    }
+                    if x.kind == K_PSEUDOEL {
+                        slotted = x.v == "slotted";
+                        host = false;
+                    }
+                }
+            }
+            if slotted {
+                self.rs.borrow_mut().slotted.push(i);
+            } else if host {
+                self.rs.borrow_mut().hosts.push(i);
+            }
+            i += 1;
+        }
+    }
+
+    /// a change at slot k that selectors see, in a shadow tree whose rules
+    /// look at siblings or under elements: all of it styled again
+    fn scopeDirty(&mut self, k: usize) {
+        if self.scopeOf.is_empty() {
+            return;
+        }
+        let r = self.treeRoot(k);
+        if r == 0 {
+            return;
+        }
+        let wide = match self.scopeOf.get(&r) {
+            Some(&n) => {
+                let set = self.scopes.get(&n).unwrap().clone();
+                let rs = set.borrow();
+                rs.sib || rs.has
+            }
+            None => true,
+        };
+        if wide {
+            let h = self.table.nodes[r].up;
+            self.rxTouchUp(h);
+            self.rxDirtyDown(h);
+        }
+    }
+
+    /// what the host in slot h and the slots in its shadow tree draw
+    fn treeReflat(&mut self, h: usize) {
+        if h == 0 || self.table.nodes[h].kind != 1 {
+            return;
+        }
+        self.flatKidsOf(h);
+        let r = self.table.nodes[h].shadow;
+        if r == 0 {
+            return;
+        }
+        let mut c = self.table.after(r, r, false);
+        while c > 0 {
+            if self.treeIsSlot(c) {
+                self.flatKidsOf(c);
+            }
+            c = self.table.after(r, c, false);
+        }
+    }
+
+    fn flatKidsOf(&mut self, k: usize) {
+        let mut kids: Vec<i64> = Vec::new();
+        let l = self.treeFlat(k);
+        for &c in l.iter() {
+            let id = self.ids[c];
+            if self.table.nodes[c].kind == 1 {
+                kids.push(id * 4 + (if self.table.nodes[c].hole { 2 } else { 0 }));
+            } else {
+                kids.push(id * 4 + 1);
+            }
+        }
+        self.rxEl(k);
+        if self.rx[k].kids != kids {
+            self.rx[k].patchOk = false;
+            self.rx[k].patch = Vec::new();
+            self.rx[k].holeBad = false;
+            self.rx[k].kids = kids;
+            self.rxTouchUp(k);
+            self.rxDirtyDown(k);
+            for &c in l.iter() {
+                self.rxDirtyDown(c);
+            }
+        }
     }
 
     /// the declarations of the rules in hits and the inline ones, as the
@@ -2718,13 +3079,30 @@ impl DomStyle {
         let mut imp: Vec<i64> = Vec::new();
         // (what attributes stand for: under the author's rules, an SVG
         // element's under all, as presentationalHints has it)
+        // (what comes from inside a shadow tree: under the page's rules)
+        let mut all: Vec<Rc<RuleDecl>> = Vec::new();
+        let inner = self.inner.clone();
+        let mut low = !inner.is_empty();
+        for &h in order.iter() {
+            if low && !dset.decls[h].ua {
+                low = false;
+                for x in inner.iter() {
+                    all.push(x.clone());
+                }
+            }
+            all.push(dset.decls[h].clone());
+        }
+        if low {
+            for x in inner.iter() {
+                all.push(x.clone());
+            }
+        }
         let mut hint = !self.oneHint.is_empty();
         if hint && self.oneLow {
             self.rxHints(spec);
             hint = false;
         }
-        for &h in order.iter() {
-            let rd = &dset.decls[h];
+        for rd in all.iter() {
             if hint && !rd.ua {
                 self.rxHints(spec);
                 hint = false;
@@ -2749,8 +3127,7 @@ impl DomStyle {
             }
             self.tree.put(spec, n, v);
         }
-        for &h in order.iter() {
-            let rd = &dset.decls[h];
+        for rd in all.iter() {
             let mut j = 0;
             while j < rd.names.len() {
                 if rd.imp[j] && rd.del[j] {
@@ -2812,16 +3189,13 @@ impl DomStyle {
         }
         let ps = self.rxPeStyle(hits, cs);
         if ps == 0 {
-            return "!style".to_string();
+            return if self.tree.why == "transform %" { "!transform %".to_string() } else { "!style".to_string() };
         }
         let c = self.tree.style(ps);
         let d = self.tree.text(c.get(self.tree.nDisplay));
         let content = self.tree.text(c.get(self.tree.nContent)).trim().to_string();
         if d == "none" || content.is_empty() || content == "none" || content == "normal" {
             return String::new();
-        }
-        if self.tree.text(c.get(self.tree.nTransform)).contains('%') {
-            return "!translate %".to_string();
         }
         let pieces = content_pieces(&content);
         let mut cts = counts(&pieces);
@@ -3205,6 +3579,7 @@ impl DomStyle {
         if !self.rxSpec(at, id, &mut spec) {
             return 0;
         }
+        self.rxBoxOf(at);
         if self.csHit != 0 {
             return self.csHit;
         }
@@ -3215,17 +3590,26 @@ impl DomStyle {
         }
         if root {
             self.rxRootPx = self.tree.styles[cs].fontPx;
-        } else {
+        } else if !self.tree.styles[cs].pct {
             let key = self.csKey.clone();
             self.csAt.insert(key, cs);
         }
         cs
     }
 
+    fn rxBoxOf(&mut self, at: usize) {
+        let has = at < self.rx.len();
+        self.tree.boxW = if has { self.rx[at].bw } else { -1.0 };
+        self.tree.boxH = if has { self.rx[at].bh } else { -1.0 };
+    }
+
     /// rxStyle for a hole: with its inline style and its hints, i
     fn rxHoleStyle(&mut self, at: usize, id: i64, pcs: usize) -> usize {
+        self.rxInto(at);
         if !self.rx[at].own {
-            return self.rxStyle(at, id, pcs);
+            let c0 = self.rxStyle(at, id, pcs);
+            self.rxBack();
+            return c0;
         }
         self.oneInl = self.rx[at].inline.clone();
         self.oneHint = self.treeHints(at);
@@ -3233,6 +3617,7 @@ impl DomStyle {
         self.one = true;
         let cs = self.rxStyle(at, id, pcs);
         self.one = false;
+        self.rxBack();
         cs
     }
 
@@ -3291,7 +3676,7 @@ impl DomStyle {
             return true;
         }
         if self.tree.oneTransform(&c) == "%" {
-            self.tree.why = "translate %".to_string();
+            self.tree.why = "transform %".to_string();
             return false;
         }
         let none_or_absent = [self.tree.nCounterReset, self.tree.nCounterIncrement, self.tree.nMask, self.tree.nWebkitMask, self.tree.nAnimation, self.tree.nAnimationName];
@@ -3370,6 +3755,7 @@ impl DomStyle {
             }
             self.rx[at].patch = Vec::new();
             self.rx[at].patchOk = true;
+            self.rxInto(at);
             cs = if pcsx != 0 { pcsx } else if onlyOver { self.rx[at].cs0 } else if self.rx[at].told { self.rxStyle(at, id, pcs) } else { 0 };
             if onlyOver {
                 self.rxPe = String::new();
@@ -3418,6 +3804,7 @@ impl DomStyle {
                     self.rx[at].pa = a;
                 }
             }
+            self.rxBack();
             self.rx[at].base = 0;
             // (transitions run, and its own style changed: webapi.js finds
             // what they go to now)
@@ -3480,7 +3867,7 @@ impl DomStyle {
         let d0 = self.tree.text(c.get(self.tree.nDisplay));
         let mut gone = d0 == "none" || self.rx[at].cut < 0;
         if d0 == "contents" {
-            gone = self.table.nodes[at].first == 0;
+            gone = self.rx[at].kids.is_empty();
         }
         // (CSS 2.1 17.5.5: a collapsed row or column takes no room)
         if d0.starts_with("table-") && d0 != "table-cell" && d0 != "table-caption" && self.tree.text(c.get(self.tree.nVisibility)) == "collapse" {
@@ -3855,7 +4242,9 @@ impl DomStyle {
             return self.rx[at].svg.clone();
         }
         if !same {
+            self.rxInto(at);
             let cs0 = self.rxStyle(at, id, pcs);
+            self.rxBack();
             if cs0 == 0 {
                 let w = self.tree.why.clone();
                 self.svgNo(&w);
@@ -3941,7 +4330,9 @@ impl DomStyle {
         self.oneHint = self.declsOf(f[8]);
         self.oneLow = f[9] == "1";
         self.one = true;
+        self.rxInto(at);
         let cs = self.rxStyle(at, id, pcs);
+        self.rxBack();
         self.one = false;
         if cs == 0 {
             return format!("-{}", self.tree.why);
@@ -4025,6 +4416,11 @@ impl DomStyle {
                 self.rx[q].dirty = true;
                 self.rx[q].overOnly = false;
                 self.rx[q].touch = t;
+            }
+            if self.table.nodes[q].shadow > 0 {
+                let sr = self.table.nodes[q].shadow;
+                self.rxEl(sr);
+                self.rxDirtyDown(sr);
             }
             if self.table.nodes[q].first > 0 {
                 q = self.table.nodes[q].first;
@@ -5336,7 +5732,7 @@ impl DomStyle {
             let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
             let bs = if base != 0 { base.to_string() } else { String::new() };
             // (an animation webapi.js has not started: rxStarts)
-            let starts = if hk < self.rx.len() && self.rx[hk].why.starts_with("property animation") { "a" } else { "" };
+            let starts = if hk >= self.rx.len() { "" } else if self.rx[hk].why.starts_with("property animation") { "a" } else if needs_box(&self.rx[hk].why) { "b" } else { "" };
             if own != 0 {
                 let ia = if self.tree.styles[own].ia { "1" } else { "" };
                 holes.push_str(&format!("{},{},{},{},{},{}", hid, hcs, bs, own, ia, starts));
@@ -5478,6 +5874,9 @@ impl DomStyle {
         let mut sig = String::new();
         {
             let e = &self.els[at];
+            if self.scNo != 0 {
+                sig.push_str(&format!("{}:", self.scNo));
+            }
             sig.push_str(pe);
             sig.push_str(if e.parent == 0 { "\u{1}r" } else { "\u{1}" });
             sig.push_str(&e.tag);
@@ -5718,6 +6117,18 @@ impl DomStyle {
         false
     }
 
+    /// the element a combinator goes up to from slot at: out of the top of
+    /// the shadow tree whose rules are tried its host, and no further
+    fn upOf(&self, at: usize) -> usize {
+        if self.ctxHost == 0 {
+            return self.els[at].pslot;
+        }
+        if at == self.ctxHost {
+            return 0;
+        }
+        self.treeOver(at)
+    }
+
     fn matchFrom(&self, at: usize, sel: &Sel, k: usize) -> bool {
         // (an element it was not told of: no match; webapi.js describes
         // every ancestor before it asks)
@@ -5732,15 +6143,15 @@ impl DomStyle {
         }
         let comb = sel.parts[k].comb.as_str();
         if comb == ">" {
-            return self.matchFrom(self.els[at].pslot, sel, k + 1);
+            return self.matchFrom(self.upOf(at), sel, k + 1);
         }
         if comb == " " {
-            let mut a = self.els[at].pslot;
+            let mut a = self.upOf(at);
             while a > 0 && self.els[a].known {
                 if self.matchFrom(a, sel, k + 1) {
                     return true;
                 }
-                a = self.els[a].pslot;
+                a = self.upOf(a);
             }
             return false;
         }
@@ -5768,7 +6179,7 @@ impl DomStyle {
     /// told
     fn nextSibs(&self, at: usize) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
-        let p = self.els[at].pslot;
+        let p = self.sibsIn(at);
         if p == 0 {
             return out;
         }
@@ -5790,10 +6201,22 @@ impl DomStyle {
         out
     }
 
+    /// what slot at's siblings are in: its parent, a shadow root
+    fn sibsIn(&self, at: usize) -> usize {
+        let p = self.els[at].pslot;
+        if p == 0 {
+            let u = self.table.nodes[at].up;
+            if u != 0 && self.table.nodes[u].kind == 4 {
+                return u;
+            }
+        }
+        p
+    }
+
     /// the element children of slot p in order, into out; false when it is
     /// not in the tree
     fn kidsOf(&self, p: usize, out: &mut Vec<usize>) -> bool {
-        if self.table.nodes[p].kind != 1 {
+        if self.table.nodes[p].kind != 1 && self.table.nodes[p].kind != 4 {
             return false;
         }
         let mut c = self.table.nodes[p].first;
@@ -5826,7 +6249,7 @@ impl DomStyle {
     /// parent's children as RX was told them; [0] when not told
     fn prevSibs(&self, at: usize) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
-        let p = self.els[at].pslot;
+        let p = self.sibsIn(at);
         if p == 0 {
             // (the root element: no element siblings)
             return out;
@@ -5850,6 +6273,18 @@ impl DomStyle {
     }
 
     fn matchCompound(&self, at: usize, items: &Vec<Item>) -> bool {
+        // (a host is only :host to the rules inside it)
+        if self.ctxHost != 0 && at == self.ctxHost {
+            let mut host = false;
+            for s in items.iter() {
+                if s.pc == P_HOST {
+                    host = true;
+                }
+            }
+            if !host {
+                return false;
+            }
+        }
         for s in items.iter() {
             if s.kind == K_PSEUDO {
                 if !self.matchPseudo(at, s) {
@@ -5857,65 +6292,73 @@ impl DomStyle {
                 }
                 continue;
             }
-            let e = &self.els[at];
-            if s.kind == K_TAG {
-                if e.html {
-                    if e.tag != s.v {
+            if !self.matchName(at, s) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// a type, id, class or attribute of a compound
+    fn matchName(&self, at: usize, s: &Item) -> bool {
+        let e = &self.els[at];
+        if s.kind == K_TAG {
+            if e.html {
+                if e.tag != s.v {
+                    return false;
+                }
+            } else if e.tag != s.raw && e.lower != s.v {
+                return false;
+            }
+        } else if s.kind == K_ID {
+            match e.attr("id") {
+                Some(v) => {
+                    if *v != s.v {
                         return false;
                     }
-                } else if e.tag != s.raw && e.lower != s.v {
-                    return false;
                 }
-            } else if s.kind == K_ID {
-                match e.attr("id") {
-                    Some(v) => {
-                        if *v != s.v {
-                            return false;
-                        }
-                    }
-                    None => return false,
-                }
-            } else if s.kind == K_CLASS {
-                // (by index: what an iterator hands out is a copy in C++)
-                let mut i = 0;
-                while i < e.classes.len() && e.classes[i] != s.v {
-                    i += 1;
-                }
-                if i >= e.classes.len() {
-                    return false;
-                }
-            } else if s.kind == K_ATTR {
-                let have0 = match e.attrSel(&s.n) {
-                    Some(v) => v.clone(),
-                    None => return false,
-                };
-                if s.op.is_empty() {
-                    continue;
-                }
-                let ci = s.ci || (s.hci && e.html && !self.xhtml);
-                let (want, have) = if ci { (s.v.to_lowercase(), have0.to_lowercase()) } else { (s.v.clone(), have0) };
-                let op = s.op.as_str();
-                if op == "=" && have != want {
-                    return false;
-                }
-                if op == "~=" && (want.is_empty() || !spaced(&have).contains(&format!(" {} ", want))) {
-                    return false;
-                }
-                if op == "|=" && have != want && !have.starts_with(&format!("{}-", want)) {
-                    return false;
-                }
-                if op == "^=" && (want.is_empty() || !have.starts_with(&want)) {
-                    return false;
-                }
-                if op == "$=" && (want.is_empty() || !have.ends_with(&want)) {
-                    return false;
-                }
-                if op == "*=" && (want.is_empty() || !have.contains(&want)) {
-                    return false;
-                }
-                if op == "!=" && have == want {
-                    return false;
-                }
+                None => return false,
+            }
+        } else if s.kind == K_CLASS {
+            // (by index: what an iterator hands out is a copy in C++)
+            let mut i = 0;
+            while i < e.classes.len() && e.classes[i] != s.v {
+                i += 1;
+            }
+            if i >= e.classes.len() {
+                return false;
+            }
+        } else if s.kind == K_ATTR {
+            let have0 = match e.attrSel(&s.n) {
+                Some(v) => v.clone(),
+                None => return false,
+            };
+            if s.op.is_empty() {
+                return true;
+            }
+            let ci = s.ci || (s.hci && e.html && !self.xhtml);
+            let (want, have) = if ci { (s.v.to_lowercase(), have0.to_lowercase()) } else { (s.v.clone(), have0) };
+            let op = s.op.as_str();
+            if op == "=" && have != want {
+                return false;
+            }
+            if op == "~=" && (want.is_empty() || !spaced(&have).contains(&format!(" {} ", want))) {
+                return false;
+            }
+            if op == "|=" && have != want && !have.starts_with(&format!("{}-", want)) {
+                return false;
+            }
+            if op == "^=" && (want.is_empty() || !have.starts_with(&want)) {
+                return false;
+            }
+            if op == "$=" && (want.is_empty() || !have.ends_with(&want)) {
+                return false;
+            }
+            if op == "*=" && (want.is_empty() || !have.contains(&want)) {
+                return false;
+            }
+            if op == "!=" && have == want {
+                return false;
             }
         }
         true
@@ -5941,6 +6384,27 @@ impl DomStyle {
         false
     }
 
+    /// the focused element is slot at or in it, in its shadow tree too
+    /// (host: only there)
+    fn focusIn(&self, at: usize, host: bool) -> bool {
+        let mut q = match self.slot.get(&self.stFocus) {
+            Some(&k) => k,
+            None => 0,
+        };
+        while q != 0 {
+            if host {
+                q = self.table.nodes[self.treeRoot(q)].up;
+            }
+            if q == at {
+                return true;
+            }
+            if !host {
+                q = self.treeOver(q);
+            }
+        }
+        false
+    }
+
     /// the slots of id and its ancestors
     fn chainOf(&self, id: i64) -> Vec<usize> {
         let mut out: Vec<usize> = Vec::new();
@@ -5953,7 +6417,7 @@ impl DomStyle {
         };
         while q != 0 && out.len() < 100000 {
             out.push(q);
-            q = self.els[q].pslot;
+            q = self.treeOver(q);
         }
         out
     }
@@ -5997,6 +6461,76 @@ impl DomStyle {
             self.rxTouchUp(k);
             self.rxDirtyDown(k);
         }
+    }
+
+    /// :host, :host() and :host-context() of the host in slot at (its
+    /// argument is of the tree the host is in: matchList there)
+    fn matchHost(&self, at: usize, s: &Item) -> bool {
+        if s.v.is_empty() {
+            return s.raw == "host";
+        }
+        let mut q = at;
+        while q != 0 {
+            for sel in s.list.iter() {
+                if self.matchOuter(q, sel, 0) {
+                    return true;
+                }
+            }
+            if s.raw == "host" {
+                return false;
+            }
+            q = self.treeOver(q);
+        }
+        false
+    }
+
+    /// matchFrom by the rules of the tree slot at is in: for an argument
+    /// of :host(), whose own rules are the inner tree's
+    fn matchOuter(&self, at: usize, sel: &Sel, k: usize) -> bool {
+        if at == 0 || !self.els[at].known || !self.hasOwn(at, sel, k) {
+            return false;
+        }
+        for x in sel.parts[k].items.iter() {
+            if x.kind == K_PSEUDO && x.pc == P_HOST {
+                return false;
+            }
+            if x.kind == K_PSEUDO && (x.pc == P_NOT || x.pc == P_IS) {
+                let mut any = false;
+                for l in x.list.iter() {
+                    if self.matchOuter(at, l, 0) {
+                        any = true;
+                    }
+                }
+                if any == (x.pc == P_NOT) {
+                    return false;
+                }
+                continue;
+            }
+            if x.kind == K_PSEUDO {
+                if !self.matchPseudo(at, x) {
+                    return false;
+                }
+                continue;
+            }
+            if !self.matchName(at, x) {
+                return false;
+            }
+        }
+        if k + 1 >= sel.parts.len() {
+            return true;
+        }
+        let comb = sel.parts[k].comb.as_str();
+        let mut a = self.els[at].pslot;
+        while a > 0 {
+            if self.matchOuter(a, sel, k + 1) {
+                return true;
+            }
+            if comb == ">" {
+                return false;
+            }
+            a = self.els[a].pslot;
+        }
+        false
     }
 
     /// :read-write: a text field that takes text, or edited content
@@ -6071,8 +6605,11 @@ impl DomStyle {
             }
             return false;
         }
-        if pc == P_FALSE || pc == P_HOST {
+        if pc == P_FALSE {
             return false;
+        }
+        if pc == P_HOST {
+            return self.ctxHost != 0 && at == self.ctxHost && self.matchHost(at, s);
         }
         if pc == P_JS {
             // (a state webapi.js holds: the element is its own, unless no
@@ -6206,7 +6743,13 @@ impl DomStyle {
                 return self.inChain(at, self.stActive);
             }
             if pc == P_FOCUS_WITHIN {
-                return self.inChain(at, self.stFocus);
+                if self.scopeOf.is_empty() {
+                    return self.inChain(at, self.stFocus);
+                }
+                return self.focusIn(at, false);
+            }
+            if pc == P_FOCUS && self.table.nodes[at].shadow > 0 && self.focusIn(at, true) {
+                return true;
             }
             let f = match self.slot.get(&self.stFocus) {
                 Some(&k) => k,
@@ -6618,6 +7161,10 @@ fn itemFrom(s: &SelItem) -> Item {
         it.hci = HTML_CI.contains(&it.n.as_str());
     } else if s.t == "pseudoel" {
         it.kind = K_PSEUDOEL;
+        it.v = s.n.clone();
+        if s.has_arg && s.n == "slotted" {
+            itemArg(&mut it, &s.arg);
+        }
     } else if s.t == "pseudo" {
         it.kind = K_PSEUDO;
         if s.has_arg {
@@ -6634,8 +7181,11 @@ fn itemFrom(s: &SelItem) -> Item {
             of = s.has_of;
         }
         it.pc = pcOf(&s.n, of);
-        if it.pc == P_JS {
+        if it.pc == P_JS || it.pc == P_HOST {
             it.raw = s.n.clone();
+        }
+        if it.pc == P_HOST && s.has_arg {
+            itemArg(&mut it, &s.arg);
         }
         if (it.pc == P_NOT || it.pc == P_IS || it.pc == P_HAS) && s.has_list {
             for x in s.list.iter() {
@@ -6676,6 +7226,16 @@ pub fn selAsks(s: &Complex, top: bool) -> i64 {
     f
 }
 
+/// the selector list a :host() or ::slotted() has as its argument's text
+fn itemArg(it: &mut Item, arg: &str) {
+    if let Some(l) = parse_selector_list(arg) {
+        for x in l.iter() {
+            let sl = selFrom(x, &x.spec, false);
+            it.list.push(sl);
+        }
+    }
+}
+
 fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
     let o = v.borrow();
     let t = o.getText("t");
@@ -6700,6 +7260,10 @@ fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
         it.hci = HTML_CI.contains(&it.n.as_str());
     } else if t == "pseudoel" {
         it.kind = K_PSEUDOEL;
+        it.v = o.getText("n");
+        if it.v == "slotted" {
+            itemArg(&mut it, &o.getText("arg"));
+        }
     } else if t == "pseudo" {
         it.kind = K_PSEUDO;
         let n = o.getText("n");
@@ -6708,8 +7272,12 @@ fn itemOf(v: &Rc<RefCell<JsonValue>>) -> Item {
         it.b = o.getInt("b", 0);
         let of = o.has("of");
         it.pc = pcOf(&n, of);
-        if it.pc == P_JS {
+        if it.pc == P_JS || it.pc == P_HOST {
             it.raw = n.clone();
+        }
+        if it.pc == P_HOST && !it.v.is_empty() {
+            let arg = it.v.clone();
+            itemArg(&mut it, &arg);
         }
         if it.pc == P_NOT || it.pc == P_IS || it.pc == P_HAS {
             let l = o.get("list");
@@ -6886,6 +7454,11 @@ fn jsWhy(sel: &Sel) -> String {
         return " (state)".to_string();
     }
     String::new()
+}
+
+/// a hole that is one for its border box not being told (B)
+fn needs_box(why: &str) -> bool {
+    why == "transform %" || why == "::before transform %" || why == "::after transform %"
 }
 
 /// an inline value rxPatch takes: none that depends on more than the
