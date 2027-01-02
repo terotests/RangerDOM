@@ -13,8 +13,10 @@
 
 mod box_kids;
 mod box_text;
+mod css_grammar;
 mod css_keep;
 mod css_parse;
+mod css_valid;
 mod dom_nodes;
 mod dom_style;
 mod dom_tree;
@@ -22,5 +24,6 @@ mod html_parse;
 mod svg_text;
 
 pub use css_parse::CssParse;
+pub use css_valid::CssValid;
 pub use dom_style::DomStyle;
 pub use html_parse::HtmlParse;

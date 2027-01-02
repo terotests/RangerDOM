@@ -49,6 +49,7 @@ use crate::box_kids::{anon_tables, blank_text, collapse_table, copy_node, copy_o
 use crate::box_text::{border_picture, box_node, color_over, content_pieces, counts, fills_box, first_part, has_small, has_word, mask_background, mask_known, no_text, pre_line, quote_mark, small_caps, st_del, transformed, Counters, Piece};
 use crate::css_keep::{expand_kind, expand_sides, KeptSheet};
 use crate::css_parse::{json_str, Complex, CssParse, SelItem};
+use crate::css_valid::CssValid;
 use crate::dom_nodes::{NodeTable, TreeNode};
 use crate::dom_tree::{flat_calc, is_nan, js_num, parse_float, parse_int, split_comma, split_value, Cs, Ctx, DomTree};
 use crate::html_parse::HtmlParse;
@@ -573,6 +574,9 @@ pub struct RuleSet {
 }
 
 pub struct DomStyle {
+    /// which declarations are valid (css_valid.rs): for the sheets read
+    /// here and webapi.js's own (V, W)
+    pub valid: Rc<RefCell<CssValid>>,
     /// the page's tree: a node for each place of els
     pub table: NodeTable,
     /// the elements by slot (0 none), and webapi.js's number for each
@@ -715,6 +719,7 @@ impl RuleSet {
 impl DomStyle {
     pub fn new() -> DomStyle {
         let mut s = DomStyle {
+            valid: Rc::new(RefCell::new(CssValid::new())),
             els: Vec::new(),
             table: NodeTable::new(),
             slot: HashMap::new(),
@@ -844,10 +849,25 @@ impl DomStyle {
         // the request, whatever characters it has. \u{1} before C: no
         // record starts so, a C record (a parent style) first is not one)
         if request.starts_with("\u{1}S\u{1}C\u{1}") {
-            return CssParse::sheet(&request[5..]);
+            return CssParse::sheet(&request[5..], &self.valid);
         }
         // (the same, and its selectors kept here: webapi.js names them by
         // the key the answer ends with, op n, and does not send them)
+        // (V name U+0001 value: whether the declaration is valid; W
+        // condition: whether an @supports condition holds)
+        if request.starts_with("\u{1}S\u{1}V\u{1}") {
+            let f: Vec<&str> = request[5..].split('\u{1}').collect();
+            if f.len() < 2 {
+                return "0".to_string();
+            }
+            let value = f[1..].join("\u{1}");
+            let ok = self.valid.borrow_mut().ok(f[0], &value);
+            return if ok { "1".to_string() } else { "0".to_string() };
+        }
+        if request.starts_with("\u{1}S\u{1}W\u{1}") {
+            let ok = self.valid.borrow_mut().supports(&request[5..]);
+            return if ok { "1".to_string() } else { "0".to_string() };
+        }
         if request.starts_with("\u{1}S\u{1}K\u{1}") {
             return self.keepSheet(&request[5..]);
         }
@@ -878,7 +898,7 @@ impl DomStyle {
     fn keepSheet(&mut self, css: &str) -> String {
         self.keptN += 1;
         let key = format!("{}:{}", self.keptN, css.len());
-        let r = CssParse::read(css, &key);
+        let r = CssParse::read(css, &key, &self.valid);
         // (let go of all: the page sends their text when it is told "!")
         self.keptSels += r.sels.len();
         if self.keptSels > MAX_KEPT {
@@ -893,7 +913,7 @@ impl DomStyle {
     fn keepWhole(&mut self, css: &str) -> String {
         self.keptN += 1;
         let key = format!("{}:{}", self.keptN, css.len());
-        let ks = CssParse::keep_sheet(css);
+        let ks = CssParse::keep_sheet(css, &self.valid);
         self.keptSels += ks.sels.len();
         if self.keptSels > MAX_KEPT {
             self.kept = HashMap::new();

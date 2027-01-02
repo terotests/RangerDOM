@@ -12,9 +12,11 @@
     "postinstall": "rgrc install -vendor",
     "gen": "node tools/gen-scripts.mjs",
     "test": "node tools/test.mjs",
-    "test:cpp": "node tools/test.mjs --cpp"
+    "test:cpp": "node tools/test.mjs --cpp",
+    "gen:grammar": "node tools/gen-grammar.mjs"
   },
   "devDependencies": {
+    "@webref/css": "^8.8.4",
     "ranger-compiler": "4.3.2"
   }
 }

@@ -31,7 +31,9 @@
 //! is of ASCII characters only.
 
 use crate::css_keep::KeptSheet;
+use crate::css_valid::CssValid;
 use crate::dom_style::{selAsks, selFrom, KeyIndex, Sel};
+use ranger::cell::RefCell;
 use std::rc::Rc;
 
 /// JavaScript's white space (`\s`, String.prototype.trim)
@@ -2697,16 +2699,20 @@ pub struct CssParse {
     nth: usize,
     /// (each open array: nothing in it yet)
     first: Vec<bool>,
+    /// what drops a declaration its property does not take (the host's,
+    /// its grammars compiled once)
+    valid: Rc<RefCell<CssValid>>,
 }
 
 impl CssParse {
     pub fn new() -> CssParse {
-        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), only: false, ks: KeptSheet::new(), keys: KeyIndex::new(), nth: 0, first: Vec::new() }
+        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), only: false, ks: KeptSheet::new(), keys: KeyIndex::new(), nth: 0, first: Vec::new(), valid: Rc::new(RefCell::new(CssValid::new())) }
     }
 
     /// the sheet's text as webapi.js parseSheetText reads it, as JSON
-    pub fn sheet(css: &str) -> String {
+    pub fn sheet(css: &str, v: &Rc<RefCell<CssValid>>) -> String {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         let text = strip_comments(css);
         p.open();
         p.rules_into(&text);
@@ -2716,8 +2722,9 @@ impl CssParse {
 
     /// sheet, and the selectors of it for DomStyle to keep; the answer
     /// ends with [7, key, what each selector asks]
-    pub fn read(css: &str, key: &str) -> SheetRead {
+    pub fn read(css: &str, key: &str, v: &Rc<RefCell<CssValid>>) -> SheetRead {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         p.keep = true;
         let text = strip_comments(css);
         p.open();
@@ -2730,8 +2737,9 @@ impl CssParse {
     }
 
     /// a sheet that stays here (css_keep.rs)
-    pub fn keep_sheet(css: &str) -> KeptSheet {
+    pub fn keep_sheet(css: &str, v: &Rc<RefCell<CssValid>>) -> KeptSheet {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         p.only = true;
         let text = strip_comments(css);
         p.open();
@@ -2739,6 +2747,17 @@ impl CssParse {
         let mut ks = p.ks;
         ks.keys = Rc::new(p.keys);
         ks
+    }
+
+    /// the declarations whose property takes their value
+    fn valid_decls(&mut self, ds: Vec<(String, String, bool)>) -> Vec<(String, String, bool)> {
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        for d in ds.iter() {
+            if self.valid.borrow_mut().ok(&d.0, &d.1) {
+                out.push((d.0.clone(), d.1.clone(), d.2));
+            }
+        }
+        out
     }
 
     /// selector k of the list text is, as JSON (flat)
@@ -2992,7 +3011,7 @@ impl CssParse {
                 self.out.push_str(",0]");
             } else if at == "supports" {
                 self.item();
-                let ok = supports_condition(&cond);
+                let ok = self.valid.borrow_mut().supports(&cond);
                 self.out.push_str(&format!("[12,{},{},", json_str(&cond), if ok { 1 } else { 0 }));
                 self.open();
                 self.ks.enter(ok);
@@ -3186,7 +3205,7 @@ impl CssParse {
         self.out.push_str("[1,");
         self.q(prelude);
         self.out.push_str(",[");
-        let ds = parse_declarations(&decls.join(";"));
+        let ds = self.valid_decls(parse_declarations(&decls.join(";")));
         let mut k = 0;
         for d in ds.iter() {
             if k > 0 {
@@ -3223,7 +3242,7 @@ impl CssParse {
     fn kept_rule(&mut self, prelude: &str, decls: &Vec<String>) {
         match parse_selector_list(prelude) {
             Some(list) => {
-                let ds = parse_declarations(&decls.join(";"));
+                let ds = self.valid_decls(parse_declarations(&decls.join(";")));
                 self.ks.rule(prelude, &ds);
                 let mut j = 0;
                 for s in list.iter() {

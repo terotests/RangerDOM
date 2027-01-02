@@ -2565,6 +2565,8 @@
       if (n.slice(0, 2) !== '--') n = n.toLowerCase();
       if (v === null || v === undefined || v === '') { this.removeProperty(n); return; }
       v = specifiedText(n, String(v).trim());
+      // (a value the property does not take changes nothing)
+      if (!validDecl(n, v)) return;
       var longhands = expandShorthand(n, v);
       if (longhands) {
         for (var k in longhands) this._set(k, longhands[k], prio);
@@ -2596,6 +2598,7 @@
           continue;
         }
         v = specifiedText(n, String(v).trim());
+        if (!validDecl(n, v)) continue;
         var longhands = expandShorthand(n, v);
         if (longhands) { for (var k in longhands) this._set(k, longhands[k], undefined); whole = true; continue; }
         this._set(n, v, undefined);
@@ -8047,6 +8050,20 @@
     }
     return out + v.slice(i);
   }
+  // whether a declaration's value is one its property takes, by the specs'
+  // grammars (the host's CssValid, css_valid.rs): a browser drops one that
+  // is not, in a sheet, a style attribute and style.x = ... . Without the
+  // host, every one is.
+  var validOn = false, validMemo = Object.create(null), validMemoN = 0;
+  function validDecl(n, v) {
+    if (!validOn || (n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45)) return true;
+    var k = n + ':' + v, r = validMemo[k];
+    if (r !== undefined) return r;
+    try { r = __hostSync('\u0001S\u0001V\u0001' + n + '\u0001' + v) === '1'; } catch (e) { r = true; }
+    if (validMemoN >= 8192) { validMemo = Object.create(null); validMemoN = 0; }
+    validMemo[k] = r; validMemoN++;
+    return r;
+  }
   function parseDeclarations(text) {
     var ms = declsMemo(text), out = [];
     for (var k = 0; k < ms.length; k++) out.push({ name: ms[k].name, value: ms[k].value, important: ms[k].important });
@@ -8133,6 +8150,7 @@
       if (value.indexOf('!') >= 0 && name.slice(0, 2) !== '--' && /!/.test(value.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, ''))) return null;
       if (value === '' && name.slice(0, 2) !== '--') return null;
       if (!sizeValueOk(name, value) || (name === 'display' && !displayOk(value)) || !lengthsOk(name, value) || (name === 'font-family' && !familiesOk(value)) || (name === 'background-image' && !imagesOk(value)) || (/^border(-(top|right|bottom|left))?$/.test(name) && !borderOk(value)) || ((name === 'color' || name === 'background-color') && !colorOk(value)) || (name === 'background' && !backgroundOk(value)) || (name === 'font' && !fontOk(value)) || ((name === 'text-decoration' || name === 'text-decoration-line') && !decorationOk(value))) return null;
+      if (!validDecl(name, value)) return null;
       return { name: name, value: value, important: important, ex: undefined };
     }
   }
@@ -8891,6 +8909,7 @@
   }
   function supportsCondition(c) {
     c = c.trim();
+    if (validOn) { try { return __hostSync('\u0001S\u0001W\u0001' + c) === '1'; } catch (e) {} }
     if (/^not\s/i.test(c)) return !supportsCondition(c.slice(4));
     if (/^selector\(/i.test(c)) return true;
     var m = /^\(\s*([a-zA-Z\-]+)\s*:\s*(.*)\)$/.exec(c);
@@ -17295,7 +17314,7 @@
   exportsList.HTMLMediaElement = HTMLMediaElement;
   for (var en in exportsList) install(en, exportsList[en]);
   install('CSS', {
-    supports: function (a, b) { if (b === undefined) return supportsCondition(String(a).charAt(0) === '(' ? a : '(' + a + ')'); return supportsCondition('(' + a + ':' + b + ')'); },
+    supports: function (a, b) { if (b !== undefined && validOn) { var pn = String(a); if (pn.slice(0, 2) !== '--') pn = pn.toLowerCase(); else return true; var pv = String(b).trim(); return pv !== '' && !/!\s*important\s*$/i.test(pv) && validDecl(pn, pv) && (pn.charAt(0) !== '-' || __hostSync('\u0001S\u0001W\u0001(' + pn + ':' + pv + ')') === '1'); } if (b === undefined) return supportsCondition(String(a).charAt(0) === '(' ? a : '(' + a + ')'); return supportsCondition('(' + a + ':' + b + ')'); },
     escape: function (s) { return String(s).replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 '); }
   });
   install('getComputedStyle', getComputedStyle);
@@ -17345,7 +17364,7 @@
   install('prompt', function () { return null; });
   // window.postMessage posts to this window, as in a browser: a clone of the
   // message reaches its 'message' listeners in a later task (Monaco's
-  // setTimeout0 runs its async work this way). The host is window.parent.
+  // setTimeout0 runs its async work this way).
   install('postMessage', function (m) {
     var copy = structuredCloneImpl(m);
     setTimeout(function () {
@@ -17885,7 +17904,18 @@
       var ok = false;
       if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001C\u0001') === '[]'; } catch (e) { ok = false; } }
       rcssOn = ok;
+      // (the host that reads sheets checks declarations: css_valid.rs)
+      if (ok) { try { validOn = __hostSync('\u0001S\u0001V\u0001color\u0001red') === '1'; } catch (e) { validOn = false; } }
       return rcssOn;
+    },
+    // declarations and @supports checked by the host's grammars (on with
+    // rcss where the host has them)
+    cssValid: function (on) {
+      if (on === undefined) return validOn;
+      var ok = false;
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001V\u0001color\u0001red') === '1'; } catch (e) { ok = false; } }
+      validOn = ok; validMemo = Object.create(null); validMemoN = 0; declMemo = Object.create(null); declMemoN = 0;
+      return validOn;
     },
     rcssCheck: function (on) { if (on !== undefined) { rcssCheckOn = !!on; rcssBad = []; return rcssCheckOn; } return JSON.stringify({ bad: rcssBad, n: rcssN }); },
     // markup read by the host (HtmlParse), as rcss reads sheets
