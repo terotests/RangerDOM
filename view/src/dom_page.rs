@@ -98,6 +98,9 @@ pub struct DomPage {
     topsNow: bool,
     /// pages drawn by writing on the elements laid out last
     pub redrawn: i64,
+    /// the page's web faces (@font-face) the host can read: their URLs
+    /// with `#evg-font=` and the family after
+    fonts: Vec<String>,
 }
 
 impl DomPage {
@@ -135,6 +138,7 @@ impl DomPage {
             topsShown: false,
             topsNow: false,
             redrawn: 0,
+            fonts: Vec::new(),
         }
     }
     /// the viewport's size; a new size builds the page again
@@ -182,6 +186,7 @@ impl DomPage {
         if page.borrow().kind != 5 {
             return 0;
         }
+        self.takeFonts(&page);
         if page.borrow().has("d") {
             let was: Option<Rc<RefCell<JsonValue>>> = self.root.clone();
             let same: i64 = self.resolve(&page);
@@ -305,6 +310,40 @@ impl DomPage {
         out.borrow_mut().y1 = b.borrow().y1.clone();
         out.borrow_mut().scroll = b.borrow().scroll.clone();
         out
+    }
+    fn takeFonts(&mut self, page: &Rc<RefCell<JsonValue>>) {
+        let ff: Rc<RefCell<JsonValue>> = page.borrow().get("ff");
+        if ff.borrow().kind != 4 {
+            return;
+        }
+        let items: Vec<Rc<RefCell<JsonValue>>> = ff.borrow().items.clone();
+        let mut i: usize = 0;
+        while i < items.len() {
+            let it: Rc<RefCell<JsonValue>> = Rc::clone(&items[i]);
+            i += 1;
+            if it.borrow().kind != 4 || it.borrow().items.len() < 2 {
+                continue;
+            }
+            let fam: String = it.borrow().items[0].borrow().str.clone();
+            let url: String = it.borrow().items[1].borrow().str.clone();
+            let u: String = format!("{}#evg-font={}", url, fam);
+            let mut seen: bool = false;
+            let mut k: usize = 0;
+            while k < self.fonts.len() {
+                if self.fonts[k] == u {
+                    seen = true;
+                }
+                k += 1;
+            }
+            if !seen {
+                self.fonts.push(u);
+            }
+        }
+    }
+    /// the web faces the page has named (@font-face, TrueType or
+    /// OpenType): each its URL, `#evg-font=` and its family
+    pub fn webFonts(&self) -> Vec<String> {
+        self.fonts.clone()
     }
     /// the pictures (http, https URLs) the last build met with no size
     pub fn wanted(&self) -> Vec<String> {

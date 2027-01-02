@@ -8910,7 +8910,58 @@
     while (k < a.length && a.charCodeAt(k) === b.charCodeAt(k)) k++;
     rcssBad.push({ at: k, rust: a.slice(Math.max(0, k - 200), k + 200), js: b.slice(Math.max(0, k - 200), k + 200), css: css.length > 400 ? css.slice(0, 400) : css });
   }
+  // the @font-face rules of a sheet's text whose face the host can read
+  // (TrueType, OpenType): [family, absolute URL] each, on sheet._ff
+  function fontFacesOf(css, sheet) {
+    if (!sheet || css.indexOf('@font-face') < 0) return;
+    var out = [], m, RE = /@font-face\s*\{([^}]*)\}/g;
+    var base = sheet.href || (doc ? doc._base || doc._url : '');
+    while ((m = RE.exec(css))) {
+      var fm = /font-family\s*:\s*([^;]+)/i.exec(m[1]), sm = /(?:^|;)\s*src\s*:\s*([^;]+)/i.exec(m[1]);
+      if (!fm || !sm) continue;
+      var fam = fm[1].trim().replace(/^["']|["']$/g, ''), um, URE = /url\(\s*(["']?)([^"')]+)\1\s*\)(\s*format\(\s*["']?([^"')]+))?/gi;
+      while ((um = URE.exec(sm[1]))) {
+        var fmt = (um[4] || '').toLowerCase(), u = um[2];
+        if (fmt ? /^(truetype|opentype)$/.test(fmt) : /\.(ttf|otf)([?#]|$)/i.test(u)) { out.push([fam, joinURL(u, base)]); break; }
+      }
+    }
+    if (out.length) { sheet._ff = out; fontGen++; }
+  }
+  var fontGen = 0, ffMemo = { gen: -1, sg: -1, json: '' };
+  // the page's faces for the host to fetch, ',"ff":[...]' ("" none)
+  function fontFacesJson() {
+    if (!fontGen) return '';
+    if (ffMemo.gen === fontGen && ffMemo.sg === sheetGen) return ffMemo.json;
+    var list = [], seen = {}, sh = cascadeSheets(doc);
+    for (var i = 0; i < sh.length; i++) {
+      var ff = sh[i] && sh[i]._ff;
+      if (ff) for (var k = 0; k < ff.length; k++) { var key = ff[k][0] + '|' + ff[k][1]; if (!seen[key]) { seen[key] = 1; list.push(ff[k]); } }
+    }
+    ffMemo = { gen: fontGen, sg: sheetGen, json: list.length ? ',"ff":' + JSON.stringify(list) : '' };
+    return ffMemo.json;
+  }
+  // a sheet's relative url()s made absolute by the sheet's address (the
+  // page's for a <style>): a url() computes to an absolute URL, and the
+  // host fetches what the render names (url(#id) and data: stay)
+  var URL_RE = /\burl\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|((?:[^)"'\\\s]|\\.)*))\s*\)/gi;
+  function absoluteUrls(css, sheet) {
+    if (css.indexOf('url(') < 0 && !/url\(/i.test(css)) return css;
+    var base = sheet && sheet.href || (doc ? doc._base || doc._url : '');
+    return absoluteUrlsBy(css, base);
+  }
+  function absoluteUrlsBy(css, base) {
+    if (!/^(https?|file):/i.test(base || '')) return css;
+    return css.replace(URL_RE, function (m, dq, sq, bare) {
+      var raw = dq !== undefined ? dq : sq !== undefined ? sq : bare;
+      if (!raw || raw.charAt(0) === '#' || /^[a-zA-Z][a-zA-Z0-9+.\-]*:/.test(raw)) return m;
+      var abs = joinURL(raw, base), pu = /\/\.\.?(\/|$)/.test(abs) ? parseURL(abs) : null;
+      if (pu) abs = pu.protocol + '//' + pu.host + pu.pathname + pu.search + pu.hash;
+      return dq !== undefined ? 'url("' + abs + '")' : sq !== undefined ? "url('" + abs + "')" : 'url(' + abs + ')';
+    });
+  }
   function parseSheetText(css, sheet) {
+    css = String(css);
+    try { fontFacesOf(css, sheet); css = absoluteUrls(css, sheet); } catch (e) {}
     if (rcssOn) {
       var rr = rcssSheet(String(css), sheet);
       if (rr) {
@@ -12948,6 +12999,9 @@
   function computedText(n, v, d) {
     if (typeof v !== 'string') return v;
     if (n.slice(-16) === '-timing-function') v = easingText(v);
+    // (a url() computes to an absolute URL: an inline style's and a
+    // script's too, as a sheet's are made when read)
+    if (v.indexOf('url(') >= 0 && n.charCodeAt(0) !== 45) { try { v = absoluteUrlsBy(v, doc ? doc._base || doc._url : ''); } catch (e) {} }
     if (!validOn || n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45 || n === 'font-size' || n === 'font' || !CT_RE.test(v)) return v;
     if (!/\d(cm|mm|q|in|pt|pc|r?em|ex|ch|vw|vh|vmin|vmax)\b|calc\(|(sin|cos|tan|atan2|sqrt|exp|pow|abs|sign|hypot)\(/i.test(v) && !CT_UP.test(v)) return v;
     var em = 16, rem = 16, ex = 0, ch = 0;
@@ -13475,7 +13529,14 @@
     var picUrl = null;
     if ((n.localName === 'object' || n.localName === 'embed') && n.namespaceURI === HTML_NS) {
       var du = n.getAttribute(n.localName === 'object' ? 'data' : 'src');
-      if (du && /^data:image\//i.test(du.trim())) picUrl = du.trim();
+      var dt = (n.getAttribute('type') || '').trim();
+      if (du && (/^data:image\//i.test(du.trim()) || /^image\//i.test(dt) || (!dt && /^[^?#]*\.(svg|png|jpe?g|gif|webp|bmp|avif)([?#]|$)/i.test(du.trim())))) picUrl = du.trim();
+    }
+    // a <video>'s poster: drawn as an <img> is, the frame it stands for
+    // (object-fit and object-position too)
+    if (n.localName === 'video' && n.namespaceURI === HTML_NS) {
+      var pu = (n.getAttribute('poster') || '').trim();
+      if (pu) picUrl = pu;
     }
     if (n.localName === 'img' && (!a || !a.src) && n.parentNode && n.parentNode.localName === 'picture') {
       for (var pi = 0; pi < n.parentNode._c.length && !picUrl; pi++) {
@@ -13503,7 +13564,7 @@
     if (isImg && n.__s3d) { o.s3d = n.__s3d.j; o.s3w = n.__s3d.w; o.s3h = n.__s3d.h; o.s3t = n.__s3d.t; }
     return picUrl;
   }
-  var PICTURE_TAGS = /^(img|object|embed)$/;
+  var PICTURE_TAGS = /^(img|object|embed|video)$/;
   function renderNode(n, parentStyle, asJson) {
     if (n.nodeType === 3) {
       if (!n._data) return null;
@@ -16100,7 +16161,7 @@
     var gone = goneEls ? ',"gone":' + goneEls : '';
     goneEls = 0;
     var stT = delta ? wireTable() : '';
-    return '{"v":' + generation + gone + ',"w":' + JSON.stringify(viewport.w) + ',"h":' + JSON.stringify(viewport.h) + stT + ',"root":' + (root || 'null') + ',"title":' + JSON.stringify(doc.title) + (doc.compatMode === 'BackCompat' ? ',"quirks":true' : '') + (browserFonts ? ',"fm":"' + (browserFonts === 'measure' ? 'measure' : 'browser') + '"' : '') + '}';
+    return '{"v":' + generation + gone + ',"w":' + JSON.stringify(viewport.w) + ',"h":' + JSON.stringify(viewport.h) + stT + ',"root":' + (root || 'null') + fontFacesJson() + ',"title":' + JSON.stringify(doc.title) + (doc.compatMode === 'BackCompat' ? ',"quirks":true' : '') + (browserFonts ? ',"fm":"' + (browserFonts === 'measure' ? 'measure' : 'browser') + '"' : '') + '}';
   }
 
   // ---- input from the host -------------------------------------------------

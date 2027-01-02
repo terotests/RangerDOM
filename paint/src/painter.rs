@@ -228,6 +228,8 @@ pub struct DlPainter {
     bold: i64,
     mono: i64,
     fallback: Vec<i64>,
+    /// a page's web faces (@font-face) by family, lower case
+    web: HashMap<String, i64>,
     texts: HashMap<String, Rc<RefCell<PaintCached>>>,
     images: HashMap<String, Rc<RefCell<PaintCached>>>,
     svgs: HashMap<String, String>,
@@ -292,6 +294,7 @@ impl DlPainter {
             bold: -1,
             mono: -1,
             fallback: Vec::new(),
+            web: HashMap::new(),
             texts: HashMap::new(),
             images: HashMap::new(),
             svgs: HashMap::new(),
@@ -373,6 +376,19 @@ impl DlPainter {
         true
     }
 
+    /// a page's web face (@font-face) for its family: text in that family
+    /// is drawn with it; false when it does not read as a TrueType face
+    pub fn add_web_face(&mut self, family: &str, data: Vec<u8>) -> bool {
+        let f = TtfFace::parse(data);
+        if !f.ok {
+            return false;
+        }
+        let at = self.faces.len() as i64;
+        self.faces.push(f);
+        self.web.insert(family.to_ascii_lowercase(), at);
+        true
+    }
+
     pub fn has_font(&self) -> bool {
         self.sans >= 0
     }
@@ -380,6 +396,10 @@ impl DlPainter {
     /// the face a run is drawn with, and whether it is drawn bolder by hand
     fn face_for(&self, family: &str, weight: &str) -> (i64, bool) {
         let f = family.to_ascii_lowercase();
+        let wf = self.web.get(&f).cloned();
+        if let Some(w) = wf {
+            return (w, false);
+        }
         let bold = f.ends_with("-bold") || weight == "bold" || weight == "bolder" || weight == "600" || weight == "700" || weight == "800" || weight == "900";
         let mono = f.contains("mono") || f.contains("courier") || f.contains("consol") || f.contains("menlo") || f.contains("monaco");
         if mono && self.mono >= 0 {
