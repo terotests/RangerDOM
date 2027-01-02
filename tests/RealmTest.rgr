@@ -84,7 +84,7 @@ class RealmTest {
         p.setup()
         def text:string (p.saved())
         this.check("a prepared realm is saved" ((strlen text) > 1000000))
-        this.check("its text is ASCII source, not code points" ((strlen text) < 3000000))
+        this.check("its text is ASCII source, not code points" ((strlen text) < 2800000))
         p.start("<html><body><p id=a>first</p></body></html>" "https://one.example/" 800.0 600.0)
         this.check("a realm with a page is not saved" ((p.saved()) == ""))
         def bad (new DomRealm())
