@@ -812,31 +812,33 @@
   // keys (looseCompound). null when one has no tag, id or class, or a + or
   // ~ follows it (what it reaches is not under it): the page then.
   function hasAnchors(t, sib) {
-    var out = [], src = String(t).split('{')[0], sels = [], d = 0, from = 0, i;
-    for (i = 0; i < src.length; i++) {
-      var c = src.charAt(i);
-      if (c === '(' || c === '[') d++;
-      else if (c === ')' || c === ']') d--;
-      else if (c === ',' && d === 0) { sels.push(src.slice(from, i)); from = i + 1; }
+    // (by character codes and slices: Tailwind's has-[...] selectors are
+    // long, and reui.io's sheet has hundreds)
+    var out = [], src = String(t).split('{')[0], sels = [], d = 0, from = 0, i, n = src.length, c;
+    if (src.indexOf(',') >= 0) for (i = 0; i < n; i++) {
+      c = src.charCodeAt(i);
+      if (c === 40 || c === 91) d++;
+      else if (c === 41 || c === 93) d--;
+      else if (c === 44 && d === 0) { sels.push(src.slice(from, i)); from = i + 1; }
     }
     sels.push(src.slice(from));
     for (var si = 0; si < sels.length; si++) {
-      var sl = sels[si].trim(), comps = [], combs = [], cur = '';
-      d = 0;
-      for (i = 0; i < sl.length; i++) {
-        var ch = sl.charAt(i);
-        if (ch === '(' || ch === '[') d++;
-        else if (ch === ')' || ch === ']') d--;
-        if (d === 0 && /[\s>+~]/.test(ch)) {
-          var comb = ' ';
-          while (i < sl.length && /[\s>+~]/.test(sl.charAt(i))) { if (!/\s/.test(sl.charAt(i))) comb = sl.charAt(i); i++; }
+      var sl = sels[si].trim(), comps = [], combs = [];
+      if (!/:has\(/i.test(sl)) continue;
+      d = 0; from = 0; n = sl.length;
+      for (i = 0; i < n; i++) {
+        c = sl.charCodeAt(i);
+        if (c === 40 || c === 91) d++;
+        else if (c === 41 || c === 93) d--;
+        else if (d === 0 && combCode(c)) {
+          var comb = ' ', end = i, k0;
+          while (i < n && (k0 = combCode(sl.charCodeAt(i)))) { if (k0 === 2) comb = sl.charAt(i); i++; }
+          comps.push(sl.slice(from, end)); combs.push(comb);
+          from = i;
           i--;
-          comps.push(cur); combs.push(comb); cur = '';
-          continue;
         }
-        cur += ch;
       }
-      comps.push(cur);
+      comps.push(sl.slice(from));
       for (var k = 0; k < comps.length - (sib ? 0 : 1); k++) {
         if (!/:has\(/i.test(comps[k])) continue;
         // (sib, `:has(~ x)`: the compound's parent's subtree is styled
@@ -873,20 +875,26 @@
   function subjectStart(sel) {
     var depth = 0;
     for (var i = sel.length - 1; i >= 0; i--) {
-      var ch = sel.charAt(i);
-      if (ch === ')' || ch === ']') depth++;
-      else if (ch === '(' || ch === '[') depth--;
-      else if (depth === 0 && /[\s>+~]/.test(ch)) return i + 1;
+      var c = sel.charCodeAt(i);
+      if (c === 41 || c === 93) depth++;
+      else if (c === 40 || c === 91) depth--;
+      else if (depth === 0 && combCode(c)) return i + 1;
     }
     return 0;
+  }
+  // 2 for >, + and ~, 1 for white space (\s), 0 for anything else
+  function combCode(c) {
+    if (c > 126) return c === 160 || c > 5000 && /\s/.test(String.fromCharCode(c)) ? 1 : 0;
+    return c === 62 || c === 43 || c === 126 ? 2 : c === 32 || c >= 9 && c <= 13 ? 1 : 0;
   }
   // 1 when the pseudo-class is only in the selectors' subjects, else 2
   function pseudoPlace(t, re) {
     var sels = String(t).split('{')[0].split(','), place = 0;
-    for (var si = 0; si < sels.length; si++) {
-      var sl = sels[si].trim();
-      var m = re.exec(sl);
+    for (var si = 0; si < sels.length && place < 2; si++) {
+      var m = re.exec(sels[si]);
       if (!m) continue;
+      var sl = sels[si].trim();
+      if (sl !== sels[si]) m = re.exec(sl);
       place = Math.max(place, m.index < subjectStart(sl) ? 2 : 1);
     }
     return place;
