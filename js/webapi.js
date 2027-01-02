@@ -135,7 +135,7 @@
       // (el._es: el or something under it was styled at some time, see
       // computedOf. A grid builds each row out of the page, attribute by
       // attribute: nothing there is kept, and each change walked the row.)
-      if (computedCache.gen === styleGen && (el._es || shadowCount)) { dropStyle(el); eachElement(el, dropStyle); }
+      if (computedCache.gen === styleGen && (el._es || shadowCount)) { dropStyle(el); dropUnder(el, dropStyle); }
       return;
     }
     // (the root's inline style too: what matches stays, what its children
@@ -181,9 +181,7 @@
       // (nothing under el takes a style from it: el is styled when it is
       // next asked for, not here. 500 boxes moved by their transform each
       // frame were each styled twice a frame)
-      var kidEl = !!el._sr;
-      for (var ke = 0; ke < el._c.length && !kidEl; ke++) kidEl = el._c[ke].nodeType === 1;
-      if (!kidEl) { hasReached(el.parentNode); return; }
+      if (!styledUnder(el)) { hasReached(el.parentNode); return; }
       // (an inline style names no selector's feature: only what el's
       // children take from it can change under it)
       // (and the same rules match them as before, unless a selector reads
@@ -191,16 +189,16 @@
       // viewport after the first layout, which matched 210 elements again)
       if (!(old && (ownStyleOnly(old, computedOf(el), el) || kidsKept(el, old, computedOf(el), fxCache.styleRead ? dropStyle : dropComputed)))) {
         if (old && !fxCache.styleRead) inheritDown(el, old, computedOf(el));
-        else eachElement(el, fxCache.styleRead ? dropStyle : dropComputed);
+        else dropUnder(el, fxCache.styleRead ? dropStyle : dropComputed);
       }
     }
     // :lang() and :dir() follow the attribute down the tree, a disabled
     // fieldset's :disabled its controls
-    else if (name === 'lang' || name === 'dir' || name === 'xml:lang' || (name === 'disabled' && /^(fieldset|optgroup)$/.test(el.localName))) eachElement(el, dropStyle);
+    else if (name === 'lang' || name === 'dir' || name === 'xml:lang' || (name === 'disabled' && /^(fieldset|optgroup)$/.test(el.localName))) dropUnder(el, dropStyle);
     // (what the attribute does to the selectors under el is the features'
     // part below: here only what they take from el's style)
-    else if (!old) eachElement(el, dropStyle);
-    else if (!(sameBelow(el, old, computedOf(el)) || kidsKept(el, old, computedOf(el), dropStyle))) inheritDown(el, old, computedOf(el));
+    else if (!old) dropUnder(el, dropStyle);
+    else if (styledUnder(el) && !(sameBelow(el, old, computedOf(el)) || kidsKept(el, old, computedOf(el), dropStyle))) inheritDown(el, old, computedOf(el));
     // what the features' sets reach: the descendants that can be a
     // selector's subject under el, the following siblings
     if (name !== 'style') invalidateFeatures(el, changedFeatures(name, was, now));
@@ -218,10 +216,31 @@
   var VALIDATION_ATTRS = { required: 1, pattern: 1, min: 1, max: 1, step: 1, type: 1, multiple: 1, disabled: 1, readonly: 1, value: 1, checked: 1 };
   // e keeps a style or the rules that matched it: noted on it and on what
   // it is in (_es), so a subtree never styled is known by its root
-  function styledNow(e) { for (; e && !e._es; e = e.parentNode) e._es = true; }
+  // (a host's shadow root and the host too)
+  function styledNow(e) { for (; e && !e._es; e = e.parentNode || e.host) e._es = true; }
+  // the elements under root that keep a style (_es), each given to drop
+  // (dropStyle, dropComputed). On a page that DomStyle styles and renders
+  // few do: those are all a change in webapi.js goes through, not the page.
+  // (dropStyle leaves nothing under root with a style: _es goes)
+  function dropUnder(root, drop) {
+    var k = root._c;
+    for (var i = 0; i < k.length; i++) {
+      var c = k[i];
+      if (c._es !== true) continue;
+      drop(c);
+      if (c._c.length) dropUnder(c, drop);
+      if (drop === dropStyle) c._es = false;
+    }
+  }
+  // something under e keeps a style (its shadow tree too)
+  function styledUnder(e) {
+    if (e._sr && e._sr._es) return true;
+    for (var k = e._c, i = 0; i < k.length; i++) if (k[i]._es === true) return true;
+    return false;
+  }
   // (and not from its style without animations: e._abKeep, animRestyle)
   // (a host's shadow tree takes its style from it: dropped with it)
-  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropStyle); }
+  function dropStyle(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._hm = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) dropUnder(e._sr, dropStyle); }
   // the style e had when it was dropped, until it has one again: what is
   // under it was styled from that one (styling a child styles its parent
   // first), so restyle and inheritDown compare with it. Without it, an
@@ -231,15 +250,17 @@
   function oldStyle(e) { return computedCache.map[e.__id] || (e._ocg === styleGen ? e._ocs : undefined); }
   // e's computed style goes, the rules that matched it stay (cascade1's
   // _hm): for a change that alters no selector's answer for e
-  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) eachElement(e._sr, dropComputed); }
+  function dropComputed(e) { keepOld(e); delete computedCache.map[e.__id]; e._rj = null; e._pc = null; e._abKeep = false; if (e._sr && shadowCount) dropUnder(e._sr, dropComputed); }
   // e styled again; what is under it too unless e's style changed only in
   // what its children do not take from it
   function restyle(e) {
     var old = oldStyle(e);
     dropStyle(e);
+    // (nothing under it was styled from it: it is styled when next asked for)
+    if (!styledUnder(e)) return true;
     if (old && (sameBelow(e, old, computedOf(e)) || kidsKept(e, old, computedOf(e), dropStyle))) return true;
     if (old) inheritDown(e, old, computedOf(e));
-    else eachElement(e, dropStyle);
+    else dropUnder(e, dropStyle);
     return false;
   }
   // el's style went from a to b and what matches under el is as it was
@@ -252,12 +273,12 @@
   // each matched all 2 500 elements of the page again.
   function inheritDown(el, a, b) {
     var kids = el._sr ? null : el._c;
-    if (!kids || shadowNear(el)) { eachElement(el, dropStyle); return; }
+    if (!kids || shadowNear(el)) { dropUnder(el, dropStyle); return; }
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i];
       if (c._attrs === undefined) continue;
       var cc = oldStyle(c), pc = c._pc;
-      if (!cc || pc || c._ab) { dropStyle(c); eachElement(c, dropStyle); continue; }
+      if (!cc || pc || c._ab) { dropStyle(c); dropUnder(c, dropStyle); continue; }
       dropComputed(c);
       var nc = computedOf(c);
       // (alike: what is under c keeps its styles, and its renders take
@@ -280,7 +301,7 @@
     // (its inline style just set, to be patched, patchedStyle: kept;
     // Motion sets each box's start value, then animates it)
     if (!old && e._pc) {
-      eachElement(e, dropStyle);
+      dropUnder(e, dropStyle);
       return false;
     }
     // (its first animation: the style it has is the one without)
@@ -293,13 +314,9 @@
     e._rj = null; e._pc = null;
     e._abKeep = true;
     // (nothing under it takes a style from it: no element, no shadow tree)
-    if (!e._sr) {
-      var kid = false;
-      for (var ki = 0; ki < e._c.length && !kid; ki++) kid = e._c[ki]._attrs !== undefined;
-      if (!kid) return true;
-    }
+    if (!styledUnder(e)) return true;
     if (sameBelow(e, old, computedOf(e))) return true;
-    eachElement(e, dropStyle);
+    dropUnder(e, dropStyle);
     return false;
   }
   // a computed style's copy, its hidden properties too (_sid new)
@@ -344,14 +361,14 @@
       var c = el._c[i];
       if (c.nodeType !== 1) continue;
       var cc = map[c.__id];
-      if (!cc) { dropStyle(c); eachElement(c, dropStyle); continue; }
+      if (!cc) { dropStyle(c); dropUnder(c, dropStyle); continue; }
       var took = false;
       for (var k in UNSHOWN) if (a[k] !== b[k] && cc[k] === a[k]) took = true;
       if (!took) { if (c._rj && c._rj.ps === a) c._rj.ps = b; continue; }
       // c renders again (its kept JSON holds its children's); what is
       // under it as sameBelow says
       dropStyle(c);
-      if (!sameBelow(c, cc, computedOf(c))) eachElement(c, dropStyle);
+      if (!sameBelow(c, cc, computedOf(c))) dropUnder(c, dropStyle);
     }
     return true;
   }
@@ -390,7 +407,7 @@
       if (c.nodeType !== 1) continue;
       var cc = map[c.__id], rj = c._rj;
       drop(c);
-      if (!cc) { eachElement(c, drop); continue; }
+      if (!cc) { dropUnder(c, drop); continue; }
       var nc = computedOf(c);
       if (nc === cc || sameStyle(cc, nc, c)) {
         // (a text field's width in a flex row follows the row's, renderNode)
@@ -398,7 +415,7 @@
         continue;
       }
       // (its own box only: the same question for its children)
-      if (!kidsKept(c, cc, nc, drop)) eachElement(c, drop);
+      if (!kidsKept(c, cc, nc, drop)) dropUnder(c, drop);
     }
     return true;
   }
@@ -428,7 +445,7 @@
     rxSaw(p);
     for (var q = p; q; q = q.parentNode) q._rv = textStamp;
     if (computedCache.gen !== styleGen) return;
-    if (c && c.nodeType === 1 && (c._es || shadowCount)) { dropStyle(c); eachElement(c, dropStyle); }
+    if (c && c.nodeType === 1 && (c._es || shadowCount)) { dropStyle(c); dropUnder(c, dropStyle); }
     // what the change does to p's other children is found once for all the
     // changes to p before the next style is read (flushTree): a loop that
     // puts in or takes out 1 000 rows went through all the rows each time
@@ -490,6 +507,18 @@
     return o;
   }
   var treePending = new Map(), treeFlushing = false;
+  // k's place among its siblings (kidPositions done), as :nth-child() and
+  // the others count it; _posS: the one its style was found with
+  function placeOf(k) { return k._posE + ',' + k._posT + ',' + k._posEE + ',' + k._posTE; }
+  // el is styled now, where it is. (Not only noted when its parent's
+  // changes are worked out: after a restyle of the whole page they are not,
+  // and a child back in its old place kept the style of the place between)
+  function styledAt(el) {
+    if (reachCache.gen !== sheetGen) { el._posS = undefined; return; }
+    if (!reachCache.counted || !el.parentNode) return;
+    kidPositions(el.parentNode);
+    el._posS = placeOf(el);
+  }
   // the changes to the children of each parent since the last style read:
   // p styled again, and the children the change can reach: those after it
   // for + and ~, the first and last ones and those next to a change for
@@ -518,13 +547,14 @@
         if (k.nodeType !== 1) continue;
         var edge = !edges || edges.indexOf(k) >= 0;
         if (st && reachCache.counted) {
-          var pos = k._posE + ',' + k._posT + ',' + k._posEE + ',' + k._posTE;
+          var pos = placeOf(k);
           edge = k._posS !== pos;
           k._posS = pos;
         }
+        if (k._es !== true) continue;
         var sib = false;
         if (r.sibItems.length && (r.whole || i >= r.from)) for (var sj = 0; sj < r.sibItems.length && !sib; sj++) sib = r.sibItems[sj].deep || keyFits(k, r.sibItems[sj].keys);
-        if ((st === 2 && edge) || sib) { dropStyle(k); eachElement(k, dropStyle); }
+        if ((st === 2 && edge) || sib) { dropStyle(k); dropUnder(k, dropStyle); }
         else if (st && edge) restyle(k);
       }
       hasReached(p.nodeType === 1 ? p.parentNode : null);
@@ -637,6 +667,8 @@
     if (reachCache.has !== 2 || computedCache.gen !== styleGen) return;
     var hk = reachCache.hasKeys, sk = hk.sibOn ? hk.sib : null, top = null, some = null, kidsOf = null;
     for (var a = el; a && a.nodeType === 1; a = a.parentNode) {
+      // (nothing under it has a style to go)
+      if (!styledUnder(a)) { if (hasKeyHit(a, hk)) restyle(a); continue; }
       if (hasKeyHit(a, hk)) top = a;
       // (`.step:has(~ .on) .line`: the compound is a sibling of what
       // changed, or of something above it, so the parent's subtree)
@@ -654,7 +686,7 @@
         else if (sub) (some || (some = [])).push({ at: a, keys: sub });
       }
     }
-    if (top) { dropStyle(top); eachElement(top, dropStyle); }
+    if (top) { dropStyle(top); dropUnder(top, dropStyle); }
     if (kidsOf) for (var ko = 0; ko < kidsOf.length; ko++) {
       var kp = kidsOf[ko];
       if (top && (top === kp || top.contains(kp))) continue;
@@ -664,20 +696,21 @@
     for (var i = 0; i < some.length; i++) {
       var at = some[i].at, keys = some[i].keys;
       if (top && (top === at || top.contains(at))) continue;
+      if (!styledUnder(at)) continue;
       // (`:root:has(.x) .excalidraw` on a page with no .excalidraw: each
       // change anywhere walked the whole page for one)
       if (!keysInDoc(keys)) continue;
       var tk = tnKeyed(at, keys);
       if (tk) {
-        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); eachElement(tk[t0], dropStyle); undrawn(tk[t0], at); }
+        for (var t0 = 0; t0 < tk.length; t0++) { dropStyle(tk[t0]); dropUnder(tk[t0], dropStyle); undrawn(tk[t0], at); }
         continue;
       }
       var st = [], ks = keySplit(keys);
       for (var c0 = at._c.length - 1; c0 >= 0; c0--) st.push(at._c[c0]);
       while (st.length) {
         var e = st.pop();
-        if (e._attrs === undefined) continue;
-        if (keyedIn(e, ks)) { dropStyle(e); eachElement(e, dropStyle); undrawn(e, at); continue; }
+        if (e._es !== true) continue;
+        if (keyedIn(e, ks)) { dropStyle(e); dropUnder(e, dropStyle); undrawn(e, at); continue; }
         for (var c1 = e._c.length - 1; c1 >= 0; c1--) st.push(e._c[c1]);
       }
     }
@@ -693,15 +726,16 @@
   // the subjects it reaches }; what of it a matches, merged
   function hasKMatch(a, km) {
     var out = null;
-    // (one look with all of km's keys first: most elements have none)
-    var all = km._all;
-    if (!all) { all = {}; for (var k0 in km) all[k0] = 1; Object.defineProperty(km, '_all', { value: all, enumerable: false }); }
-    if (!keyedBy(a, all)) return null;
-    for (var key in km) {
-      if (!keyedBy(a, oneKey(key))) continue;
-      var v = km[key];
-      if (v === true) return true;
-      out = out ? mergeKeys(out, v) : v;
+    // (by what the element has, as keyedBy: most have none of km's)
+    function see(key) { var v = km[key]; if (v === undefined || out === true) return; out = v === true ? true : out ? mergeKeys(out, v) : v; }
+    see(a.localName);
+    if (a === doc.documentElement) see(':root');
+    var at = a._attrs;
+    for (var i = 0; i < at.length; i++) {
+      var n = at[i].name;
+      see('[' + n);
+      if (n === 'id' && at[i]._v) see('#' + at[i]._v);
+      else if (n === 'class') { classSet(a); var cl = a._clsD; for (var j = 0; j < cl.length; j++) see(cl[j]); }
     }
     return out;
   }
@@ -1220,16 +1254,23 @@
   // every namespace), without getAttribute's normalising
   // el's classes as a set, split again only when the attribute changed
   // the class names in the document, as of one ancEpoch
-  var docClsCache = { d: null, set: null };
+  // (seen: the class attributes put in it, most are the same few hundred)
+  var docClsCache = { d: null, set: null, seen: null };
+  function docClsOf(x, c) {
+    var v = attrOf(x, 'class');
+    if (!v || c.seen.has(v)) return;
+    c.seen.add(v);
+    var cs = classSet(x), set = c.set;
+    for (var n in cs) if (set[n] !== true) { set[n] = true; docClsN++; }
+  }
   // (a count of the classes put in it, and of the sets made: unchanged,
   // there is no class the page did not have before)
   var docClsN = 0;
   function docClsAdd(e, deep) {
     var set = docClsCache.set;
     if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
-    function one(x) { if (attrOf(x, 'class')) { var cs = classSet(x); for (var c in cs) if (set[c] !== true) { set[c] = true; docClsN++; } } }
-    one(e);
-    if (deep) eachElement(e, one);
+    docClsOf(e, docClsCache);
+    if (deep) eachElement(e, function (x) { docClsOf(x, docClsCache); });
   }
   // keys (as keyedBy reads them) of which some element of the page can
   // have one: false when each is a class no element has
@@ -1248,16 +1289,10 @@
   // the page for each one.)
   function docClasses() {
     if (docClsCache.d === doc && docClsCache.set) return docClsCache.set;
-    var set = Object.create(null);
-    if (doc && doc.documentElement) {
-      var root = doc.documentElement;
-      var cr = classSet(root);
-      for (var c0 in cr) set[c0] = true;
-      eachElement(root, function (e) { if (attrOf(e, 'class')) { var cs = classSet(e); for (var c in cs) set[c] = true; } });
-    }
-    docClsCache = { d: doc, set: set };
+    docClsCache = { d: doc, set: Object.create(null), seen: new Set() };
+    if (doc) eachElement(doc, function (e) { docClsOf(e, docClsCache); });
     docClsN++;
-    return set;
+    return docClsCache.set;
   }
   // a class the subject of a :has() argument needs, or null
   function relClassNeed(rel) {
@@ -1331,7 +1366,7 @@
       if (it.keys === '*') { keys = '*'; break; }
       (keys || (keys = [])).indexOf(it.keys) < 0 && keys.push(it.keys);
     }
-    if (keys === '*') eachElement(el, dropStyle);
+    if (keys === '*') dropUnder(el, dropStyle);
     else if (keys) restyleUnder(el, keys);
     if (sib.length && el.parentNode) {
       var kids = el.parentNode._c, at = indexIn(el);
@@ -1341,7 +1376,8 @@
         for (var k = at + 1; k < kids.length; k++) {
           var x = kids[k];
           if (x.nodeType !== 1) continue;
-          if (si.deep) { dropStyle(x); eachElement(x, dropStyle); }
+          if (x._es !== true) { if (si.adj) break; continue; }
+          if (si.deep) { dropStyle(x); dropUnder(x, dropStyle); }
           else if (keyFits(x, si.keys)) restyle(x);
           if (si.adj) break;
         }
@@ -1356,17 +1392,16 @@
     (function walk(n) {
       for (var i = 0; i < n._c.length; i++) {
         var c = n._c[i];
-        if (c.nodeType !== 1) continue;
+        if (c._es !== true) continue;
         var fit = false;
         for (var k = 0; k < keys.length && !fit; k++) fit = keyFits(c, keys[k]);
         if (fit) {
-          var kept = map[c.__id] ? restyle(c) : (dropStyle(c), eachElement(c, dropStyle), false);
+          if (map[c.__id]) restyle(c); else { dropStyle(c); dropUnder(c, dropStyle); }
           // (what is between el and c renders again: its kept render holds c's)
           for (var p = c.parentNode; p && p !== el; p = p.parentNode) p._rj = null;
-          // (one that fits under c: when c's change left what is under it)
-          if (kept) walk(c);
-          continue;
         }
+        // (one that fits under c too: c's change left the styles there, or
+        // the rules they matched, inheritDown)
         walk(c);
       }
     })(el);
@@ -2198,6 +2233,8 @@
       var root = this, all = t === '*', want = String(t).toLowerCase();
       return liveCollection(function () {
         var out = [];
+        var l = root === doc && !all && t === want && /^[a-z][a-z0-9-]*$/.test(want) ? tnKeyed(doc, oneKey(want), 'a') : null;
+        if (l) return l;
         eachElement(root, function (e) { if (all || e.localName === want || e._qname === t) out.push(e); });
         return out;
       });
@@ -2207,7 +2244,8 @@
       return liveCollection(function () {
         var out = [];
         if (!want.length) return out;
-        eachElement(root, function (e) {
+        eachKeyed(root, oneKey('.' + want[0]), function (e) {
+          if (want.length === 1) { out.push(e); return; }
           var have = (e.getAttribute('class') || '').split(/\s+/);
           for (var i = 0; i < want.length; i++) if (have.indexOf(want[i]) < 0) return;
           out.push(e);
@@ -2239,6 +2277,15 @@
     for (var i = 0; i < names.length; i++) Object.defineProperty(cls.prototype, names[i], Object.getOwnPropertyDescriptor(obj, names[i]));
   }
 
+  // fn for the elements under root with one of keys (keyedIn: a tag in
+  // lower case, #id, .class, [attribute), in tree order: of the document the
+  // host finds them, in its tree
+  function eachKeyed(root, keys, fn) {
+    var l = root === doc ? tnKeyed(doc, keys, 'a') : null;
+    if (l) { for (var i = 0; i < l.length; i++) fn(l[i]); return; }
+    var ks = keySplit(keys);
+    eachElement(root, function (e) { if (keyedIn(e, ks)) fn(e); });
+  }
   function eachElement(root, fn) {
     var stack = [];
     for (var i = root._c.length - 1; i >= 0; i--) stack.push(root._c[i]);
@@ -3051,16 +3098,18 @@
     }
     setAttributeNode(a) { this.setAttribute(a.name, a.value); return null; }
     _attrChanged(n, old, v) {
+      // (el.style has the new text before anything is styled: an element
+      // with a styled one in it kept its old inline style when the attribute
+      // was removed. The attribute stays as it was written)
+      if (n === 'style' && !this._styleSync && this._style) {
+        var d = this._style;
+        d._owner = null; d.cssText = v || ''; d._owner = this;
+      }
       // (the value it had: no selector or inline style changes, nothing is
       // styled or drawn again. AG Grid sets the same style text on its
       // root at every resize; each one restyled the whole grid)
       if (old !== v) attrChanged(this, n, old, v);
       if (VALIDATION_ATTRS[n] && /^(input|select|textarea|button|option)$/.test(this.localName)) validityChanged(this.localName === 'option' ? this.parentNode : this);
-      if (n === 'style' && !this._styleSync && this._style) {
-        this._styleSync = true;
-        this._style.cssText = v || '';
-        this._styleSync = false;
-      }
       if (this._attrHook) this._attrHook(n, old, v);
       queueMutation(this, 'attributes', { attributeName: n, oldValue: old });
     }
@@ -4847,7 +4896,7 @@
     getElementById(id) {
       return elementById(this, id);
     }
-    getElementsByName(n) { var out = []; eachElement(this, function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
+    getElementsByName(n) { var out = []; eachKeyed(this, oneKey('[name'), function (e) { if (e.getAttribute('name') === n) out.push(e); }); return NodeList(out); }
     elementFromPoint(x, y) { var e = hitTest(x, y); return shadowCount && e ? retarget(e, this) : e; }
     caretRangeFromPoint(x, y) {
       var e = hitTest(x, y);
@@ -7871,7 +7920,8 @@
   }
   // the topmost elements under root with one of keys (keyedIn), null when
   // it is for webapi.js to find them
-  function tnKeyed(root, keys) {
+  // (how 'a': all of them, in tree order)
+  function tnKeyed(root, keys, how) {
     if (!tnOn || !tnS || (root !== doc && root._tn !== tnS)) return null;
     var sels = '';
     for (var k in keys) {
@@ -7880,7 +7930,7 @@
       if (c === ':' || /[\u0000\u0001]/.test(k)) return null;
       sels += '\u00011\u0001-\u00011\u0001' + (c === '#' ? ['i', v, '', '', '', ''] : c === '.' ? ['c', v, '', '', '', ''] : c === '[' ? ['a', '', v, '', '', ''] : ['t', k, k, '', '', '']).join('\u0001');
     }
-    return sels ? tnAsk(root, sels, 't') : null;
+    return sels ? tnAsk(root, sels, how || 't') : null;
   }
   // (__webdom.nodesCheck: each search of the host's done here as well)
   function tnCompare(got, root, need, scope, firstOnly) {
@@ -8922,8 +8972,7 @@
     if (!any || computedCache.gen !== styleGen) return;
     textStamp++;
     var hit = [];
-    var ks = keySplit(keys);
-    eachElement(doc, function (e) { if (keyedIn(e, ks)) hit.push(e); });
+    eachKeyed(doc, keys, function (e) { hit.push(e); });
     for (var i = 0; i < hit.length; i++) {
       var e = hit[i];
       rxSaw(e);
@@ -9027,10 +9076,11 @@
     return null;
   }
   // the <link rel=stylesheet>s with this href, shadow trees' too
+  function eachLink(root, fn) { eachKeyed(root, oneKey('link'), fn); }
   function linksTo(href) {
     var out = [];
     (function walk(root) {
-      eachElement(root, function (e) {
+      (shadowCount ? eachElement : eachLink)(root, function (e) {
         if (e.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.href === href) out.push(e);
         if (e._sr) walk(e._sr);
       });
@@ -9048,9 +9098,10 @@
     }
     return sheetsCache.list.concat(d.adoptedStyleSheets || []);
   }
+  var SHEET_TAGS = { style: 1, link: 1 };
   function styleSheetsOf(d) {
     var out = [];
-    eachElement(d, function (e) {
+    eachKeyed(d, SHEET_TAGS, function (e) {
       if (e.localName === 'style' && e.namespaceURI === HTML_NS) out.push(sheetOfStyle(e));
       else if (e.localName === 'link') linkSheetsOf(e, out);
     });
@@ -11573,7 +11624,8 @@
     // (an animation frame: the style without the animations kept, animRestyle)
     var ab = el._ab, keep = el._abKeep;
     el._abKeep = false;
-    if (keep && ab && ab.gen === styleGen && ab.parent === parent) c = copyStyle(ab.base);
+    var hm0 = el._hm && el._hm.gen === styleGen ? el._hm : null, again = keep && ab && ab.gen === styleGen && ab.parent === parent;
+    if (again) c = copyStyle(ab.base);
     else c = (el._pc ? patchedStyle(el, parent) : null) || (rxOn ? rxStyleOf(el, parent) : null) || computeStyle(el, parent);
     el._pc = null;
     // (a new style without animations: the transitions it starts)
@@ -11598,6 +11650,8 @@
     if (!cssAnim && el._anims) el._anims = null;
     if (el._ab || el._anims || el._tr) rxSaw(el);
     computedCache.map[el.__id] = c;
+    // (matched again, not from the rules it had)
+    if (!again && (hm0 === null || el._hm !== hm0)) styledAt(el);
     el._ocs = null;
     el._trOut = c;
     // (styled: its ancestors are noted with it, so one never styled has
@@ -11605,7 +11659,7 @@
     if (!el._es) styledNow(el);
     if (c.display === 'table-cell') { var cb = columnBackground(el, c); if (cb) { c = cb; computedCache.map[el.__id] = c; } }
     // (what is under it was styled from the style before)
-    if (moved && el._c.length && !sameBelow(el, moved, c)) eachElement(el, dropStyle);
+    if (moved && el._c.length && !sameBelow(el, moved, c)) dropUnder(el, dropStyle);
     return c;
   }
   function noBg(cs) { var v = cs['background-color']; return !v || v === 'transparent' || /^rgba\(\s*0,\s*0,\s*0,\s*0\s*\)$/.test(v); }
@@ -16139,7 +16193,7 @@
   var namedIds = {};
   function exposeIds() {
     if (!doc) return;
-    eachElement(doc, function (e) {
+    eachKeyed(doc, oneKey('[id'), function (e) {
       var id = e.id;
       if (!id || namedIds[id] || !/^[A-Za-z_$][\w$]*$/.test(id) || id in G) return;
       namedIds[id] = true;
@@ -16164,7 +16218,7 @@
     var out = [];
     if (!doc) return '[]';
     exposeIds();
-    eachElement(doc, function (e) {
+    eachKeyed(doc, oneKey('script'), function (e) {
       if (e.localName !== 'script' || e.namespaceURI !== HTML_NS) return;
       var type = e.getAttribute('type');
       if (type && !/^(text\/javascript|application\/javascript|module)$/i.test(type)) return;
@@ -16638,7 +16692,7 @@
       this.encoding = dec.encoding;
     }
   }
-  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/', B64_N = null;
   function btoa(s) {
     s = String(s);
     var out = '';
@@ -16654,13 +16708,17 @@
     s = String(s).replace(/[\t\n\f\r ]/g, '');
     if (s.length % 4 === 0) s = s.replace(/==?$/, '');
     if (s.length % 4 === 1 || /[^A-Za-z0-9+\/]/.test(s)) throw DOMException("Failed to execute 'atob' on 'Window': The string to be decoded is not correctly encoded.", 'InvalidCharacterError');
-    var out = '', bits = 0, acc = 0;
-    for (var i = 0; i < s.length; i++) {
-      acc = (acc << 6) | B64.indexOf(s.charAt(i));
-      bits += 6;
-      if (bits >= 8) { bits -= 8; out += String.fromCharCode((acc >> bits) & 255); }
+    if (!B64_N) { B64_N = []; for (var c = 0; c < 128; c++) B64_N.push(B64.indexOf(String.fromCharCode(c))); }
+    var out = [], t = B64_N, n = s.length, whole = n - n % 4, i = 0, v;
+    for (; i < whole; i += 4) {
+      v = (t[s.charCodeAt(i)] << 18) | (t[s.charCodeAt(i + 1)] << 12) | (t[s.charCodeAt(i + 2)] << 6) | t[s.charCodeAt(i + 3)];
+      out.push(String.fromCharCode(v >> 16, (v >> 8) & 255, v & 255));
     }
-    return out;
+    if (n - whole > 1) {
+      v = (t[s.charCodeAt(i)] << 12) | (t[s.charCodeAt(i + 1)] << 6) | (n - whole === 3 ? t[s.charCodeAt(i + 2)] : 0);
+      out.push(String.fromCharCode(v >> 10) + (n - whole === 3 ? String.fromCharCode((v >> 2) & 255) : ''));
+    }
+    return out.join('');
   }
 
   // ---- blobs, files, abort -------------------------------------------------

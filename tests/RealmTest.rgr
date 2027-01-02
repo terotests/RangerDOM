@@ -442,6 +442,13 @@ class RealmTest {
         def got (r.eval((this.file("tests/hasreach.js"))))
         this.check(("a :has() above the subject reaches only what it can (" + got + ")") (got == "true,true,rgb(0, 0, 255),rgb(0, 0, 255),true,rgb(1, 2, 3),true,rgba(0, 0, 0, 0),true,3px,true,0px,true,rgb(9, 0, 0),true,rgb(7, 0, 0),true"))
     }
+    fn partStyle:void () {
+        def r:DomRealm (this.realm("<html><head></head><body></body></html>"))
+        r.runScripts()
+        def src (this.file("tests/partstyle.js"))
+        def got (r.eval((src + "(11, 24)")))
+        this.check(("random changes on a page styled in part leave no old style (" + got + ")") ((indexOf got "seed") < 0 && ((indexOf got "ok ") == 0)))
+    }
     fn streams:void () {
         def r:DomRealm (this.realm("<html><body></body></html>"))
         r.runScripts()
@@ -523,6 +530,7 @@ class RealmTest {
         this.focus()
         this.a11y()
         this.hasReach()
+        this.partStyle()
         this.streams()
         this.lazyStyle()
         this.gridTrackCalc()
