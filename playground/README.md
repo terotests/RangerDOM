@@ -42,6 +42,24 @@ URL parameters: `?case=<name>`, `&auto=1` (run every step at once;
 `&engine=wasm|js`, `&budget=ms` (once a RangerDOM step took longer, the case's later steps run
 in the browser only; default 5000, 0 for none).
 
+What is timed (`web/meter.js`), alike in both panes:
+
+- work: how long the main thread was busy with the step: the page's scripts,
+  style, layout and painting. Waits for the display, for the page's timers
+  and for files are not in it. The speed chart and `&budget` use this.
+- shown: from the step's start until the frame with its result was made,
+  waits included. It depends on when the display's next frame comes, so it
+  says how a step feels, not what it costs.
+
+Not in either: the raster and GPU threads, the case's probe, the picture
+check, and what the page does after the step's frame (a transition running
+on). RangerDOM's own start (fetching and compiling the WebAssembly module)
+is not in "load + setup", and its scripts come precompiled (`.unit`), as
+from a browser's code cache. A step timed by animation (0.4 s of a tween)
+has as many frames as each side manages: see the frames column beside its
+work. `node bench/check-meter.mjs` compares the browser's work with
+Chromium's own count of its main thread.
+
 Timings: the WebAssembly engine is the cargo build of CEr, EVG and the view;
 `?engine=js` runs the JavaScript build (several times slower). The
 WebAssembly build measures text with EVG's own metrics, the JavaScript one
