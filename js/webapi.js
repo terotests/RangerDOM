@@ -8663,7 +8663,7 @@
   var sheetQuiet = 0;
   // A <style> came into the page, went, or got a new text: when every rule
   // of its sheet, before and after, is a plain style rule (no at-rule but
-  // @media, no pseudo-element) whose subject has a key (a tag, an id, a
+  // @media, @supports and @font-face, no pseudo-element) whose subject has a key (a tag, an id, a
   // class, an attribute), only the elements with one of those keys can
   // match one, so only they are styled again (and what is under them when
   // their style changed in what it hands down, restyle); else the whole
@@ -8709,6 +8709,11 @@
       var r = rules[i];
       if (r.type === 1) continue;
       if (r.type === 4 && !r._layer && plainRules(r.cssRules)) continue;
+      // (an @supports holds the rules it lets through; an @font-face is the
+      // host's, no style is computed from it. yle.fi's consent dialog adds
+      // seven sheets, one with each: the whole page was styled for them)
+      if (r.type === 12 && (!r._ok || plainRules(r.cssRules))) continue;
+      if (r.type === 5) continue;
       return false;
     }
     return true;
@@ -16214,10 +16219,13 @@
 
   // ---- text encoding, base64 -----------------------------------------------
 
+  var utf8Enc = typeof __utf8Encode === 'function' ? __utf8Encode : null, utf8Dec = typeof __utf8Decode === 'function' ? __utf8Decode : null;
   class TextEncoder {
     get encoding() { return 'utf-8'; }
     encode(s) {
       s = s === undefined ? '' : String(s);
+      // (the engine's own, where it has one: CEr)
+      if (utf8Enc) return utf8Enc(s);
       // (ASCII up to the first other character straight into the array's
       // own memory: pushing each byte to a list and copying that took 1.3 s
       // of reui.io's 1.5 MB RSC payload)
@@ -16259,6 +16267,7 @@
         if (b.length & 1) { if (this.fatal) throw new TypeError('The encoded data was not valid for encoding ' + this.encoding); parts.push('�'); }
         return parts.join('');
       }
+      if (utf8Dec && (this._enc === 'utf-8' || this._enc === 'utf8')) { var own = utf8Dec(b, this.fatal, this.ignoreBOM); if (own !== undefined) return own; }
       // (code units gathered and turned into text 4096 at a time: one
       // fromCodePoint and += per character took 23 s of reui.io's 1.5 MB
       // RSC payload on CEr)
