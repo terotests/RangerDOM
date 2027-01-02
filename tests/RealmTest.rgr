@@ -201,6 +201,63 @@ class RealmTest {
         this.check(("endless animations of boxes alike, __endless (" + got + ")") (got == "true,rgb(50, 0, 0),rgb(0, 100, 0),true,rgb(25, 0, 0),rgb(0, 50, 0),true,false,true,false,true"))
     }
 
+    ; A page's script run, and settled as a headless host does it; `expr` of it.
+    fn settledPage:string (name:string expr:string) {
+        def r:DomRealm (this.realm("<html><body><p id=o></p></body></html>"))
+        r.runScripts()
+        r.exec((this.file("tests/settle.js")))
+        r.exec(("(0, eval)(settleCases." + name + ")"))
+        def rounds:int 0
+        while (((r.settle(500.0)) == false) && (rounds < 100)) {
+            rounds = (rounds + 1)
+        }
+        this.check(("settle: " + name + " is done") (rounds < 100))
+        return (r.eval(expr))
+    }
+
+    ; settle: the page's timers without the wait (webapi.js __calm)
+    fn settling:void () {
+        def text:string "document.getElementById('o').textContent"
+        this.check("settle: a chain of timers runs to its end" ((this.settledPage("chain" text)) == "5"))
+        this.check("settle: a far timer is not waited for" ((this.settledPage("far" text)) == ""))
+        def clock:string (this.settledPage("clock" text))
+        this.check(("settle: Date goes with the timers (" + clock + ")") (clock == "ok"))
+        def n:string (this.settledPage("ticker" "window.n > 15 && window.n < 35 ? 'ok' : String(window.n)"))
+        this.check(("settle: an endless ticker ends the wait (" + n + ")") (n == "ok"))
+        def p:string (this.settledPage("poll" "window.n < 15 ? 'ok' : String(window.n)"))
+        this.check(("settle: writing the same is no change (" + p + ")") (p == "ok"))
+        def l:string (this.settledPage("list" "String(document.getElementById('o').childNodes.length)"))
+        this.check(("settle: a list that fills up is waited for (" + l + ")") (l == "30"))
+        this.settledPage("spin" "''")
+        ; a fetch: the host goes on before the page is done
+        def r:DomRealm (this.realm("<html><body></body></html>"))
+        r.runScripts()
+        r.settle(500.0)
+        r.exec("setTimeout(function () { fetch('/a').then(function (x) { return x.text(); }).then(function (t) { document.body.textContent = t; }); }, 300)")
+        this.check("settle: a fetch stops it" ((r.settle(500.0)) == false))
+        this.check("settle: the fetch is asked for" ((indexOf (r.messages()) "fetch") >= 0))
+        ; an animation that ends is run to its end, an endless one is not
+        def a:DomRealm (this.realm("<html><head><style>@keyframes k{from{opacity:0.2}to{opacity:1}} #e{animation:k 1s infinite} #f{animation:k 1s forwards}</style></head><body><p id=e></p></body></html>"))
+        a.runScripts()
+        a.exec("__render()")
+        this.check("settle: an endless animation is as done as it gets" (a.settle(500.0)))
+        a.exec("document.body.insertAdjacentHTML('beforeend', '<p id=f></p>'); __render()")
+        this.check("settle: an animation that ends is not done at once" ((a.settled(500.0)) == false))
+        def rounds:int 0
+        ; (as a host goes: a step, its render, and asked again after it)
+        def done:boolean false
+        while ((done == false) && (rounds < 20)) {
+            done = (a.settle(500.0))
+            a.exec("__render()")
+            if done {
+                done = (a.settled(500.0))
+            }
+            rounds = (rounds + 1)
+        }
+        def op:string (a.eval("getComputedStyle(document.getElementById('f')).opacity"))
+        this.check(("settle: it is at its end (" + op + ")") (op == "1"))
+    }
+
     ; Keyframes that name one end or the middle only (Tailwind's spin and
     ; pulse) go from and to the style's own value, its initial one when it
     ; sets none; and a page that puts its own JSON.stringify in place (as
@@ -435,6 +492,7 @@ class RealmTest {
         this.errors()
         this.promisePolyfill()
         this.endlessAnimations()
+        this.settling()
         this.partKeyframes()
         this.parser()
         this.shadow()
