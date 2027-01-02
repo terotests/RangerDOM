@@ -941,17 +941,23 @@ impl DomStyle {
             }
             return self.valid.borrow_mut().serialize(f[0], &vals);
         }
-        // (Q name U+0001 em U+0001 rem U+0001 value: the value as
+        // (Q name U+0001 em U+0001 rem U+0001 ex U+0001 ch U+0001 vw U+0001 vh
+        // U+0001 value (ex and ch 0 when not known; vw and vh 1% of the
+        // viewport): the value as
         // getComputedStyle gives it, CssValid.computed_text)
         if request.starts_with("\u{1}S\u{1}Q\u{1}") {
             let f: Vec<&str> = request[5..].split('\u{1}').collect();
-            if f.len() < 4 {
+            if f.len() < 8 {
                 return String::new();
             }
             let em = f[1].parse::<f64>().unwrap_or(16.0);
             let rem = f[2].parse::<f64>().unwrap_or(16.0);
-            let value = f[3..].join("\u{1}");
-            return self.valid.borrow_mut().computed_text(f[0], &value, em, rem);
+            let ex = f[3].parse::<f64>().unwrap_or(0.0);
+            let ch = f[4].parse::<f64>().unwrap_or(0.0);
+            let vw = f[5].parse::<f64>().unwrap_or(0.0);
+            let vh = f[6].parse::<f64>().unwrap_or(0.0);
+            let value = f[7..].join("\u{1}");
+            return self.valid.borrow_mut().computed_text(f[0], &value, em, rem, ex, ch, vw, vh);
         }
         // (M name U+0001 t U+0001 a U+0001 b: the value t of the way from
         // a to b when their units differ, CssValid.mix_text; "" when not)

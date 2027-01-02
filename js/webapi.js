@@ -12944,18 +12944,21 @@
   function easingText(v) { return v.indexOf('step-') < 0 ? v : v.replace(/\bstep-start\b/g, 'steps(1, start)').replace(/\bstep-end\b/g, 'steps(1)'); }
   // a computed value's text as getComputedStyle gives it: lengths in
   // px, calc() added up, keywords in lower case (CssValid.computed_text)
-  var CT_RE = /\d(cm|mm|q|in|pt|pc|r?em)\b|calc\(|[A-Z]/i, CT_UP = /[A-Z]/;
+  var CT_RE = /\d(cm|mm|q|in|pt|pc|r?em|ex|ch|vw|vh|vmin|vmax)\b|calc\(|[A-Z]|(sin|cos|tan|atan2|sqrt|exp|pow|abs|sign|hypot)\(/i, CT_UP = /[A-Z]/;
   function computedText(n, v, d) {
     if (typeof v !== 'string') return v;
     if (n.slice(-16) === '-timing-function') v = easingText(v);
     if (!validOn || n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45 || n === 'font-size' || n === 'font' || !CT_RE.test(v)) return v;
-    if (!/\d(cm|mm|q|in|pt|pc|r?em)\b|calc\(/i.test(v) && !CT_UP.test(v)) return v;
-    var em = 16, rem = 16;
+    if (!/\d(cm|mm|q|in|pt|pc|r?em|ex|ch|vw|vh|vmin|vmax)\b|calc\(|(sin|cos|tan|atan2|sqrt|exp|pow|abs|sign|hypot)\(/i.test(v) && !CT_UP.test(v)) return v;
+    var em = 16, rem = 16, ex = 0, ch = 0;
     try {
       var c = d && d._c, fs = c && c['font-size'];
       if (fs) em = parseFloat(fs) || 16;
+      // (ex and ch only where the font's sizes are known: Ahem, the tests'
+      // font, 0.8em and 1em)
+      if (c && /\bahem\b/i.test(c['font-family'] || '')) { ex = em * 0.8; ch = em; }
       if (/rem\b/i.test(v)) { var root = document.documentElement, rc = root && root.isConnected ? computedOf(root) : null; if (rc && rc['font-size']) rem = parseFloat(rc['font-size']) || 16; }
-      var k = n + '\u0001' + em + '\u0001' + rem + '\u0001' + v, r = ctMemo[k];
+      var k = n + '\u0001' + em + '\u0001' + rem + '\u0001' + ex + '\u0001' + ch + '\u0001' + viewport.w / 100 + '\u0001' + viewport.h / 100 + '\u0001' + v, r = ctMemo[k];
       if (r !== undefined) return r;
       r = __hostSync('\u0001S\u0001Q\u0001' + k);
       if (ctMemoN >= 4096) { ctMemo = Object.create(null); ctMemoN = 0; }
