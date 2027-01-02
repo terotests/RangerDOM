@@ -52,7 +52,6 @@
 
   var HTML_NS = 'http://www.w3.org/1999/xhtml';
   var SVG_NS = 'http://www.w3.org/2000/svg';
-  var nextNodeId = 1;
   // bumped by every change to what the page shows (render, childNodes)
   var generation = 1;
   // bumped by every change that can change a computed style: not by a
@@ -276,7 +275,7 @@
     if (!kids || shadowNear(el)) { dropUnder(el, dropStyle); return; }
     for (var i = 0; i < kids.length; i++) {
       var c = kids[i];
-      if (c._attrs === undefined) continue;
+      if (c.nodeType !== 1) continue;
       var cc = oldStyle(c), pc = c._pc;
       if (!cc || pc || c._ab) { dropStyle(c); dropUnder(c, dropStyle); continue; }
       dropComputed(c);
@@ -449,7 +448,7 @@
     // what the change does to p's other children is found once for all the
     // changes to p before the next style is read (flushTree): a loop that
     // puts in or takes out 1 000 rows went through all the rows each time
-    var kids = p._c, i = c ? indexIn(c) : at;
+    var kids = p._c, i = c ? c._at : at;
     var r = treePending.get(p);
     if (!r) { r = { p: p, from: i, touched: [], sibItems: [], whole: false }; treePending.set(p, r); }
     if (i < r.from) r.from = i;
@@ -489,8 +488,8 @@
   var sibMemo = { sl: null, map: new Map(), n: 0 };
   function sibHits(el, sl) {
     if (sibMemo.sl !== sl || sibMemo.n > 5000) sibMemo = { sl: sl, map: new Map(), n: 0 };
-    var key = el.namespaceURI === HTML_NS ? el.localName : el.namespaceURI + ' ' + el.localName, at = el._attrs;
-    for (var a = 0; a < at.length; a++) key += '\u0001' + at[a].name + '\u0002' + (at[a].name === 'class' || at[a].name === 'id' || sibAttrs(sl)[at[a].name.toLowerCase()] ? at[a].value : '');
+    var key = el.namespaceURI === HTML_NS ? el.localName : el.namespaceURI + ' ' + el.localName, at = NT.pairs(el);
+    for (var a = 0; a < at.length; a += 2) key += '\u0001' + at[a] + '\u0002' + (at[a] === 'class' || at[a] === 'id' || sibAttrs(sl)[at[a].toLowerCase()] ? at[a + 1] : '');
     var hit = sibMemo.map.get(key);
     if (hit) return hit;
     hit = [];
@@ -730,11 +729,11 @@
     function see(key) { var v = km[key]; if (v === undefined || out === true) return; out = v === true ? true : out ? mergeKeys(out, v) : v; }
     see(a.localName);
     if (a === doc.documentElement) see(':root');
-    var at = a._attrs;
-    for (var i = 0; i < at.length; i++) {
-      var n = at[i].name;
+    var at = NT.pairs(a);
+    for (var i = 0; i < at.length; i += 2) {
+      var n = at[i];
       see('[' + n);
-      if (n === 'id' && at[i]._v) see('#' + at[i]._v);
+      if (n === 'id' && at[i + 1]) see('#' + at[i + 1]);
       else if (n === 'class') { classSet(a); var cl = a._clsD; for (var j = 0; j < cl.length; j++) see(cl[j]); }
     }
     return out;
@@ -1314,9 +1313,7 @@
     return el._clsSet;
   }
   function attrOf(el, n) {
-    var a = el._attrs;
-    for (var i = 0; i < a.length; i++) if (a[i].name === n) return a[i]._v;
-    return null;
+    return NT.attr(el, n);
   }
   function keyFits(el, key) {
     if (key === '*') return true;
@@ -1369,7 +1366,7 @@
     if (keys === '*') dropUnder(el, dropStyle);
     else if (keys) restyleUnder(el, keys);
     if (sib.length && el.parentNode) {
-      var kids = el.parentNode._c, at = indexIn(el);
+      var kids = el.parentNode._c, at = el._at;
       for (var s = 0; s < sib.length; s++) {
         var si = sib[s];
         if (si.comp && !matchCompound(el, si.comp, null)) continue;
@@ -1425,7 +1422,7 @@
   // (__scrollBars: the thumbs the host draws over the page)
   var barEls = [];
   function barShow(n) {
-    if (!n || n._attrs === undefined) return;
+    if (!n || n.nodeType !== 1) return;
     n._sAt = Date.now();
     if (barEls.indexOf(n) < 0) barEls.push(n);
   }
@@ -1462,10 +1459,10 @@
     for (; n; n = n.parentNode) n._rv = textStamp;
   }
   function emptyEl(n) {
-    for (var e = 0; e < n._c.length; e++) { var c = n._c[e]; if (c.nodeType === 1 || ((c.nodeType === 3 || c.nodeType === 4) && c._data.length)) return false; }
+    for (var c = n.firstChild; c; c = c.nextSibling) if (c.nodeType === 1 || ((c.nodeType === 3 || c.nodeType === 4) && c._data.length)) return false;
     return true;
   }
-  function isText(c) { return c.nodeType === 3 || c.nodeType === 4 || c.nodeType === 8; }
+  function isText(c) { var t = c.nodeType; return t === 3 || t === 4 || t === 8; }
 
   // ---- DOMException --------------------------------------------------------
 
@@ -1659,7 +1656,6 @@
   }
 
   class EventTarget {
-    constructor() { this._ls = null; }
     addEventListener(type, fn, opts) {
       if (!fn) return;
       var capture = typeof opts === 'boolean' ? opts : !!(opts && opts.capture);
@@ -1893,52 +1889,168 @@
 
   // ---- nodes ---------------------------------------------------------------
 
+  // (fields an object has only once they are something: it is made with
+  // none of its own)
+  function unset(proto, fields) { for (var k in fields) Object.defineProperty(proto, k, { value: fields[k], writable: true, enumerable: false, configurable: true }); }
+  unset(EventTarget.prototype, { _ls: null });
+
+  function listItem(i) { return this[i] === undefined ? null : this[i]; }
   function NodeList(arr) {
     var l = arr || [];
-    l.item = function (i) { return this[i] === undefined ? null : this[i]; };
+    l.item = listItem;
     return l;
   }
 
+  // ---- the nodes' table ------------------------------------------------------
+  // The tree is the engine's (CEr, dom.rs: `__dom`): links, names,
+  // attributes and texts, in Rust. A node's object is made when something
+  // here or in the page asks for the node: `firstChild` and the others are
+  // the engine's getters, and the calls of NT change the tree. Nothing else
+  // here writes a link, a name, an attribute or a text. An engine without
+  // it (Node, a browser) gets the same calls in JS, on the objects.
+  var NT = typeof G.__dom === 'object' && G.__dom ? G.__dom : nodeTable();
+  function nodeTable() {
+    var T = {}, maps = [], ids = 1, tags = Object.create(null), none = NodeList([]);
+    function tagOf(q, ns) {
+      var k = ns + ' ' + q, t = tags[k];
+      if (!t) { var c = q.indexOf(':'); t = tags[k] = { q: q, l: c > 0 ? q.slice(c + 1) : q, p: c > 0 ? q.slice(0, c) : null, up: ns === HTML_NS ? q.toUpperCase() : q, ns: ns, bits: 0 }; }
+      return t;
+    }
+    function at(n) {
+      var k = n.__p.__k, i = n.__i;
+      if (k[i] === n) return i;
+      if (k[k.length - 1] === n) return (n.__i = k.length - 1);
+      for (i = 0; i < k.length; i++) k[i].__i = i;
+      return n.__i;
+    }
+    function side(n, d) { var p = n.__p; if (!p) return null; return p.__k[at(n) + d] || null; }
+    function el(n, d) { while (n && n.__kind !== 1) n = side(n, d); return n || null; }
+    function past(n, root) { for (; n && n !== root; n = n.__p) { var s = side(n, 1); if (s) return s; } return null; }
+    function after(n, root) { return n.__k && n.__k.length ? n.__k[0] : past(n, root); }
+    function tag(k) { return function () { return this.__t ? this.__t[k] : undefined; }; }
+    T.gParent = function () { return this.__p === undefined ? undefined : this.__p; };
+    T.gKids = function () { return this.__k || (this.__kind ? none : undefined); };
+    T.gLiveKids = function () { return this.__k || (this.__kind ? (this.__k = NodeList([])) : undefined); };
+    T.gFirst = function () { return (this.__k && this.__k[0]) || null; };
+    T.gLast = function () { return (this.__k && this.__k[this.__k.length - 1]) || null; };
+    T.gNext = function () { return side(this, 1); };
+    T.gPrev = function () { return side(this, -1); };
+    T.gParentEl = function () { var p = this.__p; return p && p.__kind === 1 ? p : null; };
+    T.gKind = function () { return this.__kind; };
+    T.gId = function () { return this.__n; };
+    T.gDoc = function () { return this.__d || null; };
+    T.gData = function () { return this.__data; };
+    T.gLocal = tag('l'); T.gQname = tag('q'); T.gNs = tag('ns'); T.gPrefix = tag('p'); T.gTag = tag('up');
+    T.gConnected = function () { for (var n = this; n;) { if (n.__p) n = n.__p; else if (n.__kind === 9) return true; else n = n.__kind === 11 ? n.__h : null; } return false; };
+    T.gFirstEl = function () { return el(this.__k && this.__k[0], 1); };
+    T.gLastEl = function () { return el(this.__k && this.__k[this.__k.length - 1], -1); };
+    T.gNextEl = function () { return el(side(this, 1), 1); };
+    T.gPrevEl = function () { return el(side(this, -1), -1); };
+    T.gElCount = function () { var c = 0, k = this.__k || none; for (var i = 0; i < k.length; i++) if (k[i].__kind === 1) c++; return c; };
+    T.gText = function () { var o = ''; for (var n = after(this, this); n; n = after(n, this)) if (n.__kind === 3 || n.__kind === 4) o += n.__data; return o; };
+    T.gAttrs = function () { return this.__a ? this.__a.length / 2 : 0; };
+    T.gTold = function () { return this.__told || 0; };
+    T.gVersion = function () { return this.__v || 0; };
+    T.gCount = function () { return this.__k ? this.__k.length : 0; };
+    T.gIndex = function () { return this.__p ? at(this) : -1; };
+    var byId = new Map();
+    function hide(o, f) { for (var k in f) Object.defineProperty(o, k, { value: f[k], writable: true, enumerable: false }); }
+    T.make = function (o, kind, d, a, ns) {
+      hide(o, { __kind: kind, __n: ids++, __p: null, __k: null, __i: 0, __d: d || null, __v: 0, __told: 0 });
+      if (kind === 1) hide(o, { __t: tagOf(a, ns), __a: [] }); else hide(o, { __data: a === null ? undefined : a });
+    };
+    T.init = function () {};
+    T.insert = function (p, c, ref) {
+      if (c.__p) return;
+      var k = p.__k || (p.__k = NodeList([])), i = ref ? at(ref) : k.length;
+      if (ref) k.splice(i, 0, c); else k.push(c);
+      c.__i = i; c.__p = p; p.__v++;
+    };
+    T.remove = function (c) { var p = c.__p; if (!p) return; p.__k.splice(at(c), 1); p.__v++; c.__p = null; };
+    T.move = function (f, p, ref) { while (f.__k && f.__k.length) { var c = f.__k[0]; T.remove(c); T.insert(p, c, ref); } };
+    T.contains = function (a, b) { for (; b; b = b.__p) if (b === a) return true; return false; };
+    T.root = function (n) { while (n.__p) n = n.__p; return n; };
+    function find(n, name) { var a = n.__a; if (a) for (var i = 0; i < a.length; i += 2) if (a[i] === name) return i; return -1; }
+    T.attr = function (n, name) { var i = find(n, name); return i < 0 ? null : n.__a[i + 1]; };
+    T.has = function (n, name) { return find(n, name) >= 0; };
+    T.setAttr = function (n, name, v) { var i = find(n, name); if (i < 0) { n.__a.push(name, v); return null; } var o = n.__a[i + 1]; n.__a[i + 1] = v; return o; };
+    T.delAttr = function (n, name) { var i = find(n, name); if (i < 0) return null; var o = n.__a[i + 1]; n.__a.splice(i, 2); return o; };
+    T.attrName = function (n, i) { return n.__a[i * 2]; };
+    T.attrValue = function (n, i) { return n.__a[i * 2 + 1]; };
+    T.pairs = function (n) { return n.__a ? n.__a.slice() : []; };
+    T.setData = function (n, v) { n.__data = v; };
+    T.setDoc = function (n, d) { for (var k = n; k; k = after(k, n)) k.__d = d; };
+    T.after = function (n, root) { return after(n, root); };
+    T.afterEl = function (n, root) { n = after(n, root); while (n && n.__kind !== 1) n = past(n, root); return n; };
+    T.hooks = function (n, bits) { var o = null; for (var k = n; k; k = after(k, n)) if (k.__kind === 1 && (k.__t.bits & bits)) (o || (o = [])).push(k); return o; };
+    T.elements = function (n, name) { var o = []; for (var k = after(n, n); k; k = after(k, n)) if (k.__kind === 1 && (!name || k.__t.l === name)) o.push(k); return o; };
+    // the elements under n that have one of f's [tag, id, class, attribute]…
+    // (null: any): what a selector's subject has before it is matched
+    T.select = function (n, f) {
+      return T.elements(n).filter(function (e) {
+        for (var i = 0; i < f.length; i += 4) {
+          var v, t = f[i], html = e.__t.ns === HTML_NS;
+          if (t !== null && e.__t.l !== t && (html || e.__t.l.toLowerCase() !== t)) continue;
+          if (f[i + 1] !== null && T.attr(e, 'id') !== f[i + 1]) continue;
+          if (f[i + 2] !== null && ((v = T.attr(e, 'class')) === null || v.indexOf(f[i + 2]) < 0)) continue;
+          if (f[i + 3] !== null && html && !T.has(e, f[i + 3])) continue;
+          return true;
+        }
+        return false;
+      });
+    };
+    T.kidElements = function (n) { return (n.__k || none).filter(function (k) { return k.__kind === 1; }); };
+    T.kid = function (n, i) { return (n.__k && n.__k[i]) || null; };
+    T.byId = function (id) { return byId.get(id); };
+    T.find = function (n, id) { for (var k = after(n, n); k; k = after(k, n)) if (k.__kind === 1 && T.attr(k, 'id') === id) return k; return null; };
+    T.setHost = function (r, h, manual) { hide(r, { __h: h, __m: !!manual }); hide(h, { __s: r }); r.__told = h.__told; if (r.__told) byId.set(r.__n, r); };
+    T.setName = function (n, q, ns) { n.__t = tagOf(q, ns); };
+    T.tagBits = function (q, ns, bits) { tagOf(q, ns).bits |= bits; };
+    T.content = function (n) { return n.__c || null; };
+    T.setContent = function (n, f) { hide(n, { __c: f }); };
+    T.clone = function () { return null; };
+    T.nextId = function () { return ids; };
+    T.stats = function () { return [0, 0, 0]; };
+    T.build = null;
+    function tell(n, told, f, late) {
+      if (n.__kind === 3) { f.push('t', n.__n, rsxClean(n.__data)); return; }
+      var t = n.__t, a = n.__a, l = (t.bits & 2) !== 0;
+      f.push('e', n.__n, t.ns === HTML_NS ? '' : t.ns === SVG_NS ? 's' : 'x', rsxClean(t.l), a.length / 2);
+      for (var i = 0; i < a.length; i += 2) { f.push(rsxClean(a[i]), rsxClean(a[i + 1])); if (a[i] === 'style' || (a[i] === 'disabled' && t.ns === HTML_NS)) l = true; }
+      n.__told = told; byId.set(n.__n, n);
+      for (i = 0; i < ODD.length && !l; i++) if (n[ODD[i]]) l = true;
+      var sr = n.__s;
+      if (sr) { sr.__told = told; byId.set(sr.__n, sr); late.push(sr); f.push('R', sr.__n, sr.__m ? 'm' : ''); kids(sr.__k, told, f, late); f.push('/'); }
+      kids(n.__k, told, f, late);
+      f.push('/');
+      if (l) late.push(n);
+    }
+    function kids(k, told, f, late) { if (k) for (var i = 0; i < k.length; i++) if (k[i].__kind === 1 || k[i].__kind === 3) tell(k[i], told, f, late); }
+    T.tell = function (n, told, late) { var f = []; tell(n, told, f, late); return f.join('\u0001'); };
+    T.untell = function (n) { for (var k = n; k; k = after(k, n)) { k.__told = 0; byId.delete(k.__n); if (k.__s) T.untell(k.__s); } };
+    return T;
+  }
+  // what of an element only its object says (tell lists those that have one)
+  var ODD = ['_sr', '_top', '_virt', '_tr', '_ab', '_anims', '_waapi', '__s3d', '_sTop', '_sLeft', '_rxOut', '_popOpen', '_internals', '_ctx', '_tnH'];
+  function getters(cls, names) { for (var k in names) Object.defineProperty(cls.prototype, k, { get: NT[names[k]], configurable: true, enumerable: k.charAt(0) !== '_' }); }
+
+  // a node's object, made when it is asked for (NT.init): kind its
+  // nodeType, q and ns an element's name. The constructors' NT.make takes
+  // the node that waits for one.
+  function nodeObject(kind, q, ns) {
+    if (kind === 1) return makeElement(null, q, ns);
+    return kind === 3 ? new Text('') : kind === 8 ? new Comment('') : kind === 11 ? new DocumentFragment() : kind === 10 ? new DocumentType('html') : kind === 4 ? new CDATASection('') : null;
+  }
+  NT.init(nodeObject, listItem, HTML_NS, SVG_NS, ODD);
+
   class Node extends EventTarget {
-    constructor() {
-      super();
-      this.__id = nextNodeId++;
-      this.parentNode = null;
-      this._c = NodeList([]);
-      this.ownerDocument = doc;
-    }
-    get childNodes() { return this._c; }
-    get firstChild() { return this._c.length ? this._c[0] : null; }
-    get lastChild() { return this._c.length ? this._c[this._c.length - 1] : null; }
-    get parentElement() { var p = this.parentNode; return p && p.nodeType === 1 ? p : null; }
-    get nextSibling() {
-      var p = this.parentNode; if (!p) return null;
-      var i = indexIn(this); return i >= 0 && i + 1 < p._c.length ? p._c[i + 1] : null;
-    }
-    get previousSibling() {
-      var p = this.parentNode; if (!p) return null;
-      var i = indexIn(this); return i > 0 ? p._c[i - 1] : null;
-    }
-    get isConnected() {
-      // (up to the top of the tree: the document, or a shadow root, from
-      // whose host it goes on. Asked at every attribute change)
-      for (var n = this; n;) {
-        var p = n.parentNode;
-        if (p) { n = p; continue; }
-        var t = n.nodeType;
-        if (t === 9) return true;
-        if (t !== 11 || !n.host) return false;
-        n = n.host;
-      }
-      return false;
-    }
     get assignedSlot() { return shadowCount ? assignedSlotOf(this) : null; }
     get nodeValue() { return null; }
     set nodeValue(v) {}
     get baseURI() { return doc ? doc.URL : ''; }
-    hasChildNodes() { return this._c.length > 0; }
-    getRootNode(o) { var n = this; for (;;) { while (n.parentNode) n = n.parentNode; if (o && o.composed && n.nodeType === 11 && n.host) n = n.host; else return n; } }
-    contains(o) { for (var n = o; n; n = n.parentNode) if (n === this) return true; return false; }
+    hasChildNodes() { return this.firstChild !== null; }
+    getRootNode(o) { var n = this; for (;;) { n = NT.root(n); if (o && o.composed && n.nodeType === 11 && n.host) n = n.host; else return n; } }
+    contains(o) { return !!o && NT.contains(this, o); }
     isSameNode(o) { return o === this; }
     isEqualNode(o) { return !!o && o.nodeType === this.nodeType && serialize(o, true) === serialize(this, true); }
     compareDocumentPosition(o) {
@@ -1954,15 +2066,11 @@
       if (!(c instanceof Node)) throw new TypeError("Failed to execute 'insertBefore' on 'Node': parameter 1 is not of type 'Node'.");
       if (ref && ref.parentNode !== this) throw DOMException("The node before which the new node is to be inserted is not a child of this node.", 'NotFoundError');
       // (a node with no children holds only itself)
-      if (c === this || (c._c && c._c.length && c.contains(this))) throw DOMException('The new child element contains the parent.', 'HierarchyRequestError');
+      if (c === this || (c.firstChild && NT.contains(c, this))) throw DOMException('The new child element contains the parent.', 'HierarchyRequestError');
       if (c.nodeType === 11) {
-        // (the fragment emptied at once: its children taken one at a time
-        // from its front made 10 000 rows quadratic, a splice and a new
-        // index for each)
-        var kids = c._c;
-        c._c = [];
-        c._cv = (c._cv || 0) + 1;
-        for (var k0 = 0; k0 < kids.length; k0++) kids[k0].parentNode = null;
+        // (the fragment emptied at once: one change of it)
+        var kids = c._c.slice();
+        for (var k0 = 0; k0 < kids.length; k0++) NT.remove(kids[k0]);
         if (kids.length) { treeChanged(c, null, kids[0], 0); queueMutation(c, 'childList', { addedNodes: [], removedNodes: kids.slice(), previousSibling: null, nextSibling: null }); }
         for (var i = 0; i < kids.length; i++) this.insertBefore(kids[i], ref);
         return c;
@@ -1972,18 +2080,14 @@
       // this is: two walks to the root less for each of 80 000 nodes)
       var wasConnected = c.parentNode ? c.isConnected : false, nowConnected = this.isConnected;
       if (c.parentNode) detach(c);
-      var at = ref ? indexIn(ref) : this._c.length;
       var wasEmpty = isText(c) ? emptyEl(this) : false;
-      this._c.splice(at, 0, c);
-      this._cv = (this._cv || 0) + 1;
-      if (!ref) c._i = at;
-      c.parentNode = this;
+      NT.insert(this, c, ref || null);
       adopt(c, this.ownerDocument || this);
       // (before anything is styled for it)
-      if (tnS) tnPut(this, c, at);
+      if (tnS) tnPut(this, c);
       if (isText(c) && (textEdit || wasEmpty === emptyEl(this))) textChanged(this);
       else treeChanged(this, c);
-      queueMutation(this, 'childList', { addedNodes: [c], removedNodes: [], previousSibling: at > 0 ? this._c[at - 1] : null, nextSibling: ref || null });
+      if (calm || observers.length) queueMutation(this, 'childList', { addedNodes: [c], removedNodes: [], previousSibling: c.previousSibling, nextSibling: ref || null });
       if (!wasConnected && nowConnected) connected(c);
       return c;
     }
@@ -2000,38 +2104,30 @@
       return old;
     }
     cloneNode(deep) {
-      var c = cloneOne(this);
-      if (deep) for (var i = 0; i < this._c.length; i++) c.appendChild(this._c[i].cloneNode(true));
+      var c = deep ? NT.clone(this) : null;
+      if (c) return c;
+      c = cloneOne(this);
+      if (deep) for (var n = this.firstChild; n; n = n.nextSibling) c.appendChild(n.cloneNode(true));
       return c;
     }
     normalize() {
-      for (var i = 0; i < this._c.length; i++) {
-        var n = this._c[i];
+      for (var n = this.firstChild, next; n; n = next) {
         if (n.nodeType === 3) {
           while (n.nextSibling && n.nextSibling.nodeType === 3) { n.data += n.nextSibling.data; this.removeChild(n.nextSibling); }
-          if (!n.data) { this.removeChild(n); i--; }
-        } else n.normalize();
+          next = n.nextSibling;
+          if (!n.data) this.removeChild(n);
+        } else { next = n.nextSibling; n.normalize(); }
       }
     }
-    get textContent() {
-      var out = '';
-      (function walk(n) {
-        for (var i = 0; i < n._c.length; i++) {
-          var k = n._c[i];
-          if (k.nodeType === 3 || k.nodeType === 4) out += k.data;
-          else if (k.nodeType === 1 || k.nodeType === 11) walk(k);
-        }
-      })(this);
-      return out;
-    }
+    get textContent() { return NT.gText.call(this); }
     set textContent(v) {
       // a style sheet given the text it has (PrimeReact's useStyle, at
       // every render of every component): the rules stay, and so does every
       // style of the page
-      if (this.localName === 'style' && this._c.length === 1 && this._c[0].nodeType === 3 && this._c[0]._data === (v === null || v === undefined ? '' : String(v))) return;
+      if (this.localName === 'style' && this.firstChild && this.firstChild === this.lastChild && this.firstChild.nodeType === 3 && this.firstChild._data === (v === null || v === undefined ? '' : String(v))) return;
       // only texts replaced by a text: the styles stay (styleGen)
       var styled = false;
-      for (var i = 0; i < this._c.length; i++) if (!isText(this._c[i])) styled = true;
+      for (var n = this.firstChild; n && !styled; n = n.nextSibling) if (!isText(n)) styled = true;
       var wasEmpty = emptyEl(this);
       textEdit++;
       try {
@@ -2047,6 +2143,10 @@
     }
     lookupNamespaceURI() { return null; }
   }
+  getters(Node, {
+    parentNode: 'gParent', childNodes: 'gLiveKids', firstChild: 'gFirst', lastChild: 'gLast', parentElement: 'gParentEl', nextSibling: 'gNext', previousSibling: 'gPrev',
+    nodeType: 'gKind', isConnected: 'gConnected', ownerDocument: 'gDoc', __id: 'gId', _c: 'gKids', _tn: 'gTold', _cv: 'gVersion', _n: 'gCount', _at: 'gIndex'
+  });
   Node.ELEMENT_NODE = 1; Node.ATTRIBUTE_NODE = 2; Node.TEXT_NODE = 3; Node.CDATA_SECTION_NODE = 4;
   Node.PROCESSING_INSTRUCTION_NODE = 7; Node.COMMENT_NODE = 8; Node.DOCUMENT_NODE = 9;
   Node.DOCUMENT_TYPE_NODE = 10; Node.DOCUMENT_FRAGMENT_NODE = 11;
@@ -2057,7 +2157,7 @@
   function treeOrder(n) {
     // a sortable key: the indexes from the root
     var key = [];
-    for (; n.parentNode; n = n.parentNode) key.unshift(n.parentNode._c.indexOf(n));
+    for (; n.parentNode; n = n.parentNode) key.unshift(n._at);
     var s = '';
     for (var i = 0; i < key.length; i++) s += String(100000 + key[i]);
     return s;
@@ -2066,47 +2166,51 @@
   function adopt(n, d) {
     if (d && d.nodeType !== 9) d = d.ownerDocument;
     if (!d || n.ownerDocument === d) return;
-    n.ownerDocument = d;
-    for (var i = 0; i < n._c.length; i++) adopt(n._c[i], d);
+    NT.setDoc(n, d);
   }
 
   function detach(c) {
     var p = c.parentNode;
-    var i = indexIn(c);
+    var i = c._at;
     var wasConnected = c.isConnected;
     if (wasConnected && doc && doc._active && c.contains(doc._active)) doc._active = null;
     var wasEmpty = isText(c) ? emptyEl(p) : false;
-    p._c.splice(i, 1);
-    p._cv = (p._cv || 0) + 1;
+    var seen = calm || observers.length ? { addedNodes: [], removedNodes: [c], previousSibling: c.previousSibling, nextSibling: c.nextSibling } : null;
+    NT.remove(c);
     if (tnS && (c._tn === tnS || (c.nodeType === 3 && (p._tn === tnS || p === tnDoc)))) tnTake(c);
-    c.parentNode = null;
     if (isText(c) && (textEdit || wasEmpty === emptyEl(p))) textChanged(p);
     else treeChanged(p, null, c, i);
-    queueMutation(p, 'childList', { addedNodes: [], removedNodes: [c], previousSibling: i > 0 ? p._c[i - 1] : null, nextSibling: p._c[i] || null });
+    if (seen) queueMutation(p, 'childList', seen);
     if (wasConnected) disconnected(c);
   }
 
-  function removeAll(n) {
-    while (n._c.length) detach(n._c[n._c.length - 1]);
-  }
+  function removeAll(n) { for (var c; (c = n.lastChild);) detach(c); }
 
+  // the elements put into the page or taken out of it that do something
+  // then: <style>, <script>, <img>, custom elements (TB_HOOK on their tags)
   function connected(n) {
-    if (n.nodeType === 1) {
-      if (n._connected) n._connected();
-      for (var i = 0; i < n._c.length; i++) connected(n._c[i]);
-    }
+    var l = n.nodeType === 1 ? NT.hooks(n, TB_HOOK) : null;
+    if (l) for (var i = 0; i < l.length; i++) if (l[i]._connected && (l[i] === n || NT.contains(n, l[i]))) l[i]._connected();
   }
   // the elements taken out of the page since the last render: the render
   // tells the host ("gone"), which lets go of what it kept for them then
   // (10 000 rows cleared: 0.7 GB held as long as the page lived)
   var goneEls = 0;
   function disconnected(n) {
-    if (n.nodeType === 1) {
-      goneEls++;
-      if (n._disconnected) n._disconnected();
-      for (var i = 0; i < n._c.length; i++) disconnected(n._c[i]);
-    }
+    if (n.nodeType !== 1) return;
+    goneEls++;
+    var l = NT.hooks(n, TB_HOOK);
+    if (l) for (var i = 0; i < l.length; i++) if (l[i]._disconnected) l[i]._disconnected();
   }
+  // (NT.tagBits: TB_HOOK as above; TB_LATE: the style engine is told more of
+  // them than their attributes, tnTold; TB_EAGER: their objects are made as
+  // the parser makes them; TB_OWN: cloneOne copies them)
+  var TB_HOOK = 1, TB_LATE = 2, TB_EAGER = 4, TB_OWN = 8;
+  function tagBits(names, bits) { names.split(' ').forEach(function (n) { NT.tagBits(n, HTML_NS, bits); }); }
+  tagBits('style img', TB_HOOK);
+  tagBits('script', TB_HOOK | TB_EAGER);
+  tagBits('input textarea select button form fieldset dialog img object embed canvas', TB_LATE);
+  tagBits('input textarea select option script template', TB_OWN);
 
   function cloneOne(n) {
     var d = n.ownerDocument || doc;
@@ -2115,7 +2219,7 @@
     if (n.nodeType === 11) return d.createDocumentFragment();
     if (n.nodeType === 1) {
       var e = d.createElementNS(n.namespaceURI, n._qname);
-      for (var i = 0; i < n._attrs.length; i++) e.setAttribute(n._attrs[i].name, n._attrs[i].value);
+      for (var i = 0, at = NT.pairs(n); i < at.length; i += 2) e.setAttribute(at[i], at[i + 1]);
       if (n._value !== undefined) e._value = n._value;
       if (n._checked !== undefined) e._checked = n._checked;
       // a clone of a script that ran does not run (HTML's "already started")
@@ -2127,13 +2231,13 @@
   }
 
   class CharacterData extends Node {
-    constructor(data) { super(); this._data = String(data); }
+    constructor(data, kind) { super(); NT.make(this, kind, doc, String(data), null); }
     get data() { return this._data; }
     set data(v) {
       var old = this._data;
       var p = this.parentNode;
       var wasEmpty = p ? emptyEl(p) : false;
-      this._data = v === null || v === undefined ? '' : String(v);
+      NT.setData(this, v === null || v === undefined ? '' : String(v));
       if (tnS && p && p._tn === tnS && this.nodeType === 3) tnOp('x\u0001' + this.__id + '\u0001' + rsxClean(this._data));
       if (!p || textEdit || wasEmpty === emptyEl(p)) textChanged(p);
       else changed();
@@ -2157,8 +2261,10 @@
     get previousElementSibling() { return siblingElement(this, -1); }
   }
 
+  getters(CharacterData, { _data: 'gData' });
+
   class Text extends CharacterData {
-    get nodeType() { return 3; }
+    constructor(data, kind) { super(data === undefined ? '' : data, kind === 4 ? 4 : 3); }
     get nodeName() { return '#text'; }
     get wholeText() { return this._data; }
     splitText(o) {
@@ -2169,55 +2275,35 @@
     }
   }
   class CDATASection extends Text {
-    get nodeType() { return 4; }
+    constructor(data) { super(data, 4); }
     get nodeName() { return '#cdata-section'; }
   }
   class Comment extends CharacterData {
-    get nodeType() { return 8; }
+    constructor(data) { super(data === undefined ? '' : data, 8); }
     get nodeName() { return '#comment'; }
   }
   class ProcessingInstruction extends CharacterData {
-    get nodeType() { return 7; }
+    constructor(data) { super(data, 7); }
   }
 
-  function siblingElement(n, dir) {
-    var p = n.parentNode; if (!p) return null;
-    for (var i = indexIn(n) + dir; i >= 0 && i < p._c.length; i += dir) if (p._c[i].nodeType === 1) return p._c[i];
-    return null;
-  }
-  // n's index in its parent's child list: the one it was found at last
-  // when it is still there (a removal from the end, an append keep it),
-  // else every child's found again at once. A framework walks the children
-  // by nextSibling: an indexOf for each step made that quadratic.
-  function indexIn(n) {
-    var p = n.parentNode, k = p._c;
-    if (k[n._i] === n) return n._i;
-    // (the last one: a loop appending 10 000 rows numbered them all at
-    // each row)
-    if (k[k.length - 1] === n) return (n._i = k.length - 1);
-    for (var i = 0; i < k.length; i++) k[i]._i = i;
-    return k[n._i] === n ? n._i : -1;
-  }
+  function siblingElement(n, dir) { return dir > 0 ? n.nextElementSibling : n.previousElementSibling; }
   // the positions :nth-child() and the others count, of every element
   // child of p at once, kept until p's children change (_cv): _posE its place
   // among the elements, _posT among those of its type, _posEE and _posTE from the end
   function kidPositions(p) {
-    if (p._kv === (p._cv || 0) && p._kv !== undefined) return;
-    var k = p._c, e = 0, types = {};
+    if (p._kv === p._cv) return;
+    var k = NT.kidElements(p), e = 0, types = {};
     for (var i = 0; i < k.length; i++) {
       var n = k[i];
-      n._i = i;
-      if (n.nodeType !== 1) continue;
       n._posE = ++e;
       n._posT = types[n.localName] = (types[n.localName] || 0) + 1;
     }
     for (var j = 0; j < k.length; j++) {
       var m = k[j];
-      if (m.nodeType !== 1) continue;
       m._posEE = e - m._posE + 1;
       m._posTE = types[m.localName] - m._posT + 1;
     }
-    p._kv = p._cv || 0;
+    p._kv = p._cv;
   }
 
   function insertNodes(parent, ref, args, d) {
@@ -2230,10 +2316,10 @@
 
   // ParentNode
   var ParentNode = {
-    get children() { return NodeList(this._c.filter(function (n) { return n.nodeType === 1; })); },
-    get childElementCount() { var k = 0; for (var i = 0; i < this._c.length; i++) if (this._c[i].nodeType === 1) k++; return k; },
-    get firstElementChild() { for (var i = 0; i < this._c.length; i++) if (this._c[i].nodeType === 1) return this._c[i]; return null; },
-    get lastElementChild() { for (var i = this._c.length - 1; i >= 0; i--) if (this._c[i].nodeType === 1) return this._c[i]; return null; },
+    get children() { return NodeList(NT.kidElements(this)); },
+    get childElementCount() { return NT.gElCount.call(this); },
+    get firstElementChild() { return NT.gFirstEl.call(this); },
+    get lastElementChild() { return NT.gLastEl.call(this); },
     append: function () { insertNodes(this, null, arguments, this.ownerDocument || this); },
     prepend: function () { insertNodes(this, this.firstChild, arguments, this.ownerDocument || this); },
     replaceChildren: function () { removeAll(this); insertNodes(this, null, arguments, this.ownerDocument || this); },
@@ -2296,16 +2382,10 @@
     var ks = keySplit(keys);
     eachElement(root, function (e) { if (keyedIn(e, ks)) fn(e); });
   }
+  // fn for each element under root in tree order, until it answers true
+  // (fn may change the tree under the element it is at)
   function eachElement(root, fn) {
-    var stack = [];
-    for (var i = root._c.length - 1; i >= 0; i--) stack.push(root._c[i]);
-    while (stack.length) {
-      var n = stack.pop();
-      // (an element: only they have _attrs; nodeType is a getter)
-      if (n._attrs === undefined) continue;
-      if (fn(n) === true) return;
-      for (var j = n._c.length - 1; j >= 0; j--) stack.push(n._c[j]);
-    }
+    for (var n = NT.afterEl(root, root); n; n = NT.afterEl(n, root)) if (fn(n) === true) return;
   }
 
   // ---- Shadow DOM: the flat tree (DOM 4.2.2, CSS Scoping 2) -------------
@@ -2406,8 +2486,7 @@
     for (var i = top.length - 1; i >= 0; i--) stack.push(top[i]);
     while (stack.length) {
       var n = stack.pop();
-      // (an element: only they have _attrs; nodeType is a getter)
-      if (n._attrs === undefined) continue;
+      if (n.nodeType !== 1) continue;
       if (fn(n) === true) return;
       var k = flatKids(n);
       for (var j = k.length - 1; j >= 0; j--) stack.push(k[j]);
@@ -2449,15 +2528,14 @@
   }
 
   class DocumentFragment extends Node {
-    get nodeType() { return 11; }
+    constructor() { super(); NT.make(this, 11, doc, null, null); }
     get nodeName() { return '#document-fragment'; }
     getElementById(id) { return elementById(this, id); }
   }
   mixin(DocumentFragment, ParentNode);
 
   class DocumentType extends Node {
-    constructor(name) { super(); this.name = name; this.publicId = ''; this.systemId = ''; }
-    get nodeType() { return 10; }
+    constructor(name) { super(); NT.make(this, 10, doc, null, null); this.name = name; this.publicId = ''; this.systemId = ''; }
     get nodeName() { return this.name; }
   }
 
@@ -2467,26 +2545,29 @@
   // element is editable and isContentEditable needs no walk up the tree,
   // which focusableByDefault made for every element rendered)
   var editableSeen = false;
+  // (an attribute as a node, made when it is asked for: its value is the
+  // element's while it has one)
   class Attr {
-    constructor(name, value, owner) { this.name = name; this._v = value; this.ownerElement = owner; this.namespaceURI = null; this.prefix = null; this.specified = true; if (name.length === 15 && name.toLowerCase() === 'contenteditable') editableSeen = true; }
+    constructor(name, value, owner) { this.name = name; this._own = value; this.ownerElement = owner; this.namespaceURI = null; this.prefix = null; this.specified = true; }
     get localName() { return this.name; }
+    get _v() { return this.ownerElement ? NT.attr(this.ownerElement, this.name) : this._own; }
     get value() { return this._v; }
-    set value(v) { if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else this._v = String(v); }
+    set value(v) { if (this.ownerElement) this.ownerElement.setAttribute(this.name, v); else this._own = String(v); }
     get nodeValue() { return this._v; }
     get nodeType() { return 2; }
     get nodeName() { return this.name; }
   }
 
   function NamedNodeMap(el) {
-    var list = el._attrs;
-    return new Proxy(list, {
+    return new Proxy(el._attrs, {
       get: function (t, k) {
+        var list = el._attrs;
         if (k === 'getNamedItem') return function (n) { return el.getAttributeNode(n); };
         if (k === 'item') return function (i) { return list[i] || null; };
         if (k === 'removeNamedItem') return function (n) { var a = el.getAttributeNode(n); el.removeAttribute(n); return a; };
         if (k === 'setNamedItem') return function (a) { el.setAttribute(a.name, a.value); return null; };
         if (typeof k === 'string' && !/^\d+$/.test(k) && k !== 'length' && !(k in Array.prototype)) return el.getAttributeNode(k) || undefined;
-        return t[k];
+        return list[k];
       }
     });
   }
@@ -3215,21 +3296,10 @@
   class Element extends Node {
     constructor(qname, ns) {
       super();
-      this._qname = qname;
-      this.namespaceURI = ns === undefined ? HTML_NS : ns;
-      var c = qname.indexOf(':');
-      this.prefix = c > 0 ? qname.slice(0, c) : null;
-      this.localName = c > 0 ? qname.slice(c + 1) : qname;
-      this._attrs = [];
-      this._style = null;
-      this._styleSync = false;
+      NT.make(this, 1, doc, qname, ns === undefined ? HTML_NS : ns);
       // (when it last changed: as new as it is, _rv of attrChanged)
       this._rv = textStamp;
-      this._sTop = 0;
-      this._sLeft = 0;
-      this.shadowRoot = null;
     }
-    get nodeType() { return 1; }
     // a script's scroll: a scroll event at the next frame, as a browser
     // sends it (TanStack Virtual's scrollToIndex waits for it)
     // (a scrolled box's offset is clamped by a layout: read after its
@@ -3240,7 +3310,6 @@
     get scrollLeft() { if (this._scl && this._sLeft) scrollRead(this); return this._sLeft; }
     set scrollLeft(v) { v = +v || 0; if (v === this._sLeft) return; this._sLeft = v; keptScroll(this); scriptScrolled(this); }
     get nodeName() { return this.tagName; }
-    get tagName() { return this.namespaceURI === HTML_NS ? this._qname.toUpperCase() : this._qname; }
     get attributes() { return NamedNodeMap(this); }
     get id() { return this.getAttribute('id') || ''; }
     set id(v) { this.setAttribute('id', v); }
@@ -3259,14 +3328,20 @@
       if (l === undefined) { l = n.toLowerCase(); if (attrLowerN < 4096) { attrLowerN++; attrLower[n] = l; } }
       return l;
     }
-    _find(n) { for (var i = 0; i < this._attrs.length; i++) if (this._attrs[i].name === n) return i; return -1; }
-    getAttribute(n) { n = this._norm(n); var a = this._attrs; for (var i = 0; i < a.length; i++) if (a[i].name === n) return a[i]._v; return null; }
+    getAttribute(n) { return NT.attr(this, this._norm(n)); }
     getAttributeNS(ns, n) { return this.getAttribute(n); }
-    getAttributeNode(n) { var i = this._find(this._norm(n)); return i < 0 ? null : this._attrs[i]; }
-    getAttributeNames() { return this._attrs.map(function (a) { return a.name; }); }
-    hasAttribute(n) { return this._find(this._norm(n)) >= 0; }
+    getAttributeNode(n) {
+      n = this._norm(n);
+      if (!NT.has(this, n)) return null;
+      var m = this._an || (this._an = Object.create(null));
+      return m[n] || (m[n] = new Attr(n, null, this));
+    }
+    // the attributes as nodes (attrPairs reads them without)
+    get _attrs() { var l = []; for (var i = 0, n = this._nAttrs; i < n; i++) l.push(this.getAttributeNode(NT.attrName(this, i))); return l; }
+    getAttributeNames() { return NT.pairs(this).filter(function (a, i) { return i % 2 === 0; }); }
+    hasAttribute(n) { return NT.has(this, this._norm(n)); }
     hasAttributeNS(ns, n) { return this.hasAttribute(n); }
-    hasAttributes() { return this._attrs.length > 0; }
+    hasAttributes() { return this._nAttrs > 0; }
     setAttribute(n, v) {
       n = this._norm(n);
       if (attrValid[n] !== true) {
@@ -3274,9 +3349,8 @@
         if (attrValidN < 4096) { attrValidN++; attrValid[n] = true; }
       }
       if (typeof v !== 'string') v = String(v);
-      var i = this._find(n);
-      var old = i < 0 ? null : this._attrs[i]._v;
-      if (i < 0) this._attrs.push(new Attr(n, v, this)); else this._attrs[i]._v = v;
+      if (n.length === 15 && n.toLowerCase() === 'contenteditable') editableSeen = true;
+      var old = NT.setAttr(this, n, v);
       if (tnS && this._tn === tnS && old !== v) tnOp('=\u0001' + this.__id + '\u0001' + rsxClean(n) + '\u0001' + rsxClean(v));
       this._attrChanged(n, old, v);
     }
@@ -3286,10 +3360,9 @@
     }
     removeAttribute(n) {
       n = this._norm(n);
-      var i = this._find(n);
-      if (i < 0) return;
-      var old = this._attrs[i]._v;
-      this._attrs.splice(i, 1);
+      var old = NT.delAttr(this, n);
+      if (old === null) return;
+      if (this._an && this._an[n]) { this._an[n]._own = old; this._an[n].ownerElement = null; delete this._an[n]; }
       if (tnS && this._tn === tnS) tnOp('r\u0001' + this.__id + '\u0001' + rsxClean(n));
       this._attrChanged(n, old, null);
     }
@@ -3386,7 +3459,8 @@
       var r = new ShadowRoot(this, init);
       this.shadowRoot = init && init.mode === 'closed' ? null : r;
       this._sr = r;
-      if (tnS && this._tn === tnS) { r._tn = tnS; tnMap.set(r.__id, r); tnRootIs(r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
+      NT.setHost(r, this, !!init && init.slotAssignment === 'manual');
+      if (tnS && this._tn === tnS) { tnRootIs(r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
       rxSaw(this);
       shadowCount++;
       shadowRoots.push(r);
@@ -3416,6 +3490,8 @@
     toString() { return '[object ' + (this.constructor.name || 'Element') + ']'; }
   }
   mixin(Element, ParentNode);
+  getters(Element, { localName: 'gLocal', tagName: 'gTag', namespaceURI: 'gNs', prefix: 'gPrefix', nextElementSibling: 'gNextEl', previousElementSibling: 'gPrevEl', _qname: 'gQname', _nAttrs: 'gAttrs' });
+  unset(Element.prototype, { _style: null, _styleSync: false, _sTop: 0, _sLeft: 0, shadowRoot: null, _an: null });
 
   class ShadowRoot extends DocumentFragment {
     constructor(host, init) { super(); this.host = host; this.mode = (init && init.mode) || 'open'; this.delegatesFocus = !!(init && init.delegatesFocus); this._adopted = []; }
@@ -4428,8 +4504,7 @@
   class HTMLAudioElement extends HTMLMediaElement {}
   class HTMLSourceElement extends HTMLElement {}
   class HTMLTemplateElement extends HTMLElement {
-    constructor(q) { super(q); this._content = null; }
-    get content() { return this._content || (this._content = (this.ownerDocument || doc).createDocumentFragment()); }
+    get content() { var c = NT.content(this); if (!c) NT.setContent(this, c = (this.ownerDocument || doc).createDocumentFragment()); return c; }
     get innerHTML() { return serializeChildren(this.content); }
     set innerHTML(v) { removeAll(this.content); this.content.appendChild(parseFragment(String(v), null)); }
   }
@@ -4986,17 +5061,18 @@
     } else if (ns === HTML_NS || ns === undefined) {
       var lower = name.toLowerCase();
       var C = TAGS[lower];
-      if (C) e = new C(lower);
-      else if (KNOWN.test(lower) || lower.indexOf('-') > 0) e = new HTMLElement(lower);
-      else e = new HTMLUnknownElement(lower);
       var ce = customElementsRegistry[lower];
       if (ce) {
-        try { var x = Reflect.construct(ce, [], ce); x._qname = lower; x.localName = lower; x._ce = true; e = x; } catch (err) { reportError(err); }
+        try { e = Reflect.construct(ce, [], ce); if (e._qname !== lower) NT.setName(e, lower, HTML_NS); e._ce = true; } catch (err) { reportError(err); e = null; }
       }
+      if (e) ;
+      else if (C) e = new C(lower);
+      else if (KNOWN.test(lower) || lower.indexOf('-') > 0) e = new HTMLElement(lower);
+      else e = new HTMLUnknownElement(lower);
     } else {
       e = new Element(name, ns === null ? null : ns);
     }
-    e.ownerDocument = d;
+    if (d && e.ownerDocument !== d) NT.setDoc(e, d);
     return e;
   }
 
@@ -5005,7 +5081,7 @@
   class Document extends Node {
     constructor() {
       super();
-      this.ownerDocument = null;
+      NT.make(this, 9, null, null, null);
       this._active = null;
       this._url = 'about:blank';
       this.readyState = 'loading';
@@ -5035,7 +5111,6 @@
     // parsed again for each element)
     get adoptedStyleSheets() { return this._adopted; }
     set adoptedStyleSheets(v) { this._adopted = Array.from(v || []); changed(); }
-    get nodeType() { return 9; }
     get nodeName() { return '#document'; }
     get documentElement() { return this.firstElementChild; }
     get head() { var h = this.documentElement; if (!h) return null; for (var i = 0; i < h._c.length; i++) if (h._c[i].localName === 'head') return h._c[i]; return null; }
@@ -5085,11 +5160,11 @@
       return e;
     }
     createElementNS(ns, name) { return makeElement(this, String(name), ns === null || ns === undefined || ns === '' ? null : ns); }
-    createTextNode(t) { var n = new Text(t); n.ownerDocument = this; return n; }
-    createComment(t) { var n = new Comment(t); n.ownerDocument = this; return n; }
-    createCDATASection(t) { var n = new CDATASection(t); n.ownerDocument = this; return n; }
-    createProcessingInstruction(target, t) { var n = new ProcessingInstruction(t); n.target = target; n.ownerDocument = this; return n; }
-    createDocumentFragment() { var n = new DocumentFragment(); n.ownerDocument = this; return n; }
+    createTextNode(t) { var n = new Text(t); if (this !== doc) NT.setDoc(n, this); return n; }
+    createComment(t) { var n = new Comment(t); if (this !== doc) NT.setDoc(n, this); return n; }
+    createCDATASection(t) { var n = new CDATASection(t); if (this !== doc) NT.setDoc(n, this); return n; }
+    createProcessingInstruction(target, t) { var n = new ProcessingInstruction(t); n.target = target; if (this !== doc) NT.setDoc(n, this); return n; }
+    createDocumentFragment() { var n = new DocumentFragment(); if (this !== doc) NT.setDoc(n, this); return n; }
     createAttribute(n) { return new Attr(String(n).toLowerCase(), '', null); }
     createEvent(kind) {
       var k = String(kind).toLowerCase().replace(/s$/, '');
@@ -5634,10 +5709,10 @@
     var kids = n._c;
     for (var i = 0; i < kids.length; i++) {
       var k = kids[i];
-      if (k._attrs === undefined) continue;
+      if (k.nodeType !== 1) continue;
       if (k.localName === 'slot' && shadowRootOf(k)) {
         var f = flatten(k, []);
-        for (var j = 0; j < f.length; j++) if (f[j]._attrs !== undefined) tabVisit(f[j], out, all);
+        for (var j = 0; j < f.length; j++) if (f[j].nodeType === 1) tabVisit(f[j], out, all);
         continue;
       }
       tabVisit(k, out, all);
@@ -6436,7 +6511,7 @@
     if (!b) return DOMRect(0, 0, 0, 0);
     var sx = 0, sy = 0;
     // (the offsets as they are: the layout above has clamped them)
-    for (var n = el.parentNode; n && n._attrs !== undefined; n = n.parentNode) { sx += n._sLeft || 0; sy += n._sTop || 0; }
+    for (var n = el.parentNode; n && n.nodeType === 1; n = n.parentNode) { sx += n._sLeft || 0; sy += n._sTop || 0; }
     return DOMRect(b[0] - sx, b[1] - sy, b[2], b[3]);
   }
   // an element's laid-out border box size: under a scale (a zoomed
@@ -6714,7 +6789,7 @@
     for (var i = top.length - 1; i >= 0; i--) { stack.push(top[i]); sxs.push(0); sys.push(0); }
     while (stack.length) {
       var n = stack.pop(), sx = sxs.pop(), sy = sys.pop();
-      if (n._attrs === undefined) continue;
+      if (n.nodeType !== 1) continue;
       orderOf[n.__id] = order++;
       var b = boxes[n.__id];
       if (b) { els.push(n); ls.push(b[0] - sx); ts.push(b[1] - sy); ws.push(b[2]); hs.push(b[3]); }
@@ -7143,43 +7218,44 @@
     try { ans = __hostSync('\u0001SHTML\u0001' + into + html); } catch (e) { ans = ''; }
     if (!ans) { rhtmlN.left++; return null; }
     rhtmlN.parses++; rhtmlN.chars += html.length;
-    return ans.split('\u0001');
+    return ans;
   }
   // the nodes of the fields, made with their children in them before they
   // are anywhere a change is told of: as children of root (a fragment
   // nothing else holds yet), or with no root as a list of nodes without a
   // parent
   function htmlBuild(f, root, d) {
-    if (root && tnS && (root === tnDoc || root._tn === tnS)) tnStop();
-    var top = root ? root._c : [], cur = root, c = top, open = [], i = 0, n = f.length;
-    while (i < n) {
-      var op = f[i++], x;
-      if (op === 't') { x = new Text(f[i++]); x.ownerDocument = d; }
-      else if (op === '/') {
-        open.pop();
-        cur = open.length ? open[open.length - 1] : root;
-        c = cur ? cur._c : top;
-        continue;
-      }
-      else if (op === 'c') { x = new Comment(f[i++]); x.ownerDocument = d; }
-      else if (op === 'd') x = new DocumentType('html');
-      else {
-        var html = op === 'h' || op === 'e', name = f[i++], an, as;
-        x = makeElement(d, name, html ? HTML_NS : SVG_NS);
-        if (x._attrHook || x._ce) { while ((an = f[i++]) !== '') x.setAttribute(an, f[i++]); }
-        else { as = x._attrs; while ((an = f[i++]) !== '') as.push(new Attr(an, f[i++], x)); }
-        if (name === 'script') x._parser = true;
-        x._i = c.length; x.parentNode = cur; c.push(x);
-        if (op === 'h' || op === 's') {
-          cur = html && name === 'template' ? x.content : x;
-          open.push(cur);
-          c = cur._c;
-        }
-        continue;
-      }
-      x._i = c.length; x.parentNode = cur; c.push(x);
+    if (/contenteditable/i.test(f)) editableSeen = true;
+    var l = NT.build ? NT.build(f, d, root) : fieldsBuild(f.split('\u0001'), root, d), i, j, at;
+    for (i = 0; i < l.length; i++) {
+      var x = l[i];
+      if (x.localName === 'script') x._parser = true;
+      if (x._attrHook) for (j = 0, at = NT.pairs(x); j < at.length; j += 2) x._attrHook(at[j], null, at[j + 1]);
     }
-    return top;
+  }
+  // (an engine without the table of nodes: the same, here; the elements
+  // that NT.build would have answered)
+  function fieldsBuild(f, root, d) {
+    var cur = root, open = [], out = [], i = 0, n = f.length;
+    while (i < n) {
+      var op = f[i++], x, an;
+      if (op === '/') { open.pop(); cur = open.length ? open[open.length - 1] : root; continue; }
+      if (op === 't') x = new Text(f[i++]);
+      else if (op === 'c') x = new Comment(f[i++]);
+      else if (op === 'd') { x = new DocumentType('html'); i++; }
+      else {
+        var html = op === 'h' || op === 'e', name = f[i++];
+        x = makeElement(d, name, html ? HTML_NS : SVG_NS);
+        while ((an = f[i++]) !== '') NT.setAttr(x, an, f[i++]);
+        if (name === 'script' || x._ce) out.push(x);
+        NT.insert(cur, x, null);
+        if (op === 'h' || op === 's') { cur = html && name === 'template' ? x.content : x; open.push(cur); }
+        continue;
+      }
+      NT.setDoc(x, d);
+      NT.insert(cur, x, null);
+    }
+    return out;
   }
   // (rhtmlCheck: a tree as text to compare)
   function rhtmlDump(list) {
@@ -7217,9 +7293,10 @@
     try {
       var f = rhtmlOn && !xml && html ? rhtmlFields(html, 'd') : null;
       if (f) {
-        var list = htmlBuild(f, null, d);
-        if (rhtmlCheckOn) { var d2 = new Document(); parseInto(html, d2, d2); rhtmlCompare(html, list, d2._c); }
-        for (var i = 0; i < list.length; i++) d.appendChild(list[i]);
+        var top = d.createDocumentFragment();
+        htmlBuild(f, top, d);
+        if (rhtmlCheckOn) { var d2 = new Document(); parseInto(html, d2, d2); rhtmlCompare(html, top._c, d2._c); }
+        d.appendChild(top);
       } else parseInto(html, d, d, null, xml);
       settleDocument(d);
     } finally { if (d === doc) { parsing--; changed(); } }
@@ -7258,7 +7335,7 @@
     if (n.nodeType === 9 || n.nodeType === 11) return serializeChildren(n);
     var tag = n._qname;
     var s = '<' + tag;
-    for (var i = 0; i < n._attrs.length; i++) s += ' ' + n._attrs[i].name + '="' + escapeAttr(n._attrs[i]._v) + '"';
+    for (var i = 0, at = NT.pairs(n); i < at.length; i += 2) s += ' ' + at[i] + '="' + escapeAttr(at[i + 1]) + '"';
     s += '>';
     if (n.namespaceURI === HTML_NS && VOID.test(tag)) return s;
     s += serializeChildren(n.localName === 'template' ? n.content : n);
@@ -7266,7 +7343,7 @@
   }
   function serializeChildren(n) {
     var s = '';
-    for (var i = 0; i < n._c.length; i++) s += serialize(n._c[i], false);
+    for (var c = n.firstChild; c; c = c.nextSibling) s += serialize(c, false);
     return s;
   }
 
@@ -7668,7 +7745,7 @@
     else for (i = 0; i < el._c.length; i++) st.push(el._c[i]);
     while (st.length) {
       var n = st.pop(), v;
-      if (n._attrs === undefined) continue;
+      if (n.nodeType !== 1) continue;
       if ((q.cls === null || ((v = attrOf(n, 'class')) !== null && v.indexOf(q.cls) >= 0)) && relFrom(n, rel, 0, el)) return true;
       for (i = 0; i < n._c.length; i++) st.push(n._c[i]);
     }
@@ -7688,7 +7765,7 @@
   }
   function attrValue(el, name) {
     if (el.namespaceURI !== HTML_NS) {
-      for (var i = 0; i < el._attrs.length; i++) if (el._attrs[i].name.toLowerCase() === name) return el._attrs[i]._v;
+      for (var i = 0, at = NT.pairs(el); i < at.length; i += 2) if (at[i].toLowerCase() === name) return at[i + 1];
       return null;
     }
     // (a selector's attribute names are lower case, as an HTML element's are)
@@ -7792,7 +7869,7 @@
           else if (rel.rel === '+' || rel.rel === '~') {
             for (var sb = siblingElement(el, 1); sb && !found; sb = rel.rel === '~' ? siblingElement(sb, 1) : null) if (matchComplex(sb, rel, el)) found = true;
           } else if (rel.rel === '>') {
-            for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk]._attrs !== undefined && matchComplex(el._c[hk], rel, el)) found = true;
+            for (var hk = 0; hk < el._c.length && !found; hk++) if (el._c[hk].nodeType === 1 && matchComplex(el._c[hk], rel, el)) found = true;
           } else found = selectIn(el, [rel._sub || subjectNeed(rel)], el, true).length > 0;
           if (found) return true;
         }
@@ -7883,34 +7960,22 @@
     // matched: most elements end there. Next.js's loader asks for
     // `script[src="…"],script[src^="…"]` once a chunk, and each walked
     // reui.io's 4 000 elements through matchComplex twice, 45 ms)
-    var out = [], q, v, i, j, stack = [], c = root._c, seen = 0;
-    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
-    while (stack.length) {
-      var n = stack.pop(), at = n._attrs;
-      // (an element: only they have _attrs)
-      if (at === undefined) continue;
-      // (a large tree: asked of the host's table of it)
-      if (++seen === TN_WALK && tnOn) {
-        var got = tnSearch(root, need, firstOnly ? 'f' : 'a');
-        if (got !== null) {
-          if (tnCheckOn) tnCompare(got, root, need, scope, firstOnly);
-          return got;
-        }
+    var out = [], q, i, f = need._f;
+    if (!f) { f = need._f = []; for (i = 0; i < need.length; i++) { q = need[i]; f.push(q.tag, q.id, q.cls, q.attr); } }
+    var l = NT.select(root, f);
+    // (many of them: asked of the host's table of the document)
+    if (l.length > TN_WALK && tnOn) {
+      var got = tnSearch(root, need, firstOnly ? 'f' : 'a');
+      if (got !== null) {
+        if (tnCheckOn) tnCompare(got, root, need, scope, firstOnly);
+        return got;
       }
-      var ln = n.localName;
-      for (i = 0; i < need.length; i++) {
-        q = need[i];
-        if (q.tag !== null && ln !== q.tag && (n.namespaceURI === HTML_NS || ln.toLowerCase() !== q.tag)) continue;
-        if (q.id !== null && attrOf(n, 'id') !== q.id) continue;
-        if (q.cls !== null && ((v = attrOf(n, 'class')) === null || v.indexOf(q.cls) < 0)) continue;
-        if (q.attr !== null && attrOf(n, q.attr) === null && n.namespaceURI === HTML_NS) continue;
-        if (!matchComplex(n, q.sel, scope)) continue;
-        out.push(n);
-        if (firstOnly) return out;
-        break;
-      }
-      c = n._c;
-      for (j = c.length - 1; j >= 0; j--) stack.push(c[j]);
+    }
+    for (var k = 0; k < l.length; k++) for (i = 0; i < need.length; i++) {
+      if (!matchComplex(l[k], need[i].sel, scope)) continue;
+      out.push(l[k]);
+      if (firstOnly) return out;
+      break;
     }
     return out;
   }
@@ -7924,13 +7989,13 @@
   // here. An element out of the document, or in a shadow tree, is told when
   // it is asked about (tnHas), with the tree it is in. tnS: the session
   // the tree was told in, on each element told (_tn); 0: nothing told.
-  var TN_WALK = 64, TN_START = 3000, tnOn = true, tnCheckOn = false, tnS = 0, tnWork = 0, tnDoc = null, tnMap = null;
+  var TN_WALK = 64, TN_START = 3000, tnOn = true, tnCheckOn = false, tnS = 0, tnWork = 0, tnDoc = null;
   var tnN = { told: 0, asked: 0, ops: 0, checked: 0, bad: [] };
   // what only this side knows of an element (h: why it is drawn here, its
   // inline style, what its attributes stand for, its scroll): tnLate those
   // where it may have changed, tnSpec those with a reason to be drawn here
   var tnLate = new Set(), tnSpec = new Set(), tnWhole = -1, tnSpecG = -1, tnBase = null;
-  function tnStop() { tnS = 0; rsxDoc = null; rsxRs = null; rsxOps = []; tnMap = null; tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; }
+  function tnStop() { tnS = 0; rsxDoc = null; rsxRs = null; rsxOps = []; tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; }
   function tnOp(o) {
     rsxOps.push(o);
     // (nothing has asked for long: told anew when something does)
@@ -7970,56 +8035,42 @@
       if (v !== n._tnY) { n._tnY = v; rxSaw(n); rsxOps.push('y\u0001' + n.__id + '\u0001' + v); }
     });
   }
+  // n and what is under it as the host's tree reads it (NT.tell), put at
+  // the end of f; what more there is to tell of its elements is noted
   function tnTree(n, f) {
-    var at = n._attrs, k = n._c, html = n.namespaceURI === HTML_NS, ln = n.localName, late = n._tnH !== undefined;
-    f.push('e', n.__id, html ? '' : n.namespaceURI === SVG_NS ? 's' : 'x', rsxClean(ln), at.length);
-    for (var i = 0; i < at.length; i++) {
-      var an = at[i].name;
-      f.push(rsxClean(an), rsxClean(at[i]._v));
-      if (an === 'style' || (html && an === 'disabled')) late = true;
+    var l = [];
+    f.push(NT.tell(n, tnS, l));
+    for (var i = 0; i < l.length; i++) {
+      var e = l[i];
+      if (e.nodeType === 11) { tnRootIs(e); continue; }
+      var html = e.namespaceURI === HTML_NS, ln = e.localName;
+      if ((html && TN_ST.test(ln)) || e._popOpen || e._internals) { e._tnY = ''; tnSt.add(e); tnStG = -1; }
+      if (!rxOn) continue;
+      // (its style, or that it is disabled, was told of another session)
+      if (e._tnH !== undefined || NT.has(e, 'style') || (html && NT.has(e, 'disabled'))) e._tnH = null;
+      e._tnM = undefined; e._tnC = undefined;
+      tnLate.add(e);
     }
-    n._tn = tnS;
-    tnMap.set(n.__id, n);
-    if ((html && TN_ST.test(ln)) || n._popOpen || n._internals) { n._tnY = ''; tnSt.add(n); tnStG = -1; }
-    if (rxOn && (late || (html && (RX_SAID.test(ln) || (ln === 'canvas' && n._ctx))) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; n._tnC = undefined; tnLate.add(n); }
-    var sr = n._sr;
-    if (sr) {
-      sr._tn = tnS;
-      tnMap.set(sr.__id, sr);
-      tnRootIs(sr);
-      f.push('R', sr.__id, sr._slotMode === 'manual' ? 'm' : '');
-      tnKids(sr._c, f);
-      f.push('/');
-    }
-    tnKids(k, f);
-    f.push('/');
+    if (rxOn && doc._active && doc._active._tn === tnS) tnLate.add(doc._active);
   }
-  function tnKids(k, f) { for (var j = 0; j < k.length; j++) { var c = k[j]; if (c._attrs !== undefined) tnTree(c, f); else if (c.nodeType === 3) f.push('t', c.__id, rsxClean(c._data)); } }
-  function tnPut(p, c, at) {
+  function tnPut(p, c) {
     if (p !== tnDoc && p._tn !== tnS) return;
-    var f = ['+', p.__id, 0], k = p._c, el = c._attrs !== undefined;
+    var el = c.nodeType === 1, k = c.nextSibling;
     if (!el && (c.nodeType !== 3 || p === tnDoc)) return;
-    for (var i = at + 1; i < k.length; i++) if (k[i]._attrs !== undefined || k[i].nodeType === 3) { f[2] = k[i].__id; break; }
+    while (k && k.nodeType !== 1 && k.nodeType !== 3) k = k.nextSibling;
+    var f = ['+', p.__id, k ? k.__id : 0];
     if (el) tnTree(c, f); else f.push('t', c.__id, rsxClean(c._data));
     tnOp(f.join('\u0001'));
   }
   function tnTake(c) {
     tnOp('-\u0001' + c.__id);
-    if (!tnS || c._attrs === undefined) return;
-    var st = [c];
-    while (st.length) {
-      var n = st.pop();
-      n._tn = 0;
-      tnMap.delete(n.__id);
-      for (var i = 0; i < n._c.length; i++) if (n._c[i]._attrs !== undefined) st.push(n._c[i]);
-      if (n._sr) st.push(n._sr);
-    }
+    if (c.nodeType === 1) NT.untell(c);
   }
   // the document's tree, after R
   function tnTell() {
-    tnS = rsxSession; tnDoc = doc; tnMap = new Map(); tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; tnWhole = rxWhole;
+    tnS = rsxSession; tnDoc = doc; tnLate = new Set(); tnSpec = new Set(); tnSt = new Set(); tnStG = -1; tnWhole = rxWhole;
     var f = ['+', doc.__id, 0];
-    for (var i = 0; i < doc._c.length; i++) if (doc._c[i]._attrs !== undefined) tnTree(doc._c[i], f);
+    for (var c = doc.firstElementChild; c; c = c.nextElementSibling) tnTree(c, f);
     rsxOps.push(f.join('\u0001'));
     tnN.told++;
   }
@@ -8067,7 +8118,7 @@
     if (tnSpecG !== generation) { tnSpecG = generation; tnSpec.forEach(function (n) { if (!l.has(n)) tnDrawnTell(n); }); }
     if (!l.size && tnWhole === rxWhole) return;
     var base = resolveURL('');
-    if (base !== tnBase) { tnBase = base; tnMap.forEach(function (n) { if (n.localName === 'img') l.add(n); }); }
+    if (base !== tnBase) { tnBase = base; NT.elements(doc, 'img').forEach(function (n) { l.add(n); }); shadowRoots.forEach(function (r) { NT.elements(r, 'img').forEach(function (n) { if (n._tn === tnS) l.add(n); }); }); }
     l.forEach(function (n) {
       tnDrawnTell(n);
       tnPartOf(n);
@@ -8088,7 +8139,7 @@
     rsxOps.push('i\u0001' + n.__id + '\u0001' + (o.w ? rsxClean(JSON.stringify(o)) : ''));
   }
   function tnDrawnTell(n) {
-    if (n._tn !== tnS || n._attrs === undefined) { tnSpec.delete(n); return; }
+    if (n._tn !== tnS || n.nodeType !== 1) { tnSpec.delete(n); return; }
     if (n.localName === 'canvas' && n.namespaceURI === HTML_NS) tnCanvas(n);
     // (animations and transitions that run: R, and the values they give it
     // now, m; letters for a reason when those are not to be had)
@@ -8108,7 +8159,7 @@
     return (function walk(n) {
       var o = String(n.__id), t = n.nodeType;
       if (t === 3) return o + '=' + rsxClean(n._data) + '/';
-      if (t === 1) { o += '<' + (n.namespaceURI === HTML_NS ? '' : n.namespaceURI === SVG_NS ? 's' : 'x') + ':' + n.localName; for (var a = 0; a < n._attrs.length; a++) o += ' ' + rsxClean(n._attrs[a].name) + '=' + rsxClean(n._attrs[a]._v); }
+      if (t === 1) { o += '<' + (n.namespaceURI === HTML_NS ? '' : n.namespaceURI === SVG_NS ? 's' : 'x') + ':' + n.localName; for (var a = 0, at = NT.pairs(n); a < at.length; a += 2) o += ' ' + rsxClean(at[a]) + '=' + rsxClean(at[a + 1]); }
       if (n._sr) o += '\n#' + walk(n._sr);
       // (the children in the flat tree, where they are others)
       if (n._sr || (t === 1 && n.localName === 'slot' && n.namespaceURI === HTML_NS && shadowRootOf(n) && shadowRootOf(n)._slotMode !== 'manual')) o += ' ~' + flatKids(n).filter(function (k) { return k.nodeType === 1 || k.nodeType === 3; }).map(function (k) { return k.__id; }).join(',');
@@ -8171,7 +8222,7 @@
       rsxOps = [];
       if (typeof ans === 'string' && ans !== '!' && /^[\d,]*$/.test(ans)) {
         var out = [], l = ans ? ans.split(',') : out;
-        for (var i = 0; i < l.length; i++) out.push(tnMap.get(+l[i]));
+        for (var i = 0; i < l.length; i++) out.push(NT.byId(+l[i]));
         return out;
       }
       // (a new host, after a snapshot: told again; one without the table)
@@ -8221,16 +8272,7 @@
   function elementById(root, id) {
     id = String(id);
     if (!id) return null;
-    var stack = [], c = root._c, i;
-    for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
-    while (stack.length) {
-      var n = stack.pop(), at = n._attrs;
-      if (at === undefined) continue;
-      for (i = 0; i < at.length; i++) if (at[i].name === 'id') { if (at[i]._v === id) return n; break; }
-      c = n._c;
-      for (i = c.length - 1; i >= 0; i--) stack.push(c[i]);
-    }
-    return null;
+    return NT.find(root, id);
   }
 
   var hoverEl = null;
@@ -9311,11 +9353,11 @@
     if (o.tag !== null && o.tag[e.localName] === true) return true;
     if (o.root && e === doc.documentElement) return true;
     if (!o.rest) return false;
-    var at = e._attrs;
-    for (var i = 0; i < at.length; i++) {
-      var n = at[i].name;
+    var at = NT.pairs(e);
+    for (var i = 0; i < at.length; i += 2) {
+      var n = at[i];
       if (o.attr !== null && o.attr[n] === true) return true;
-      if (n === 'id') { if (o.id !== null && o.id[at[i]._v] === true) return true; }
+      if (n === 'id') { if (o.id !== null && o.id[at[i + 1]] === true) return true; }
       else if (n === 'class' && o.cls !== null) { var cs = classSet(e); for (var c in cs) if (o.cls[c] === true) return true; }
     }
     return false;
@@ -9326,9 +9368,9 @@
     if (keys[e.localName] || (e === doc.documentElement && keys[':root'])) return true;
     var id = e.getAttribute('id');
     if (id && keys['#' + id]) return true;
-    var at = e._attrs;
-    for (var i = 0; i < at.length; i++) {
-      var n = at[i].name;
+    var at = NT.pairs(e);
+    for (var i = 0; i < at.length; i += 2) {
+      var n = at[i];
       if (keys['[' + n]) return true;
       if (n === 'class') { classSet(e); var cl = e._clsD; for (var j = 0; j < cl.length; j++) if (keys[cl[j]]) return true; }
     }
@@ -9586,7 +9628,7 @@
     if (el.namespaceURI !== HTML_NS && el.localName !== el.localName.toLowerCase()) take(el.localName.toLowerCase());
     take('*');
     if (el.parentNode && el.parentNode.nodeType === 9) take(':root');
-    for (var a = 0; a < el._attrs.length; a++) take('[' + el._attrs[a].name.toLowerCase());
+    for (var a = 0, at = NT.pairs(el); a < at.length; a += 2) take('[' + at[a].toLowerCase());
   }
 
   // the cascaded declarations of an element: {name: value} after
@@ -9835,16 +9877,16 @@
     }
     var html = el.namespaceURI === HTML_NS;
     var key = ps + '\u0001' + el.localName + (html ? '' : '\u0001' + el.namespaceURI);
-    var at = el._attrs;
-    for (var a = 0; a < at.length; a++) {
-      var an = at[a].name;
+    var at = NT.pairs(el);
+    for (var a = 0; a < at.length; a += 2) {
+      var an = at[a];
       // (its value is asked of each element; that it has one puts the
       // rules for it among its kind's candidates)
       if (an === 'style') { if (sa.style === 1) key += '\u0001style'; continue; }
       if (!html) an = an.toLowerCase();
       // (an id no selector names tells elements apart for no rule: AG Grid
       // gives every checkbox one of its own, a new signature per row)
-      if (an === 'class' || sa[an] === 1 || (an === 'id' && sa['#' + String(at[a]._v).toLowerCase()] === 1)) key += '\u0001' + an + '\u0002' + at[a]._v;
+      if (an === 'class' || sa[an] === 1 || (an === 'id' && sa['#' + String(at[a + 1]).toLowerCase()] === 1)) key += '\u0001' + an + '\u0002' + at[a + 1];
     }
     var id = sigIds.get(key);
     if (id === undefined) {
@@ -9871,8 +9913,8 @@
     if (el.namespaceURI !== HTML_NS && ln !== ln.toLowerCase() && (l = idx[ln.toLowerCase()])) for (i = 0; i < l.length; i++) { w = l[i]; if (w.multi) { if (w.cs === stamp) continue; w.cs = stamp; } out.push(w); }
     if ((l = idx['*'])) for (i = 0; i < l.length; i++) { w = l[i]; if (w.multi) { if (w.cs === stamp) continue; w.cs = stamp; } out.push(w); }
     if (el.parentNode && el.parentNode.nodeType === 9 && (l = idx[':root'])) for (i = 0; i < l.length; i++) { w = l[i]; if (w.multi) { if (w.cs === stamp) continue; w.cs = stamp; } out.push(w); }
-    var at = el._attrs;
-    for (var a = 0; a < at.length; a++) if ((l = idx['[' + at[a].name.toLowerCase()])) for (i = 0; i < l.length; i++) { w = l[i]; if (w.multi) { if (w.cs === stamp) continue; w.cs = stamp; } out.push(w); }
+    var at = NT.pairs(el);
+    for (var a = 0; a < at.length; a += 2) if ((l = idx['[' + at[a].toLowerCase()])) for (i = 0; i < l.length; i++) { w = l[i]; if (w.multi) { if (w.cs === stamp) continue; w.cs = stamp; } out.push(w); }
   }
   // The names a selector needs among its subject's ancestors: the classes,
   // ids and types of its compounds that a descendant or child combinator
@@ -10448,8 +10490,8 @@
   }
   // the declarations el's attributes stand for, as rxInlineOf writes them
   function rxHintOf(el, html) {
-    var hint = '', at = el._attrs, has = html && (el.localName === 'td' || el.localName === 'th');
-    for (var i = 0; i < at.length && !has; i++) { var an = at[i].name; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
+    var hint = '', at = NT.pairs(el), has = html && (el.localName === 'td' || el.localName === 'th');
+    for (var i = 0; i < at.length && !has; i += 2) { var an = at[i]; has = html ? HINT_ATTRS[an.toLowerCase()] === 1 : SVG_PRES_ATTR[an] === 1 || an === 'width' || an === 'height'; }
     if (has) {
       var ho = {};
       presentationalHints(el, ho);
@@ -10564,7 +10606,7 @@
       if (!tried) tried = new Set();
       if (rxStarts(hl, tried)) return rxRender(n, parentStyle, tried);
       for (var i = 0; i < hl.length; i++) {
-        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = tnMap.get(id);
+        var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = NT.byId(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
         var pel = flatParent(el), pcs = null;
         if (pel) {
@@ -10614,16 +10656,16 @@
     for (var i = 0; i < hl.length; i++) {
       var hp = hl[i].split(','), el;
       if (hp[5] === 'g') {
-        el = tnMap.get(+hp[0]);
+        el = NT.byId(+hp[0]);
         if (el && !tried.has('g' + hp[0])) { tried.add('g' + hp[0]); rxSizeTell(el); any = true; }
         continue;
       }
       if (hp[5] === 'b') {
-        el = tnMap.get(+hp[0]);
+        el = NT.byId(+hp[0]);
         if (el && !tried.has('b' + hp[0])) { tried.add('b' + hp[0]); rxBoxTell(el); any = true; }
         continue;
       }
-      if ((!hp[2] && hp[5] !== 'a') || !(el = tnMap.get(+hp[0])) || tried.has(el) || !el.isConnected) continue;
+      if ((!hp[2] && hp[5] !== 'a') || !(el = NT.byId(+hp[0])) || tried.has(el) || !el.isConnected) continue;
       tried.add(el);
       var pel = flatParent(el), pcs = pel ? computedCache.map[pel.__id] : null;
       if (!pel) continue;
@@ -10899,10 +10941,10 @@
       // an outer svg's size: a chart's paths differ in d alone, and each
       // was styled again from the start)
       var svgEl = el.namespaceURI === SVG_NS, outerSvg = svgEl && el.localName === 'svg';
-      for (var ak = 0; ak < el._attrs.length; ak++) {
-        var an = el._attrs[ak].name;
+      for (var ak = 0, at = NT.pairs(el); ak < at.length; ak += 2) {
+        var an = at[ak];
         if (html ? !HINT_ATTRS[an.toLowerCase()] : svgEl ? !SVG_PRES_ATTR[an] && !(outerSvg && (an === 'width' || an === 'height')) : an === 'class' || an === 'id' || an === 'style' || an.slice(0, 5) === 'data-' || an.slice(0, 5) === 'aria-') continue;
-        ckPost += '|' + an + '=' + el._attrs[ak]._v;
+        ckPost += '|' + an + '=' + at[ak + 1];
       }
       // (a cell's hints come from its table's attributes too)
       if (html && (el.localName === 'td' || el.localName === 'th')) {
@@ -11126,11 +11168,11 @@
     if (el.namespaceURI === SVG_NS) {
       // (one pass over the attributes: a path has three or four, and asking
       // for each of the fourteen names was a fifth of a chart's styling)
-      var sa = el._attrs;
-      for (var i = 0; i < sa.length; i++) {
-        var an = sa[i].name;
+      var sa = NT.pairs(el);
+      for (var i = 0; i < sa.length; i += 2) {
+        var an = sa[i];
         if (SVG_PRES_ATTR[an] !== 1 || out[an] !== undefined) continue;
-        var av = sa[i]._v;
+        var av = sa[i + 1];
         if (SVG_PRES_LEN[an] === 1 && /^\s*[-+]?(\d+\.?\d*|\.\d+)(e[-+]?\d+)?\s*$/i.test(av)) av = String(av).trim() + 'px';
         out[an] = av;
       }
@@ -13155,10 +13197,10 @@
   // an element's aria-* attributes as one object (null: none), so that
   // axOf's twenty state lookups do not each walk the attribute list
   function axAriaOf(n) {
-    var a = n._attrs, m = null;
-    for (var i = 0; i < a.length; i++) {
-      var k = a[i].name;
-      if (k.length > 5 && k.charCodeAt(4) === 45 && k.charCodeAt(0) === 97 && k.lastIndexOf('aria-', 0) === 0) { if (!m) m = {}; m[k] = a[i]._v; }
+    var a = NT.pairs(n), m = null;
+    for (var i = 0; i < a.length; i += 2) {
+      var k = a[i];
+      if (k.length > 5 && k.charCodeAt(4) === 45 && k.charCodeAt(0) === 97 && k.lastIndexOf('aria-', 0) === 0) { if (!m) m = {}; m[k] = a[i + 1]; }
     }
     return m;
   }
@@ -13247,7 +13289,7 @@
     function walk(n, depth) {
       for (var i = 0; i < n._c.length; i++) {
         var k = n._c[i];
-        if (k._attrs === undefined) continue;
+        if (k.nodeType !== 1) continue;
         if (axHidden(k)) continue;
         var ax = axOf(k);
         if (ax && ax.h) continue;
@@ -13332,11 +13374,11 @@
   // null for none
   function nodeAttrs(n) {
     var a = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
+    for (var i = 0, at = NT.pairs(n); i < at.length; i += 2) {
+      var an = at[i];
       // (data-expected-* and data-offset-*: WPT check-layout's answers, which
       // css-layout.mjs checks a page Chromium cannot lay out against)
-      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = n._attrs[i]._v; }
+      if (RENDER_ATTRS[an] || an.slice(0, 5) === 'data-' && (an === 'data-testid' || /^data-(expected|offset)-/.test(an))) { if (!a) a = {}; a[an] = at[i + 1]; }
     }
     if (n.localName === 'input' || n.localName === 'textarea' || n.localName === 'select') {
       if (!a) a = {};
@@ -14893,7 +14935,7 @@
       var p = st.plan; if (!p || p.on.length < 100) return;
       var cnt = {}, mode = 0, mc = 0;
       p.pitch.forEach(function (v) { cnt[v] = (cnt[v] || 0) + 1; if (cnt[v] > mc) { mc = cnt[v]; mode = v; } });
-      var odd = []; p.pitch.forEach(function (v, i) { if (v !== mode && p.src[i]._attrs !== undefined) odd.push(i + ':' + v); });
+      var odd = []; p.pitch.forEach(function (v, i) { if (v !== mode && p.src[i].nodeType === 1) odd.push(i + ':' + v); });
       var runs = [], a = -1; for (var i = 0; i <= p.on.length; i++) { var on = i < p.on.length && p.on[i]; if (on && a < 0) a = i; if (!on && a >= 0) { runs.push(a + '-' + (i - 1)); a = -1; } }
       o.push('mode ' + mode + ' odd ' + odd.slice(0, 20).join(' ') + ' on ' + runs.join(','));
     });
@@ -15055,9 +15097,8 @@
     var out = '', texts = [], els = 0, ok = true;
     (function walk(e, pi) {
       if (!ok) return;
-      var at = e._attrs;
-      if (at === undefined) {
-        var nt = e.nodeType;
+      var nt = e.nodeType, at = nt === 1 ? NT.pairs(e) : null;
+      if (nt !== 1) {
         if (nt !== 3 && nt !== 4) return;
         var t = e._data;
         if (!t) return;
@@ -15071,8 +15112,8 @@
       // table under its wrapper, walked at every render)
       if (els > 300 || e.namespaceURI !== HTML_NS || VIRT_LEAF[e.localName] === 1 || e._sr || e._ab || (e._waapi && e._waapi.length)) { ok = false; return; }
       var me = els++, s = '<' + e.localName;
-      for (var a = 0; a < at.length; a++) {
-        var nm = at[a].name, v = at[a]._v;
+      for (var a = 0; a < at.length; a += 2) {
+        var nm = at[a], v = at[a + 1];
         if (nm === 'class') s += ' class=' + v;
         else if (nm === 'style') { if (v.indexOf('var(') >= 0) { ok = false; return; } s += ' style=' + v; }
         else if (nm === 'id') { if (R.ids[v]) s += ' id=' + v; }
@@ -15264,7 +15305,7 @@
   function virtBase(n, cs, src, st, R, wk, ctx) {
     var b = st.base, len = src.length, ws = cs['white-space'] || '', i, e;
     if (b && b.wk === wk && b.ctx === ctx && b.ver === st.ver && b.len === len && b.ws === ws) {
-      for (i = 0; i < len; i++) { e = src[i]; if (b.src[i] !== e || b.rv[i] !== (e._attrs !== undefined ? e._rv : e._data)) break; }
+      for (i = 0; i < len; i++) { e = src[i]; if (b.src[i] !== e || b.rv[i] !== (e.nodeType === 1 ? e._rv : e._data)) break; }
       if (i === len) { vstat.base++; return b; }
     }
     var cull = new Array(len), pitch = new Array(len), pos = new Array(len + 1), unk = [], sigs = new Array(len), rv = new Array(len), seen = {}, guess = false;
@@ -15275,7 +15316,7 @@
     for (i = 0; i < len; i++) {
       e = src[i];
       var p = -1, cu = false;
-      if (e._attrs === undefined) {
+      if (e.nodeType !== 1) {
         rv[i] = e._data;
         // (white space between the rows: nothing; anything else: all of them)
         if ((e.nodeType === 3 || e.nodeType === 4) && !/[^ \t\n\r\f]/.test(e._data) && !/^pre|^break/.test(ws)) { cull[i] = true; pitch[i] = 0; pos[i + 1] = pos[i]; sigs[i] = null; continue; }
@@ -15331,7 +15372,7 @@
     var last = st.plan;
     if (y0 !== null && last && last.wk === wk && virtSameKids(last.src, src)) {
       var lo2 = y0 - h / 2, hi2 = y0 + 1.5 * h, keep = true;
-      for (i = 0; i < len && keep; i++) if (!last.on[i] && pos[i + 1] > lo2 && pos[i] < hi2 && src[i]._attrs !== undefined) keep = false;
+      for (i = 0; i < len && keep; i++) if (!last.on[i] && pos[i + 1] > lo2 && pos[i] < hi2 && src[i].nodeType === 1) keep = false;
       if (keep) { for (i = 0; i < len; i++) if (last.on[i]) on[i] = true; }
       else last = null;
     } else last = null;
@@ -15339,15 +15380,15 @@
     if (last) {}
     else if (y0 !== null) {
       var lo = y0 - h, hi = y0 + 2 * h;
-      for (i = 0; i < len; i++) if (!on[i] && pos[i + 1] > lo && pos[i] < hi && src[i]._attrs !== undefined) on[i] = true;
+      for (i = 0; i < len; i++) if (!on[i] && pos[i + 1] > lo && pos[i] < hi && src[i].nodeType === 1) on[i] = true;
     } else {
       // (where the box is not known yet: its first viewports, by the guess)
-      for (i = 0; i < len && pos[i] < 2 * h; i++) if (src[i]._attrs !== undefined) on[i] = true;
+      for (i = 0; i < len && pos[i] < 2 * h; i++) if (src[i].nodeType === 1) on[i] = true;
       guess = true;
     }
     // (a rendered child of no known pitch: the next one renders too, so
     // that the layout gives its pitch)
-    for (i in unk) { i = +i; if (on[i]) for (var nk = i + 1; nk < len; nk++) if (src[nk]._attrs !== undefined) { on[nk] = true; break; } }
+    for (i in unk) { i = +i; if (on[i]) for (var nk = i + 1; nk < len; nk++) if (src[nk].nodeType === 1) { on[nk] = true; break; } }
     // the runs left out, as their heights: what the plan is known by
     var runs = [], a = -1;
     for (i = 0; i <= len; i++) {
@@ -15366,7 +15407,7 @@
   // for y in [scrollAbove(n), scrollAbove(n) + viewport.h)
   function scrollAbove(n) {
     var sy = 0;
-    for (var q = n; q && q._attrs !== undefined; q = q.parentNode) sy += q._sTop || 0;
+    for (var q = n; q && q.nodeType === 1; q = q.parentNode) sy += q._sTop || 0;
     return sy;
   }
   // n's children at a render: the plan, or null for all of them
@@ -15378,12 +15419,12 @@
     // box's own height says nothing: a scroller's is the viewport's)
     if (src.length < VIRT_MIN) return virtDrop(n);
     var vk = 0;
-    for (var vi = 0; vi < src.length && vk < VIRT_MIN; vi++) if (src[vi]._attrs !== undefined) vk++;
+    for (var vi = 0; vi < src.length && vk < VIRT_MIN; vi++) if (src[vi].nodeType === 1) vk++;
     if (vk < VIRT_MIN) return virtDrop(n);
     // (with RX, children all absolutely or fixed placed: the host renders
     // such a box itself, its children told, rxTell; no rows left out)
     var outOnly = rxOn;
-    for (var oi = 0; oi < src.length && outOnly; oi++) if (src[oi]._attrs !== undefined) { var op = computedOf(src[oi]).position; outOnly = op === 'absolute' || op === 'fixed'; }
+    for (var oi = 0; oi < src.length && outOnly; oi++) if (src[oi].nodeType === 1) { var op = computedOf(src[oi]).position; outOnly = op === 'absolute' || op === 'fixed'; }
     if (outOnly !== (n._rxOut === true)) rxSaw(n);
     if (outOnly) { n._rxOut = true; return virtDrop(n); }
     if (n._rxOut) n._rxOut = false;
@@ -15413,14 +15454,14 @@
         var sigs = plan.base && plan.base.src === src ? plan.base.sigs : null;
         for (j = 0; j < len && !reps.over; j++) {
           var se = src[j];
-          if (se._attrs === undefined) continue;
+          if (se.nodeType !== 1) continue;
           var ss = sigs ? sigs[j] : virtSig(se, R);
           if (ss !== null && rseen[ss]) continue;
           if (ss !== null) rseen[ss] = true;
           reps.push(se);
           if (reps.length > 40) reps.over = true;
         }
-        for (j = 0; j < len; j++) if (plan.on[j] && src[j]._attrs !== undefined) bands[j] = virtBand(src[j]);
+        for (j = 0; j < len; j++) if (plan.on[j] && src[j].nodeType === 1) bands[j] = virtBand(src[j]);
         // where the box starts: a rendered child's top less what is above it
         st.top = null;
         for (j = 0; j < len; j++) if (bands[j]) { st.top = bands[j][0] - plan.pos[j]; break; }
@@ -15429,13 +15470,13 @@
         for (j = 0; j < len; j++) {
           if (!plan.on[j]) continue;
           var bd = bands[j], e = src[j];
-          if (e._attrs === undefined) continue;
+          if (e.nodeType !== 1) continue;
           var sig = virtSig(e, R), same = e._vpr === e._rv && e._vpk === tk;
           if (sig !== null) { var tr = st.tried[tk] || (st.tried[tk] = {}); if (!tr[sig]) { tr[sig] = true; st.ver++; } }
           // (nothing laid out: nothing to its height)
           if (!bd) { if (!boxes[e.__id] && (e._vp !== 0 || !same)) { e._vp = 0; e._vpr = e._rv; e._vpk = tk; st.ver++; } continue; }
           var nx = -1;
-          for (var k = j + 1; k < len; k++) { if (!plan.on[k]) break; if (src[k]._attrs !== undefined) { nx = k; break; } }
+          for (var k = j + 1; k < len; k++) { if (!plan.on[k]) break; if (src[k].nodeType === 1) { nx = k; break; } }
           // (the last before a run left out: its height is not its pitch in
           // a collapsed table, the border below it is shared; the plan
           // renders the next one too while its pitch is not known)
@@ -15443,7 +15484,7 @@
           // (the first after a run left out, in a table: the border above
           // it is not shared with a row as it is in the full table, so the
           // top of its band is not where it is there)
-          if (p >= 0 && plan.tbl) { for (var pv = j - 1; pv >= 0 && src[pv]._attrs === undefined; pv--); if (pv >= 0 && !plan.on[pv]) p = -1; }
+          if (p >= 0 && plan.tbl) { for (var pv = j - 1; pv >= 0 && src[pv].nodeType !== 1; pv--); if (pv >= 0 && !plan.on[pv]) p = -1; }
           if (p < 0) continue;
           if (e._vp !== p || !same) { e._vp = p; e._vpr = e._rv; e._vpk = tk; st.ver++; }
           if (sig === null) continue;
@@ -15464,7 +15505,7 @@
         // (a scroll: only when the viewport, half a viewport either way,
         // reaches a child left out)
         var y0 = st.top === null ? 0 : scrollAbove(n) - st.top, lo = y0 - viewport.h / 2, hi = y0 + 1.5 * viewport.h;
-        for (j = 0; j < len && !again; j++) if (!plan.on[j] && plan.pos[j + 1] > lo && plan.pos[j] < hi && src[j]._attrs !== undefined) again = true;
+        for (j = 0; j < len && !again; j++) if (!plan.on[j] && plan.pos[j + 1] > lo && plan.pos[j] < hi && src[j].nodeType === 1) again = true;
       }
       if (again) {
         st.why = measure ? 'layout' : 'scroll';
@@ -15922,12 +15963,12 @@
     var ownPar = outer && svgOwnPar(n) ? svgBoxSize(n) : null;
     if (ownPar) s += ' viewBox="0 0 ' + fmtNum(ownPar.w) + ' ' + fmtNum(ownPar.h) + '"';
     var box = null;
-    for (var i = 0; i < n._attrs.length; i++) {
-      var an = n._attrs[i].name;
+    for (var i = 0, at = NT.pairs(n); i < at.length; i += 2) {
+      var an = at[i];
       if (an === 'class' || an === 'style' || SVG_PAINT.indexOf(an) >= 0 || SVG_STOP.indexOf(an) >= 0) continue;
       if (sized && (an === 'width' || an === 'height')) continue;
       if (ownPar && (an === 'viewBox' || an === 'preserveAspectRatio')) continue;
-      var av = n._attrs[i]._v;
+      var av = at[i + 1];
       // a shape's length in % (React Flow's background rect, 100%) of the
       // outer svg's size, which the host's SVG parser does not resolve
       if (!outer && SVG_PCT[an] && /%\s*$/.test(av)) {
@@ -17504,6 +17545,7 @@
       var p = cls.prototype;
       var conn = p.connectedCallback, disc = p.disconnectedCallback, attr = p.attributeChangedCallback;
       var observed = cls.observedAttributes || [];
+      NT.tagBits(name.toLowerCase(), HTML_NS, TB_HOOK | TB_EAGER | TB_OWN);
       if (conn) p._connected = function () { conn.call(this); };
       if (disc) p._disconnected = function () { disc.call(this); };
       if (attr) p._attrHook = function (n, o, v) { if (observed.indexOf(n) >= 0) attr.call(this, n, o, v); };
@@ -17904,7 +17946,7 @@
     if (base && base.getAttribute('href')) doc._base = joinURL(base.getAttribute('href'), doc._url);
     // the page's own scripts are the host's to run (__scripts): already
     // started, so moving one later does not run it again
-    eachElement(doc, function (e) { if (e._parser) { e._parser = false; if (e.localName === 'script') e._started = true; } });
+    NT.elements(doc, 'script').forEach(function (e) { if (e._parser) { e._parser = false; e._started = true; } });
     doc.readyState = 'loading';
     return 'ok';
   };
@@ -18051,7 +18093,7 @@
     calm.places.push(n, type === 'attributes' ? x.attributeName : type === 'childList' ? '<' : '#');
   }
   function calmStir(s, t, kids) {
-    if (!s) s = { since: t, last: -1, turns: 0, kids: 0, grew: false, born: nextNodeId };
+    if (!s) s = { since: t, last: -1, turns: 0, kids: 0, grew: false, born: NT.nextId() };
     if (s.last !== t) { s.turns++; s.grew = false; }
     s.last = t;
     if (kids > s.kids) { s.grew = true; s.kids = kids; }
@@ -18415,7 +18457,7 @@
     };
     ShadowRoot.prototype.setHTMLUnsafe = EP.setHTMLUnsafe;
     Document.parseHTMLUnsafe = function (html) { return new DOMParser().parseFromString(String(html), 'text/html'); };
-    function openTag(c) { var t = '<' + c._qname; for (var i = 0; i < c._attrs.length; i++) t += ' ' + c._attrs[i].name + '="' + escapeAttr(c._attrs[i]._v) + '"'; return t + '>'; }
+    function openTag(c) { var t = '<' + c._qname; for (var i = 0, at = NT.pairs(c); i < at.length; i += 2) t += ' ' + at[i] + '="' + escapeAttr(at[i + 1]) + '"'; return t + '>'; }
     function htmlWithShadows(node, o) {
       var roots = (o && o.shadowRoots) || [], ser = o && o.serializableShadowRoots, out = '';
       var kids = node.nodeType === 1 && node.localName === 'template' && node.content ? node.content._c : node._c;
