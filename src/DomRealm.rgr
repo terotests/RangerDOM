@@ -19,7 +19,8 @@
 ; and reads back what changed: `changed` and `snapshot` (the document as
 ; HTML, every element with data-rd="<id>", the id `input` targets take),
 ; `messages` (what the page asked of the host, JSON: open a URL, fetch one,
-; console lines, errors) and `dueIn` (when to tick next).
+; console lines, errors) and `dueIn` (when to tick next). A host that only
+; wants the finished page calls `settle` in place of waiting and ticking.
 ;
 ; What a realm costs before it has a page can be paid ahead: `setup` runs
 ; its scripts, `saved` gives the result as text and `restore` makes another
@@ -274,6 +275,43 @@ class DomRealm {
             return 0
         }
         return (to_int (unwrap d))
+    }
+
+    ; The page's own work run to its end without waiting for its timers: the
+    ; clock jumps to the next one that is due, again and again, and Date
+    ; with it (webapi.js __calm). For a host nobody watches and with no
+    ; answer on its way to the page. True when the page is done: it has not
+    ; changed, and will not, for `quiet` ms of its time (a place that
+    ; changes for ever does not count). False when the host has to go on
+    ; first: messages to answer, or the page to lay out.
+    fn settle:boolean (quiet:double) {
+        def spent:double 0.0
+        while true {
+            def next:double (this.calm(quiet spent))
+            if (next < 0.0) {
+                return (next > -1.5)
+            }
+            spent = (spent + next)
+            engine.vm.clock_ahead = (engine.vm.clock_ahead + next)
+            this.tick(next)
+        }
+        return false
+    }
+
+    ; Whether the page is done as it is now (after a render, which starts
+    ; the transitions of what changed).
+    fn settled:boolean (quiet:double) {
+        def next:double (this.calm(quiet -1.0))
+        return ((next < 0.0) && (next > -1.5))
+    }
+
+    fn calm:double (quiet:double spent:double) {
+        def r:string (this.value(("__calm(" + (to_string quiet) + ", " + (to_string spent) + ")")))
+        def d@(optional):double (str2double r)
+        if (null? d) {
+            return -2.0
+        }
+        return (unwrap d)
     }
 
     ; ms until a timer is due, -1 when none is waiting.
