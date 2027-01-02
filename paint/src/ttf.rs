@@ -213,23 +213,23 @@ impl TtfFace {
         if !self.ok {
             return 0;
         }
-        let d = &self.data;
+        // (self.data at each read: a let of it is a copy of the font in C++)
         let t = self.cmap;
         if self.cmap_fmt == 12 {
-            let n = u32_at(d, t + 12);
+            let n = u32_at(&self.data, t + 12);
             let mut lo: i64 = 0;
             let mut hi: i64 = n;
             while lo < hi {
                 let m = (lo + hi) / 2;
                 let r = t + 16 + m * 12;
-                let s = u32_at(d, r);
-                let e = u32_at(d, r + 4);
+                let s = u32_at(&self.data, r);
+                let e = u32_at(&self.data, r + 4);
                 if ch < s {
                     hi = m;
                 } else if ch > e {
                     lo = m + 1;
                 } else {
-                    return (u32_at(d, r + 8) + (ch - s)) & 65535;
+                    return (u32_at(&self.data, r + 8) + (ch - s)) & 65535;
                 }
             }
             return 0;
@@ -237,28 +237,28 @@ impl TtfFace {
         if ch > 65535 {
             return 0;
         }
-        let segx2 = u16_at(d, t + 6);
+        let segx2 = u16_at(&self.data, t + 6);
         let ends = t + 14;
         let starts = ends + segx2 + 2;
         let deltas = starts + segx2;
         let ranges = deltas + segx2;
         let mut i: i64 = 0;
         while i < segx2 {
-            let end = u16_at(d, ends + i);
+            let end = u16_at(&self.data, ends + i);
             if ch > end {
                 i += 2;
                 continue;
             }
-            let start = u16_at(d, starts + i);
+            let start = u16_at(&self.data, starts + i);
             if ch < start {
                 return 0;
             }
-            let delta = u16_at(d, deltas + i);
-            let ro = u16_at(d, ranges + i);
+            let delta = u16_at(&self.data, deltas + i);
+            let ro = u16_at(&self.data, ranges + i);
             if ro == 0 {
                 return (ch + delta) & 65535;
             }
-            let g = u16_at(d, ranges + i + ro + 2 * (ch - start));
+            let g = u16_at(&self.data, ranges + i + ro + 2 * (ch - start));
             if g == 0 {
                 return 0;
             }
@@ -284,15 +284,14 @@ impl TtfFace {
         if g < 0 || g >= self.num_glyphs {
             return -1;
         }
-        let d = &self.data;
         let mut a: i64 = 0;
         let mut b: i64 = 0;
         if self.loca_long {
-            a = u32_at(d, self.loca + g * 4);
-            b = u32_at(d, self.loca + g * 4 + 4);
+            a = u32_at(&self.data, self.loca + g * 4);
+            b = u32_at(&self.data, self.loca + g * 4 + 4);
         } else {
-            a = u16_at(d, self.loca + g * 2) * 2;
-            b = u16_at(d, self.loca + g * 2 + 2) * 2;
+            a = u16_at(&self.data, self.loca + g * 2) * 2;
+            b = u16_at(&self.data, self.loca + g * 2 + 2) * 2;
         }
         if b <= a {
             return -1;
@@ -307,26 +306,25 @@ impl TtfFace {
         if o < 0 {
             return;
         }
-        let d = &self.data;
-        let nc = i16_at(d, o);
+        let nc = i16_at(&self.data, o);
         if nc >= 0 {
             let mut ends: Vec<i64> = Vec::new();
             for i in 0..nc {
-                ends.push(u16_at(d, o + 10 + i * 2));
+                ends.push(u16_at(&self.data, o + 10 + i * 2));
             }
             let mut npts: i64 = 0;
             if nc > 0 {
                 npts = ends[(nc - 1) as usize] + 1;
             }
-            let il = u16_at(d, o + 10 + nc * 2);
+            let il = u16_at(&self.data, o + 10 + nc * 2);
             let mut p = o + 12 + nc * 2 + il;
             let mut flags: Vec<i64> = Vec::new();
             while (flags.len() as i64) < npts {
-                let fl = u8_at(d, p);
+                let fl = u8_at(&self.data, p);
                 p += 1;
                 flags.push(fl);
                 if (fl & 8) != 0 {
-                    let r = u8_at(d, p);
+                    let r = u8_at(&self.data, p);
                     p += 1;
                     for _k in 0..r {
                         flags.push(fl);
@@ -338,7 +336,7 @@ impl TtfFace {
             for i in 0..npts {
                 let fl = flags[i as usize];
                 if (fl & 2) != 0 {
-                    let dx = u8_at(d, p);
+                    let dx = u8_at(&self.data, p);
                     p += 1;
                     if (fl & 16) != 0 {
                         v += dx;
@@ -346,7 +344,7 @@ impl TtfFace {
                         v -= dx;
                     }
                 } else if (fl & 16) == 0 {
-                    v += i16_at(d, p);
+                    v += i16_at(&self.data, p);
                     p += 2;
                 }
                 xs.push(v);
@@ -356,7 +354,7 @@ impl TtfFace {
             for i in 0..npts {
                 let fl = flags[i as usize];
                 if (fl & 4) != 0 {
-                    let dy = u8_at(d, p);
+                    let dy = u8_at(&self.data, p);
                     p += 1;
                     if (fl & 32) != 0 {
                         v += dy;
@@ -364,7 +362,7 @@ impl TtfFace {
                         v -= dy;
                     }
                 } else if (fl & 32) == 0 {
-                    v += i16_at(d, p);
+                    v += i16_at(&self.data, p);
                     p += 2;
                 }
                 ys.push(v);
@@ -388,18 +386,18 @@ impl TtfFace {
         } else if depth < 8 {
             let mut p = o + 10;
             loop {
-                let fl = u16_at(d, p);
-                let gi = u16_at(d, p + 2);
+                let fl = u16_at(&self.data, p);
+                let gi = u16_at(&self.data, p + 2);
                 p += 4;
                 let mut dx: f64 = 0.0;
                 let mut dy: f64 = 0.0;
                 if (fl & 1) != 0 {
-                    dx = i16_at(d, p) as f64;
-                    dy = i16_at(d, p + 2) as f64;
+                    dx = i16_at(&self.data, p) as f64;
+                    dy = i16_at(&self.data, p + 2) as f64;
                     p += 4;
                 } else {
-                    let bx = u8_at(d, p);
-                    let by = u8_at(d, p + 1);
+                    let bx = u8_at(&self.data, p);
+                    let by = u8_at(&self.data, p + 1);
                     dx = (if bx >= 128 { bx - 256 } else { bx }) as f64;
                     dy = (if by >= 128 { by - 256 } else { by }) as f64;
                     p += 2;
@@ -409,18 +407,18 @@ impl TtfFace {
                 let mut c: f64 = 0.0;
                 let mut dd: f64 = 1.0;
                 if (fl & 8) != 0 {
-                    a = (i16_at(d, p) as f64) / 16384.0;
+                    a = (i16_at(&self.data, p) as f64) / 16384.0;
                     dd = a;
                     p += 2;
                 } else if (fl & 64) != 0 {
-                    a = (i16_at(d, p) as f64) / 16384.0;
-                    dd = (i16_at(d, p + 2) as f64) / 16384.0;
+                    a = (i16_at(&self.data, p) as f64) / 16384.0;
+                    dd = (i16_at(&self.data, p + 2) as f64) / 16384.0;
                     p += 4;
                 } else if (fl & 128) != 0 {
-                    a = (i16_at(d, p) as f64) / 16384.0;
-                    b = (i16_at(d, p + 2) as f64) / 16384.0;
-                    c = (i16_at(d, p + 4) as f64) / 16384.0;
-                    dd = (i16_at(d, p + 6) as f64) / 16384.0;
+                    a = (i16_at(&self.data, p) as f64) / 16384.0;
+                    b = (i16_at(&self.data, p + 2) as f64) / 16384.0;
+                    c = (i16_at(&self.data, p + 4) as f64) / 16384.0;
+                    dd = (i16_at(&self.data, p + 6) as f64) / 16384.0;
                     p += 8;
                 }
                 // (offsets as points to match are rare; taken as zero)
