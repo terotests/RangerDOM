@@ -3133,6 +3133,7 @@
       var r = new ShadowRoot(this, init);
       this.shadowRoot = init && init.mode === 'closed' ? null : r;
       this._sr = r;
+      if (tnS && this._tn === tnS) { r._tn = tnS; tnMap.set(r.__id, r); tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001'); }
       rxSaw(this);
       shadowCount++;
       shadowRoots.push(r);
@@ -7621,9 +7622,18 @@
     n._tn = tnS;
     tnMap.set(n.__id, n);
     if (rxOn && (late || (html && RX_SAID.test(ln)) || n._sr || n._top || n._virt || n._tr || n._ab || n._anims || n._waapi || n.__s3d || n._sTop || n._sLeft || n._rxOut || doc._active === n)) { if (late) n._tnH = null; n._tnM = undefined; tnLate.add(n); }
-    for (var j = 0; j < k.length; j++) { var c = k[j]; if (c._attrs !== undefined) tnTree(c, f); else if (c.nodeType === 3) f.push('t', c.__id, rsxClean(c._data)); }
+    var sr = n._sr;
+    if (sr) {
+      sr._tn = tnS;
+      tnMap.set(sr.__id, sr);
+      f.push('R', sr.__id, sr._slotMode === 'manual' ? 'm' : '');
+      tnKids(sr._c, f);
+      f.push('/');
+    }
+    tnKids(k, f);
     f.push('/');
   }
+  function tnKids(k, f) { for (var j = 0; j < k.length; j++) { var c = k[j]; if (c._attrs !== undefined) tnTree(c, f); else if (c.nodeType === 3) f.push('t', c.__id, rsxClean(c._data)); } }
   function tnPut(p, c, at) {
     if (p !== tnDoc && p._tn !== tnS) return;
     var f = ['+', p.__id, 0], k = p._c, el = c._attrs !== undefined;
@@ -7641,6 +7651,7 @@
       n._tn = 0;
       tnMap.delete(n.__id);
       for (var i = 0; i < n._c.length; i++) if (n._c[i]._attrs !== undefined) st.push(n._c[i]);
+      if (n._sr) st.push(n._sr);
     }
   }
   // the document's tree, after R
@@ -7655,7 +7666,7 @@
   function tnHas(el) {
     if (!el || el._tn === tnS) return;
     var r = el, f = ['+', 0, 0];
-    while (r.parentNode && r.parentNode.nodeType === 1) r = r.parentNode;
+    for (var p = r.parentNode; p; p = r.parentNode) { if (p.nodeType === 1) r = p; else if (p.nodeType === 11 && p.host) r = p.host; else break; }
     tnTree(r, f);
     rsxOps.push(f.join('\u0001'));
   }
@@ -7726,7 +7737,10 @@
       var o = String(n.__id), t = n.nodeType;
       if (t === 3) return o + '=' + rsxClean(n._data) + '/';
       if (t === 1) { o += '<' + (n.namespaceURI === HTML_NS ? '' : n.namespaceURI === SVG_NS ? 's' : 'x') + ':' + n.localName; for (var a = 0; a < n._attrs.length; a++) o += ' ' + rsxClean(n._attrs[a].name) + '=' + rsxClean(n._attrs[a]._v); }
-      for (var i = 0; i < n._c.length; i++) if (n._c[i].nodeType === 1 || (t === 1 && n._c[i].nodeType === 3)) o += '\n' + walk(n._c[i]);
+      if (n._sr) o += '\n#' + walk(n._sr);
+      // (the children in the flat tree, where they are others)
+      if (n._sr || (t === 1 && n.localName === 'slot' && n.namespaceURI === HTML_NS && shadowRootOf(n) && shadowRootOf(n)._slotMode !== 'manual')) o += ' ~' + flatKids(n).filter(function (k) { return k.nodeType === 1 || k.nodeType === 3; }).map(function (k) { return k.__id; }).join(',');
+      for (var i = 0; i < n._c.length; i++) if (n._c[i].nodeType === 1 || (t !== 9 && n._c[i].nodeType === 3)) o += '\n' + walk(n._c[i]);
       return o + '/';
     })(doc);
   }
@@ -18000,7 +18014,7 @@
     var attach0 = EP.attachShadow;
     EP.attachShadow = function (init) {
       var r = attach0.call(this, init);
-      if (init) { r._slotMode = init.slotAssignment === 'manual' ? 'manual' : 'named'; r._clonable = !!init.clonable; r._serializable = !!init.serializable; }
+      if (init) { r._slotMode = init.slotAssignment === 'manual' ? 'manual' : 'named'; if (r._slotMode === 'manual' && tnS && r._tn === tnS) tnOp('b\u0001' + this.__id + '\u0001' + r.__id + '\u0001m'); r._clonable = !!init.clonable; r._serializable = !!init.serializable; }
       return r;
     };
     HTMLSlotElement.prototype.assign = function () {

@@ -1038,6 +1038,11 @@ impl DomStyle {
                         self.treeText(num(f[1]), f[2]);
                     }
                 }
+                "b" => {
+                    if f.len() >= 4 {
+                        self.treeShadow(num(f[1]), num(f[2]), f[3]);
+                    }
+                }
                 "h" => {
                     if f.len() >= 7 {
                         self.treeDrawn(&f);
@@ -1301,6 +1306,15 @@ impl DomStyle {
             let chg = self.table.nodes[k].chg;
             self.table.nodes[k] = TreeNode::new();
             self.table.nodes[k].chg = chg;
+            if f[i] == "R" {
+                self.table.nodes[k].kind = 4;
+                self.table.nodes[k].manual = f[i + 2] == "m";
+                self.table.nodes[k].up = p;
+                self.table.nodes[p].shadow = k;
+                open.push(k);
+                i += 3;
+                continue;
+            }
             if f[i] == "t" {
                 self.table.nodes[k].kind = 2;
                 self.table.nodes[k].data = f[i + 2].to_string();
@@ -1315,7 +1329,9 @@ impl DomStyle {
                 break;
             }
             let was = self.els[k].known;
-            let parent = if p == 0 { -1 } else if inDoc { 0 } else { self.ids[p] };
+            // (at the top of a shadow tree: no parent to the selectors)
+            let top1 = p == 0 || self.table.nodes[p].kind == 4;
+            let parent = if top1 { -1 } else if inDoc { 0 } else { self.ids[p] };
             let mut e = El::new(f[i + 3], f[i + 2].is_empty(), parent);
             let n = num(f[i + 4]);
             self.table.nodes[k].kind = 1;
@@ -1330,7 +1346,7 @@ impl DomStyle {
             }
             e.setClasses();
             e.known = true;
-            e.pslot = if inDoc { 0 } else { p };
+            e.pslot = if inDoc || top1 { 0 } else { p };
             e.bits = elBits(&e);
             let tagN = match self.tagNs.get(&e.tag) {
                 Some(&x) => x,
@@ -1349,6 +1365,85 @@ impl DomStyle {
             open.push(k);
         }
         self.table.mark(top, C_KIDS);
+    }
+
+    /// b: an empty shadow root attached to an element
+    fn treeShadow(&mut self, host: i64, id: i64, mode: &str) {
+        let h = match self.slot.get(&host) {
+            Some(&x) => x,
+            None => 0,
+        };
+        if h == 0 {
+            return;
+        }
+        let k = self.slotOf(id);
+        self.table.nodes[k] = TreeNode::new();
+        self.table.nodes[k].kind = 4;
+        self.table.nodes[k].manual = mode == "m";
+        self.table.nodes[k].up = h;
+        self.table.nodes[h].shadow = k;
+        self.table.mark(h, C_OWN);
+    }
+
+    /// the shadow root slot k is in, 0 none
+    pub fn treeRoot(&self, k: usize) -> usize {
+        let mut q = k;
+        while q > 0 && self.table.nodes[q].kind != 4 {
+            q = self.table.nodes[q].up;
+        }
+        q
+    }
+
+    fn treeSlotName(&self, k: usize, attr: &str) -> String {
+        if self.table.nodes[k].kind != 1 {
+            return String::new();
+        }
+        match self.els[k].attr(attr) {
+            Some(v) => v.clone(),
+            None => String::new(),
+        }
+    }
+
+    fn treeIsSlot(&self, k: usize) -> bool {
+        self.table.nodes[k].kind == 1 && self.els[k].html && self.els[k].tag == "slot"
+    }
+
+    /// the children of slot k where it is rendered (webapi.js flatKids): a
+    /// host's shadow tree, a <slot>'s assigned nodes, else its own
+    pub fn treeFlat(&self, k: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        let mut from = k;
+        if self.table.nodes[k].shadow > 0 {
+            from = self.table.nodes[k].shadow;
+        } else if self.treeIsSlot(k) {
+            let r = self.treeRoot(k);
+            if r > 0 {
+                let name = self.treeSlotName(k, "name");
+                // (the first of its name in the tree takes them)
+                let mut first = self.table.after(r, r, false);
+                while first > 0 && !(self.treeIsSlot(first) && self.treeSlotName(first, "name") == name) {
+                    first = self.table.after(r, first, false);
+                }
+                if first == k {
+                    let mut c = self.table.nodes[self.table.nodes[r].up].first;
+                    while c > 0 {
+                        if self.treeSlotName(c, "slot") == name {
+                            out.push(c);
+                        }
+                        c = self.table.nodes[c].next;
+                    }
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
+        }
+        let mut c = self.table.nodes[from].first;
+        while c > 0 {
+            out.push(c);
+            c = self.table.nodes[c].next;
+        }
+        out
     }
 
     fn treeTake(&mut self, id: i64) {
@@ -1966,6 +2061,23 @@ impl DomStyle {
                 i += 1;
             }
         }
+        if self.table.nodes[k].shadow > 0 {
+            out.push_str("\n#");
+            self.treeDumpOf(self.table.nodes[k].shadow, out);
+        }
+        let r = if self.treeIsSlot(k) { self.treeRoot(k) } else { 0 };
+        if self.table.nodes[k].shadow > 0 || (r > 0 && !self.table.nodes[r].manual) {
+            out.push_str(" ~");
+            let l = self.treeFlat(k);
+            let mut i = 0;
+            while i < l.len() {
+                if i > 0 {
+                    out.push_str(",");
+                }
+                out.push_str(&self.ids[l[i]].to_string());
+                i += 1;
+            }
+        }
         let mut c = self.table.nodes[k].first;
         while c > 0 {
             out.push_str("\n");
@@ -2251,6 +2363,19 @@ impl DomStyle {
         }
     }
 
+    /// the element over slot q, out of a shadow tree its host
+    fn treeOver(&self, q: usize) -> usize {
+        let p = self.els[q].pslot;
+        if p != 0 {
+            return p;
+        }
+        let u = self.table.nodes[q].up;
+        if u != 0 && self.table.nodes[u].kind == 4 {
+            return self.table.nodes[u].up;
+        }
+        0
+    }
+
     fn rxTouchUp(&mut self, k: usize) {
         let t = self.rxTick;
         let mut q = k;
@@ -2261,7 +2386,7 @@ impl DomStyle {
                 break;
             }
             self.rx[q].touch = t;
-            q = self.els[q].pslot;
+            q = self.treeOver(q);
             guard += 1;
         }
     }
@@ -3461,20 +3586,31 @@ impl DomStyle {
         }
     }
 
+    /// slot k and all under it styled again. (Not only what a walk has
+    /// drawn: webapi.js may draw k and ask for what is under it)
     fn rxDirtyDown(&mut self, k: usize) {
-        if k >= self.rx.len() || self.rx[k].state == 0 {
+        if k == 0 || k >= self.rx.len() {
             return;
         }
-        self.rx[k].dirty = true;
-        self.rx[k].overOnly = false;
-        self.rx[k].touch = self.rxTick;
-        let kids = self.rx[k].kids.clone();
-        for &code in kids.iter() {
-            if code % 4 != 1 {
-                if let Some(&ks) = self.slot.get(&(code / 4)) {
-                    self.rxDirtyDown(ks);
-                }
+        let t = self.rxTick;
+        let mut q = k;
+        loop {
+            if q < self.rx.len() {
+                self.rx[q].dirty = true;
+                self.rx[q].overOnly = false;
+                self.rx[q].touch = t;
             }
+            if self.table.nodes[q].first > 0 {
+                q = self.table.nodes[q].first;
+                continue;
+            }
+            while q != k && self.table.nodes[q].next == 0 {
+                q = self.table.nodes[q].up;
+            }
+            if q == k {
+                return;
+            }
+            q = self.table.nodes[q].next;
         }
     }
 

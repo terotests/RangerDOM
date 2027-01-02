@@ -10,7 +10,11 @@
 //!                          no document), before the node before (0: last).
 //!                          tree: for each element `e id ns tag n (name
 //!                          value)*n`, its children, `/`; for a text `t id
-//!                          data`. ns: "" HTML's, s SVG's, x another
+//!                          data`; a host's shadow root, before its
+//!                          children, `R id mode`, what is in it, `/` (mode
+//!                          m: slots assigned by script). ns: "" HTML's, s
+//!                          SVG's, x another
+//!   b host id mode         a shadow root attached, empty
 //!   - id                   a node taken out with all under it
 //!   = id name value        an attribute set
 //!   r id name              an attribute removed
@@ -47,7 +51,7 @@ use crate::dom_style::El;
 /// a place of the tree, beside the element in the same place of `els`
 pub struct TreeNode {
     /// 0 none (a place no node of the tree has), 1 an element, 2 a text, 3
-    /// the document
+    /// the document, 4 a shadow root (up: its host)
     pub kind: i64,
     /// its namespace: "" HTML's, "s" SVG's, "x" another
     pub ns: String,
@@ -63,6 +67,10 @@ pub struct TreeNode {
     pub why: String,
     /// it is drawn by webapi.js: for `why`, its tag or its attributes
     pub hole: bool,
+    /// a host's shadow root, 0 none
+    pub shadow: usize,
+    /// a shadow root whose slots a script assigns: not known here
+    pub manual: bool,
     /// :empty, as of the last treeSync
     pub empty: bool,
     /// its type's number (the names of a type counted for :nth-of-type())
@@ -73,7 +81,7 @@ pub struct TreeNode {
 
 impl TreeNode {
     pub fn new() -> TreeNode {
-        TreeNode { kind: 0, ns: String::new(), up: 0, first: 0, last: 0, prev: 0, next: 0, data: String::new(), why: String::new(), hole: false, empty: true, tagN: 0, chg: 0 }
+        TreeNode { kind: 0, ns: String::new(), up: 0, first: 0, last: 0, prev: 0, next: 0, data: String::new(), why: String::new(), hole: false, shadow: 0, manual: false, empty: true, tagN: 0, chg: 0 }
     }
 }
 
@@ -169,7 +177,7 @@ impl NodeTable {
 
     /// the next element after n in tree order under root, 0 none; over: not
     /// what is under n
-    fn after(&self, root: usize, n0: usize, over: bool) -> usize {
+    pub fn after(&self, root: usize, n0: usize, over: bool) -> usize {
         let mut n = n0;
         let mut skip = over;
         loop {
