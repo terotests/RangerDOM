@@ -1525,6 +1525,7 @@ impl DomStyle {
             let p = if open.is_empty() { top } else { open[open.len() - 1] };
             let inDoc = open.is_empty() && p != 0 && self.table.nodes[p].kind == 3;
             let chg = self.table.nodes[k].chg;
+            self.table.unhook(k);
             self.table.nodes[k] = TreeNode::new();
             self.table.nodes[k].chg = chg;
             if f[i] == "R" {

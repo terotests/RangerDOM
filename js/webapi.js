@@ -1255,21 +1255,21 @@
   // the class names in the document, as of one ancEpoch
   // (seen: the class attributes put in it, most are the same few hundred)
   var docClsCache = { d: null, set: null, seen: null };
-  function docClsOf(x, c) {
-    var v = attrOf(x, 'class');
+  function docClsPut(v, c) {
     if (!v || c.seen.has(v)) return;
     c.seen.add(v);
-    var cs = classSet(x), set = c.set;
-    for (var n in cs) if (set[n] !== true) { set[n] = true; docClsN++; }
+    var l = v.split(/[ \t\n\f\r]+/), set = c.set;
+    for (var i = 0; i < l.length; i++) if (l[i] && set[l[i]] !== true) { set[l[i]] = true; docClsN++; }
   }
+  // (read from the engine's table: no object made for the elements)
+  function docClsUnder(n, c) { for (var i = 0, l = NT.attrValues(n, 'class'); i < l.length; i++) docClsPut(l[i], c); }
   // (a count of the classes put in it, and of the sets made: unchanged,
   // there is no class the page did not have before)
   var docClsN = 0;
   function docClsAdd(e, deep) {
     var set = docClsCache.set;
     if (!set || docClsCache.d !== doc || !e.isConnected || e.ownerDocument !== doc) return;
-    docClsOf(e, docClsCache);
-    if (deep) eachElement(e, function (x) { docClsOf(x, docClsCache); });
+    if (deep && e.firstChild) docClsUnder(e, docClsCache); else docClsPut(attrOf(e, 'class'), docClsCache);
   }
   // keys (as keyedBy reads them) of which some element of the page can
   // have one: false when each is a class no element has
@@ -1289,7 +1289,7 @@
   function docClasses() {
     if (docClsCache.d === doc && docClsCache.set) return docClsCache.set;
     docClsCache = { d: doc, set: Object.create(null), seen: new Set() };
-    if (doc) eachElement(doc, function (e) { docClsOf(e, docClsCache); });
+    if (doc) docClsUnder(doc, docClsCache);
     docClsN++;
     return docClsCache.set;
   }
@@ -1999,9 +1999,15 @@
         return false;
       });
     };
+    T.attrValues = function (n, a) { var o = new Set(), v = n.__kind === 1 ? T.attr(n, a) : null; if (v !== null) o.add(v); T.elements(n).forEach(function (e) { if ((v = T.attr(e, a)) !== null) o.add(v); }); return Array.from(o); };
     T.kidElements = function (n) { return (n.__k || none).filter(function (k) { return k.__kind === 1; }); };
     T.kid = function (n, i) { return (n.__k && n.__k[i]) || null; };
-    T.byId = function (id) { return byId.get(id); };
+    // (the told ones; any other under root)
+    T.byId = function (id, root) {
+      var n = byId.get(id);
+      if (!n && root) for (n = root; n && n.__n !== id; n = after(n, root)) { var s = n.__s && T.byId(id, n.__s); if (s) return s; }
+      return n || undefined;
+    };
     T.find = function (n, id) { for (var k = after(n, n); k; k = after(k, n)) if (k.__kind === 1 && T.attr(k, 'id') === id) return k; return null; };
     T.setHost = function (r, h, manual) { hide(r, { __h: h, __m: !!manual }); hide(h, { __s: r }); r.__told = h.__told; if (r.__told) byId.set(r.__n, r); };
     T.setName = function (n, q, ns) { n.__t = tagOf(q, ns); };
@@ -2331,6 +2337,7 @@
         var out = [];
         var l = root === doc && !all && t === want && /^[a-z][a-z0-9-]*$/.test(want) ? tnKeyed(doc, oneKey(want), 'a') : null;
         if (l) return l;
+        if (!all && t === want && want.indexOf(':') < 0) return NT.elements(root, want);
         eachElement(root, function (e) { if (all || e.localName === want || e._qname === t) out.push(e); });
         return out;
       });
@@ -2379,8 +2386,20 @@
   function eachKeyed(root, keys, fn) {
     var l = root === doc ? tnKeyed(doc, keys, 'a') : null;
     if (l) { for (var i = 0; i < l.length; i++) fn(l[i]); return; }
-    var ks = keySplit(keys);
-    eachElement(root, function (e) { if (keyedIn(e, ks)) fn(e); });
+    var ks = keySplit(keys), f = [];
+    if (ks.root) { eachElement(root, function (e) { if (keyedIn(e, ks)) fn(e); }); return; }
+    for (var k in ks.tag) f.push(k, null, null, null);
+    for (k in ks.id) f.push(null, k, null, null);
+    for (k in ks.cls) f.push(null, null, k, null);
+    for (k in ks.attr) f.push(null, null, null, k);
+    l = NT.select(root, f);
+    for (i = 0; i < l.length; i++) if (keyedIn(l[i], ks)) fn(l[i]);
+  }
+  // fn for the elements under root with this local name, in tree order
+  // (found in the engine's table: the others get no object)
+  function eachTag(root, name, fn) {
+    var l = NT.elements(root, name);
+    for (var i = 0; i < l.length; i++) fn(l[i]);
   }
   // fn for each element under root in tree order, until it answers true
   // (fn may change the tree under the element it is at)
@@ -2424,7 +2443,7 @@
   function slotsOf(sr) {
     if (sr._slotGen === generation && sr._slots) return sr._slots;
     var m = {}, all = [];
-    eachElement(sr, function (e) { if (e.localName === 'slot' && e.namespaceURI === HTML_NS) { all.push(e); var nm = attrOf(e, 'name') || ''; if (!m[nm]) m[nm] = e; } });
+    eachTag(sr, 'slot', function (e) { if (e.namespaceURI === HTML_NS) { all.push(e); var nm = attrOf(e, 'name') || ''; if (!m[nm]) m[nm] = e; } });
     m._all = all;
     sr._slots = m; sr._slotGen = generation;
     return m;
@@ -3502,7 +3521,7 @@
       for (; a; a = shadowRootOf(a) ? shadowRootOf(a).host : null) if (shadowRootOf(a) === this) return a;
       return null;
     }
-    get styleSheets() { var out = []; eachElement(this, function (e) { if (e.localName === 'style' && e.namespaceURI === HTML_NS) out.push(sheetOfStyle(e)); }); return out; }
+    get styleSheets() { var out = []; eachTag(this, 'style', function (e) { if (e.namespaceURI === HTML_NS) out.push(sheetOfStyle(e)); }); return out; }
     elementFromPoint(x, y) { var e = hitTest(x, y); for (; e; e = shadowRootOf(e) ? shadowRootOf(e).host : null) if (shadowRootOf(e) === this) return e; return null; }
     get innerHTML() { return serializeChildren(this); }
     set innerHTML(v) { removeAll(this); this.appendChild(parseFragment(String(v), null)); }
@@ -4600,7 +4619,7 @@
   function labelsOf(el) {
     var out = [];
     var id = el.id;
-    if (doc) eachElement(doc, function (l) { if (l.localName === 'label' && ((id && l.getAttribute('for') === id) || (!l.getAttribute('for') && l.contains(el)))) out.push(l); });
+    if (doc) eachTag(doc, 'label', function (l) { if (((id && l.getAttribute('for') === id) || (!l.getAttribute('for') && l.contains(el)))) out.push(l); });
     return NodeList(out);
   }
 
@@ -4873,8 +4892,8 @@
     var name = el.getAttribute('name');
     if (!name) return;
     var root = formOf(el) || el.getRootNode();
-    eachElement(root, function (o) {
-      if (o !== el && o.localName === 'input' && o.type === 'radio' && o.getAttribute('name') === name) o._checked = false;
+    eachTag(root, 'input', function (o) {
+      if (o !== el && o.type === 'radio' && o.getAttribute('name') === name) o._checked = false;
     });
   }
 
@@ -4939,7 +4958,7 @@
   reflectBool(HTMLOptGroupElement, ['disabled']);
   class HTMLSelectElement extends HTMLElement {
     get type() { return this.multiple ? 'select-multiple' : 'select-one'; }
-    get options() { var out = []; eachElement(this, function (e) { if (e.localName === 'option') out.push(e); }); out = NodeList(out); var self = this; out.add = function (o, b) { self.add(o, b); }; out.remove = function (i) { self.remove(i); }; Object.defineProperty(out, 'selectedIndex', { get: function () { return self.selectedIndex; } }); return out; }
+    get options() { var out = []; out = NT.elements(this, 'option'); out = NodeList(out); var self = this; out.add = function (o, b) { self.add(o, b); }; out.remove = function (i) { self.remove(i); }; Object.defineProperty(out, 'selectedIndex', { get: function () { return self.selectedIndex; } }); return out; }
     get length() { return this.options.length; }
     get selectedOptions() { return NodeList(this.options.filter(function (o) { return o.selected; })); }
     get selectedIndex() { var o = this.options; for (var i = 0; i < o.length; i++) if (o[i].selected) return i; return -1; }
@@ -5737,8 +5756,8 @@
     var box = el.localName === 'input' && (el.type === 'checkbox' || el.type === 'radio') ? el : null;
     var was = box && checkedness(box), prev = null;
     if (box && box.type === 'radio' && !was && box.getAttribute('name')) {
-      eachElement(formOf(box) || box.getRootNode(), function (o) {
-        if (o !== box && o.localName === 'input' && o.type === 'radio' && checkedness(o) && o.getAttribute('name') === box.getAttribute('name')) prev = o;
+      eachTag(formOf(box) || box.getRootNode(), 'input', function (o) {
+        if (o !== box && o.type === 'radio' && checkedness(o) && o.getAttribute('name') === box.getAttribute('name')) prev = o;
       });
     }
     if (box) {
@@ -7964,7 +7983,7 @@
     if (!f) { f = need._f = []; for (i = 0; i < need.length; i++) { q = need[i]; f.push(q.tag, q.id, q.cls, q.attr); } }
     var l = NT.select(root, f);
     // (many of them: asked of the host's table of the document)
-    if (l.length > TN_WALK && tnOn) {
+    if ((l.length > TN_WALK || tnCheckOn) && tnOn) {
       var got = tnSearch(root, need, firstOnly ? 'f' : 'a');
       if (got !== null) {
         if (tnCheckOn) tnCompare(got, root, need, scope, firstOnly);
@@ -9406,12 +9425,11 @@
   function eachLink(root, fn) { eachKeyed(root, oneKey('link'), fn); }
   function linksTo(href) {
     var out = [];
-    (function walk(root) {
-      (shadowCount ? eachElement : eachLink)(root, function (e) {
-        if (e.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.href === href) out.push(e);
-        if (e._sr) walk(e._sr);
-      });
-    })(doc);
+    function look(root) {
+      eachLink(root, function (e) { if (/(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.href === href) out.push(e); });
+    }
+    look(doc);
+    for (var i = 0; i < shadowRoots.length; i++) if (shadowRoots[i].isConnected && shadowRoots[i].ownerDocument === doc) look(shadowRoots[i]);
     return out;
   }
   // the document's <style> and <link> sheets for the cascade, found once per
@@ -9649,7 +9667,7 @@
   function shadowSheets(sr) {
     if (sr._sheetGen === sheetGen && sr._sheets) return sr._sheets;
     var out = [];
-    eachElement(sr, function (e) {
+    NT.select(sr, ['style', null, null, null, 'link', null, null, null]).forEach(function (e) {
       if (e.localName === 'style' && e.namespaceURI === HTML_NS) {
         var st = sheetOfStyle(e);
         // (its @imports first, as the host gave them)
@@ -10690,7 +10708,7 @@
   function rxBasesTake(n, t) {
     t.split('\u0003').forEach(function (x) {
       var p = x.split('\u0002'), tb = rxCsOf(+p[1], p[2]), el = null;
-      if (tb) eachElement(n, function (e) { if (e.__id === +p[0]) el = e; });
+      if (tb) { el = NT.byId(+p[0], n) || null; if (el && (el === n || !NT.contains(n, el))) el = null; }
       if (el && el._rxTB !== tb) { el._rxTB = el._trBase = tb; delete computedCache.map[el.__id]; }
     });
   }
@@ -15751,7 +15769,7 @@
     var m = /^url\(\s*["']?#([^"')]+)["']?\s*\)$/.exec(cs.fill || '');
     if (!m || !outerSvg) return null;
     var pat = null;
-    eachElement(outerSvg, function (e) { if (!pat && e.localName === 'pattern' && e.getAttribute('id') === m[1]) pat = e; });
+    eachTag(outerSvg, 'pattern', function (e) { if (!pat && e.getAttribute('id') === m[1]) pat = e; });
     if (!pat) return null;
     var size = svgBoxSize(outerSvg);
     if (!size) return '';
@@ -16047,18 +16065,12 @@
 
   var nodesById = {};
   function nodeById(id) {
-    var found = null;
     if (!doc) return null;
     // a piece of a drawn canvas (canvasRender): the canvas
     if (typeof id === 'string' && /^\d+c\d+t?$/.test(id)) id = parseInt(id, 10);
     if (doc.__id === id) return doc;
-    (function walk(n) {
-      if (found) return;
-      if (n.__id === id) { found = n; return; }
-      for (var i = 0; i < n._c.length && !found; i++) walk(n._c[i]);
-      if (n._sr && !found) walk(n._sr);
-    })(doc);
-    return found;
+    var n = typeof id === 'number' ? NT.byId(id, doc) : null;
+    return n && n.ownerDocument === doc && n.isConnected ? n : null;
   }
   function elementOf(n) { while (n && n.nodeType !== 1) n = n.parentNode; return n; }
   // the pointer's cursor over the hovered element (CSS UI 4 cursor; auto is
@@ -16632,8 +16644,7 @@
   var namedIds = {};
   function exposeIds() {
     if (!doc) return;
-    eachKeyed(doc, oneKey('[id'), function (e) {
-      var id = e.id;
+    NT.attrValues(doc, 'id').forEach(function (id) {
       if (!id || namedIds[id] || !/^[A-Za-z_$][\w$]*$/.test(id) || id in G) return;
       namedIds[id] = true;
       try {
@@ -16671,8 +16682,8 @@
   function stylesOfPage() {
     var out = [];
     if (!doc) return '[]';
-    eachElement(doc, function (e) {
-      if (e.localName === 'link' && /(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.getAttribute('href')) out.push({ id: e.__id, href: e.getAttribute('href'), url: resolveURL(e.getAttribute('href')) });
+    eachTag(doc, 'link', function (e) {
+      if (/(^|\s)stylesheet(\s|$)/i.test(e.getAttribute('rel') || '') && e.getAttribute('href')) out.push({ id: e.__id, href: e.getAttribute('href'), url: resolveURL(e.getAttribute('href')) });
     });
     return JSON.stringify(out);
   }
@@ -17511,6 +17522,7 @@
   // the elements named `name` in the page, its shadow trees too, in tree
   // order (HTML 4.13.4 define, step 16)
   function upgradeCandidates(root, name, out) {
+    if (!shadowCount) { eachTag(root, name, function (e) { if (!e._ce) out.push(e); }); return out; }
     eachElement(root, function (e) {
       if (e.localName === name && !e._ce) out.push(e);
       if (e._sr) upgradeCandidates(e._sr, name, out);
@@ -18413,6 +18425,7 @@
       ns = ns === '' ? null : ns;
       return liveCollection(function () {
         var out = [];
+        if (!all) { eachTag(root, String(t), function (e) { if (any || (e.namespaceURI || null) === ns) out.push(e); }); return out; }
         eachElement(root, function (e) { if ((any || (e.namespaceURI || null) === ns) && (all || e.localName === t)) out.push(e); });
         return out;
       });
@@ -18438,7 +18451,7 @@
     // becomes the element's shadow root, HTML 8.5)
     function declarativeShadow(root) {
       var ts = [];
-      eachElement(root, function (e) { if (e.localName === 'template' && e.hasAttribute('shadowrootmode')) ts.push(e); });
+      eachTag(root, 'template', function (e) { if (e.hasAttribute('shadowrootmode')) ts.push(e); });
       for (var i = ts.length - 1; i >= 0; i--) {
         var t = ts[i], host = t.parentNode, mode = t.getAttribute('shadowrootmode');
         if (!host || host.nodeType !== 1 || host._sr || (mode !== 'open' && mode !== 'closed')) continue;
