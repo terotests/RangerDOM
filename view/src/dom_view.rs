@@ -1355,6 +1355,15 @@ impl DomView {
     pub fn inheritedNames() -> Vec<String> {
         vec!["color".to_string(), "font-size".to_string(), "font-family".to_string(), "font-weight".to_string(), "font-style".to_string(), "font-variant".to_string(), "line-height".to_string(), "text-align".to_string(), "white-space".to_string(), "letter-spacing".to_string(), "word-spacing".to_string(), "cursor".to_string(), "visibility".to_string(), "list-style-type".to_string(), "list-style-position".to_string(), "text-indent".to_string(), "direction".to_string(), "writing-mode".to_string(), "text-orientation".to_string()].clone()
     }
+    /// a fixed box that the flow places across or down the page
+    fn flowFixed(s: &Rc<RefCell<JsonValue>>) -> bool {
+        if s.borrow().getText("position") != "fixed" {
+            return false;
+        }
+        let x: bool = DomView::setLen(&s.borrow().getText("left")) || DomView::setLen(&s.borrow().getText("right"));
+        let y: bool = DomView::setLen(&s.borrow().getText("top")) || DomView::setLen(&s.borrow().getText("bottom"));
+        !(x && y)
+    }
     /// a length that is given, not auto
     pub fn setLen(v: &str) -> bool {
         !v.is_empty() && v != "auto"
@@ -11240,6 +11249,12 @@ impl DomView {
                             kid.borrow_mut().stamp = memo.borrow().next;
                         }
                         memo.borrow_mut().begin(kid.borrow().stamp);
+                        // (a fixed box with no inset on an axis is where the
+                        // flow puts it there, which a kept layout moved in
+                        // the flow does not follow: a field too)
+                        if DomView::flowFixed(&kid.borrow().get("s")) {
+                            memo.borrow_mut().stickyHere();
+                        }
                     }
                     kinh = self.inherit(&iinh, &kid.borrow().get("s"));
                     kinh_made = true;

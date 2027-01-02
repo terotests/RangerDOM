@@ -11,6 +11,8 @@
 //! match p.take(json) {             -1: the page named a node this host
 //!   -1 => ask "__renderDelta(1)",      does not have: ask for it whole
 //!    0 => nothing changed,          0: the element and its layout stand
+//!    2 => p.redraw(lay, root),      2: values written on the elements laid
+//!                                      out last (DomPaint): nothing to build
 //!    _ => lay out p.view(),         1: a new element (kept parts inside)
 //! }
 //! let boxes = p.settle();          after the layout: "" or what changed,
@@ -35,12 +37,17 @@ use std::rc::Rc;
 
 use crate::dom_paint::DomPaint;
 use crate::dom_view::{DomBoxes, DomSvgDocs, DomView};
-use crate::rgr::EVGElement;
+use crate::rgr::{EVGElement, EVGLayout, EVGRetain};
 use rangerdom_json::{JsonMemo, JsonNodes, JsonParser, JsonValue};
 
 pub struct DomPage {
     pub svgs: Rc<RefCell<DomSvgDocs>>,
     pub boxes: Rc<RefCell<DomBoxes>>,
+    /// the boxes as the last settle found them kept (unsettle)
+    before: Rc<RefCell<DomBoxes>>,
+    /// whether a box moved, came or went in the last settle: a host need
+    /// not run the page for boxes that stand where they were
+    pub moved: bool,
     /// the viewport: the page's root box is w x h and scrolls itself
     pub w: f64,
     pub h: f64,
@@ -82,6 +89,15 @@ pub struct DomPage {
     /// the nodes the host's DomStyle built (RX): a page's {"rx": n} is the
     /// node kept there under n
     pub ext: Option<Rc<RefCell<JsonNodes>>>,
+    /// the texts the last page wrote on the elements kept (take 2): the
+    /// path to them is laid out again (redraw)
+    dirty: Vec<Rc<RefCell<EVGElement>>>,
+    /// whether the page shown before and the one taken have boxes in the
+    /// top layer
+    topsShown: bool,
+    topsNow: bool,
+    /// pages drawn by writing on the elements laid out last
+    pub redrawn: i64,
 }
 
 impl DomPage {
@@ -92,6 +108,8 @@ impl DomPage {
         Self {
             svgs: svgs,
             boxes: Rc::new(RefCell::new(DomBoxes::new())),
+            before: Rc::new(RefCell::new(DomBoxes::new())),
+            moved: false,
             w: 800.0,
             h: 600.0,
             off: false,
@@ -113,6 +131,10 @@ impl DomPage {
             forget: false,
             resized: false,
             ext: None,
+            dirty: Vec::new(),
+            topsShown: false,
+            topsNow: false,
+            redrawn: 0,
         }
     }
     /// the viewport's size; a new size builds the page again
@@ -139,7 +161,8 @@ impl DomPage {
     }
     /// a render tree from the page: -1 it names a node this host does not
     /// keep (ask for the page whole: `__renderDelta(1)`), 0 nothing to lay
-    /// out again, 1 a new element to lay out (view)
+    /// out again, 1 a new element to lay out (view), 2 the element laid out
+    /// last with new values written on it (redraw, then settle)
     pub fn take(&mut self, json: String) -> i64 {
         if self.built.is_some() && json == self.lastJson {
             return 0;
@@ -160,6 +183,7 @@ impl DomPage {
             return 0;
         }
         if page.borrow().has("d") {
+            let was: Option<Rc<RefCell<JsonValue>>> = self.root.clone();
             let same: i64 = self.resolve(&page);
             if same < 0 {
                 self.lastJson = String::new();
@@ -168,6 +192,11 @@ impl DomPage {
             if same == 1 && self.built.is_some() && !self.forget && !self.resized {
                 self.lastJson = json;
                 return 0;
+            }
+            if same == 0 && was.is_some() && self.repaint(was.as_ref().unwrap(), &page) {
+                self.lastJson = json;
+                self.page = Some(Rc::clone(&page));
+                return 2;
             }
         } else {
             // (a whole page: its nodes are new objects, nothing to take)
@@ -184,6 +213,39 @@ impl DomPage {
         self.page = Some(Rc::clone(&page));
         self.build();
         1
+    }
+    /// whether the page changed only what is drawn, or texts, and those
+    /// values are now written on the elements laid out last (DomPaint).
+    /// (A page with boxes in the top layer is built: its root is a copy.)
+    fn repaint(&mut self, was: &Rc<RefCell<JsonValue>>, page: &Rc<RefCell<JsonValue>>) -> bool {
+        if self.off || self.forget || self.resized || self.built.is_none() || self.topsShown || self.topsNow {
+            return false;
+        }
+        let root: Rc<RefCell<JsonValue>> = page.borrow().get("root");
+        let paint: Rc<RefCell<DomPaint>> = Rc::new(RefCell::new(DomPaint::new()));
+        if !paint.borrow_mut().compare(was, &root) {
+            return false;
+        }
+        let top: Rc<RefCell<EVGElement>> = Rc::clone(self.built.as_ref().unwrap());
+        if !paint.borrow_mut().apply(&top, 0) {
+            return false;
+        }
+        self.dirty = paint.borrow().dirty.clone();
+        self.redrawn += 1;
+        self.laid = true;
+        true
+    }
+    /// after take gave 2: `root`, the host's tree around the view as `lay`
+    /// laid it out last, made ready to draw: the path to the texts that
+    /// changed laid out, else only the paint bounds measured
+    #[doc(hidden)]
+    pub fn redraw(&mut self, lay: &Rc<RefCell<EVGLayout>>, root: &Rc<RefCell<EVGElement>>) {
+        if self.dirty.is_empty() {
+            EVGRetain::paint_frame(lay, root);
+        } else {
+            EVGRetain::layout_frame(lay, Rc::clone(root), &self.dirty);
+        }
+        self.dirty = Vec::new();
     }
     /// the page built again from what was taken last (a picture's size
     /// arrived): true when there is a page
@@ -222,7 +284,27 @@ impl DomPage {
         self.laid = false;
         let b: Rc<RefCell<EVGElement>> = Rc::clone(self.built.as_ref().unwrap());
         DomView::settle(&b);
-        DomView::boxesSince(&b, 0, &self.boxes)
+        self.before = DomPage::copyOf(&self.boxes);
+        let out: String = DomView::boxesSince(&b, 0, &self.boxes);
+        self.moved = !out.ends_with("\"set\":{},\"gone\":[]}");
+        out
+    }
+    /// the host lets go of what the last settle gave, unsent: the next
+    /// settle gives those boxes too
+    pub fn unsettle(&mut self) {
+        self.boxes = DomPage::copyOf(&self.before);
+        self.laid = true;
+    }
+    fn copyOf(b: &Rc<RefCell<DomBoxes>>) -> Rc<RefCell<DomBoxes>> {
+        let out: Rc<RefCell<DomBoxes>> = Rc::new(RefCell::new(DomBoxes::new()));
+        out.borrow_mut().ids = b.borrow().ids.clone();
+        out.borrow_mut().at = b.borrow().at.clone();
+        out.borrow_mut().x0 = b.borrow().x0.clone();
+        out.borrow_mut().y0 = b.borrow().y0.clone();
+        out.borrow_mut().x1 = b.borrow().x1.clone();
+        out.borrow_mut().y1 = b.borrow().y1.clone();
+        out.borrow_mut().scroll = b.borrow().scroll.clone();
+        out
     }
     /// the pictures (http, https URLs) the last build met with no size
     pub fn wanted(&self) -> Vec<String> {
@@ -364,9 +446,12 @@ impl DomPage {
         if epoch != self.epoch {
             self.byN = HashMap::new();
             // (the page's style table, when it has one, began the epoch
-            // as the page was read: what it added stays)
+            // as the page was read: what it added stays. Without one the
+            // styles read by their text stay too, this page's own among
+            // them: let go here, the next page's were new objects, and
+            // everything under them was built and laid out again)
             if self.styles.borrow().epoch != epoch {
-                self.styles.borrow_mut().restart(epoch);
+                self.styles.borrow_mut().begin(epoch);
             }
             self.root = None;
             self.total = 0;
@@ -394,7 +479,9 @@ impl DomPage {
         // the top layer's boxes come apart ("tops"): the page's root is a
         // copy of the kept one with them after its children
         let tops: Rc<RefCell<JsonValue>> = page.borrow().get("tops");
-        if tops.borrow().kind == 4 && !tops.borrow().items.is_empty() {
+        self.topsShown = self.topsNow;
+        self.topsNow = tops.borrow().kind == 4 && !tops.borrow().items.is_empty();
+        if self.topsNow {
             let copy: Rc<RefCell<JsonValue>> = JsonValue::mkObj();
             let ks: Vec<String> = r.borrow().keys.clone();
             let vs: Vec<Rc<RefCell<JsonValue>>> = r.borrow().items.clone();
@@ -500,8 +587,12 @@ impl DomPage {
             let k: i64 = n.borrow().getInt("r", -1);
             return self.byN.get(&k).cloned();
         }
-        // (a kept node with a value or two written over, __deltaPatch)
+        // (a kept node with a value or two written over, __deltaPatch, or
+        // with new children, a host's RealmStyle)
         if n.borrow().keyAt("m") >= 0 {
+            if !self.kidsOfPage(n) {
+                return None;
+            }
             let m: i64 = n.borrow().getInt("m", -1);
             let base: Option<Rc<RefCell<JsonValue>>> = self.byN.get(&m).cloned();
             if base.is_none() {
@@ -523,18 +614,8 @@ impl DomPage {
             self.fresh += DomPage::ids(n);
             return Some(Rc::clone(n));
         }
-        let c: Rc<RefCell<JsonValue>> = n.borrow().get("c");
-        if c.borrow().kind == 4 {
-            let kids: Vec<Rc<RefCell<JsonValue>>> = c.borrow().items.clone();
-            let mut out: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
-            for k in kids.iter() {
-                let got: Option<Rc<RefCell<JsonValue>>> = self.nodeOfPage(k);
-                if got.is_none() {
-                    return None;
-                }
-                out.push(got.unwrap());
-            }
-            c.borrow_mut().items = out;
+        if !self.kidsOfPage(n) {
+            return None;
         }
         let id: String = n.borrow().getText("i");
         if !id.is_empty() {
@@ -545,6 +626,25 @@ impl DomPage {
             self.byN.insert(num, Rc::clone(n));
         }
         Some(Rc::clone(n))
+    }
+    /// the children n was sent with, each the page's node for it: false
+    /// when one names a node that is not kept
+    fn kidsOfPage(&mut self, n: &Rc<RefCell<JsonValue>>) -> bool {
+        let c: Rc<RefCell<JsonValue>> = n.borrow().get("c");
+        if c.borrow().kind != 4 {
+            return true;
+        }
+        let kids: Vec<Rc<RefCell<JsonValue>>> = c.borrow().items.clone();
+        let mut out: Vec<Rc<RefCell<JsonValue>>> = Vec::new();
+        for k in kids.iter() {
+            let got: Option<Rc<RefCell<JsonValue>>> = self.nodeOfPage(k);
+            if got.is_none() {
+                return false;
+            }
+            out.push(got.unwrap());
+        }
+        c.borrow_mut().items = out;
+        true
     }
     /// the host's node a page's {"rx": n} names (none: not kept)
     fn extOf(&self, n: &Rc<RefCell<JsonValue>>) -> Option<Rc<RefCell<JsonValue>>> {
