@@ -10186,7 +10186,7 @@
   }
   // n's JSON as the host's node ({"rx": handle}), '' when nothing shows,
   // null when the host does not render it (webapi.js does)
-  function rxRender(n, parentStyle) {
+  function rxRender(n, parentStyle, tried) {
     if (rxSuspend || !rxLight(n) || !doc || n.ownerDocument !== doc || !n.isConnected || rxHole(n)) return null;
     // (an inline parent may be split around a block in it, from the JSON)
     if (parentStyle && (parentStyle.display === 'inline' || parentStyle.display === 'contents')) return null;
@@ -10216,9 +10216,13 @@
     // (left to webapi.js for its transitions: from the style the host drew)
     if (typeof ans === 'string' && ans.slice(0, 12) === '-transition\u0001') {
       var tf = ans.split('\u0001'), tb = rxCsOf(+tf[1], tf[2]);
-      if (tb) { n._trBase = tb; delete computedCache.map[n.__id]; }
+      if (tb) {
+        n._trBase = tb; delete computedCache.map[n.__id];
+        if (!tried) { computedOf(n); rxSaw(n); if (!rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
+      }
       ans = tf[0];
     }
+    if (!tried && typeof ans === 'string' && ans.slice(0, 19) === '-property animation') { computedOf(n); rxSaw(n); if (rxRunning(n) && !rxHole(n)) return rxRender(n, parentStyle, new Set([n])); }
     if (typeof ans === 'string' && ans.slice(0, 5) === '-svg:') { var sb = ans.split('\u0001'); if (sb[1]) rxBasesTake(n, sb[1]); ans = sb[0]; }
     if (typeof ans !== 'string' || !ans || ans.charAt(0) === '-' || ans === '!') { rxNote(typeof ans === 'string' && ans ? ans.slice(1) : 'no answer'); if (ans && ans.charAt(0) === '-') n._rxNo = n._rv; return null; }
     if (ans === '0') { rxN.rx++; return ''; }
@@ -10230,6 +10234,8 @@
       if (treePending.size) flushTree();
       if (computedCache.gen !== styleGen) { computedCache = { gen: styleGen, map: {} }; treePending.clear(); }
       if (f[3]) rxBasesTake(n, f[3]);
+      if (!tried) tried = new Set();
+      if (rxStarts(hl, tried)) return rxRender(n, parentStyle, tried);
       for (var i = 0; i < hl.length; i++) {
         var hp = hl[i].split(','), id = +hp[0], csn = +hp[1], el = tnMap.get(id);
         if (!el || !el.isConnected) { unmark(hm0); rxNote('hole not found'); return null; }
@@ -10272,6 +10278,33 @@
     rxN.rx++;
     rxUsed = true;
     return '{"rx":' + h + '}';
+  }
+  // holes that are none but for an animation or transition that starts now:
+  // started here, from the styles the host gives them, and the host draws
+  // them with the values they have. True when there was one (asked again)
+  function rxStarts(hl, tried) {
+    var any = false;
+    for (var i = 0; i < hl.length; i++) {
+      var hp = hl[i].split(','), el;
+      if ((!hp[2] && hp[5] !== 'a') || !(el = tnMap.get(+hp[0])) || tried.has(el) || !el.isConnected) continue;
+      tried.add(el);
+      var pel = el.parentNode && el.parentNode.nodeType === 1 ? el.parentNode : null, pcs = pel ? computedCache.map[pel.__id] : null;
+      if (!pel) continue;
+      if (!pcs) {
+        pcs = rxCsOf(+hp[1]);
+        if (!pcs) continue;
+        computedCache.map[pel.__id] = pcs;
+        if (!pel._es) styledNow(pel);
+      }
+      var tb = hp[2] ? rxCsOf(+hp[2]) : null, ocs = hp[3] ? rxCsOf(+hp[3]) : null;
+      if (tb) { el._trBase = tb; delete computedCache.map[el.__id]; }
+      if (ocs) el._rxOw = { g: styleGen, p: pcs, cs: ocs, ia: hp[4] === '1' };
+      computedOf(el);
+      el._rxOw = null;
+      rxSaw(el);
+      if (rxRunning(el) ? rxRuns(el) !== null : hp[2]) any = true;
+    }
+    return any;
   }
   // (elements in an <svg> under n that were drawn with other styles before:
   // their transitions go from those)
@@ -13249,8 +13282,10 @@
     var kcs = computedOf(k);
     if (kcs.display !== 'inline' || kcs.position === 'absolute' || kcs.position === 'fixed') return false;
     if (/^(img|input|textarea|select|button|br|iframe|video|audio|canvas|svg)$/.test(k.localName)) return false;
-    for (var i = 0; i < k._c.length; i++) {
-      var c = k._c[i];
+    // (what is drawn in it: a shadow tree, what a slot takes)
+    var hk = shadowCount && (k._sr || k.localName === 'slot') ? flatKids(k) : k._c;
+    for (var i = 0; i < hk.length; i++) {
+      var c = hk[i];
       if (c.nodeType !== 1) continue;
       var ccs = computedOf(c);
       if (ccs.position === 'absolute' || ccs.position === 'fixed' || (ccs.float && ccs.float !== 'none')) continue;

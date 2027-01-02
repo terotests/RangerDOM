@@ -475,6 +475,8 @@ pub struct SheetRec {
     pub keys: Rc<KeyIndex>,
     pub sib: bool,
     pub has: bool,
+    /// one of them starts with + or ~
+    pub side: bool,
     pub ups: Vec<Vec<i64>>,
 }
 
@@ -560,6 +562,8 @@ pub struct RuleSet {
     pub sib: bool,
     /// a rule has :has(): a change under an element restyles it (RX)
     pub has: bool,
+    /// one of them starts with + or ~
+    pub side: bool,
     /// the compounds with a :has() that style other elements than their
     /// own (hasUps): a change under one restyles what is under it
     pub ups: Vec<Vec<i64>>,
@@ -701,7 +705,7 @@ impl Default for DomStyle {
 
 impl RuleSet {
     pub fn new() -> RuleSet {
-        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false, ups: Vec::new() }
+        RuleSet { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: KeyIndex::new(), big: Vec::new(), bases: Vec::new(), pes: HashMap::new(), sib: false, has: false, side: false, ups: Vec::new() }
     }
 }
 
@@ -910,7 +914,7 @@ impl DomStyle {
         let ua = f[3] == "1";
         let bits: Vec<u8> = f[4].as_bytes().to_vec();
         let n = ks.sels.len();
-        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: ks.keys.clone(), sib: false, has: false, ups: Vec::new() };
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: ks.keys.clone(), sib: false, has: false, side: false, ups: Vec::new() };
         let asked: Vec<&str> = f[6].split('\u{4}').collect();
         let mut i = 0;
         while i < n {
@@ -920,6 +924,7 @@ impl DomStyle {
             }
             if selHas(&sl) {
                 r.has = true;
+                r.side = r.side || hasSide(&sl);
                 hasUps(&sl, false, &mut r.ups);
             }
             self.selReads(&sl);
@@ -1961,6 +1966,7 @@ impl DomStyle {
                 self.rxDirtyAfter(p, id);
             }
             self.rxHasUp(p);
+            self.rxHasSide(k);
         }
         for &k in list.iter() {
             if self.table.nodes[k].chg & C_TEXT != 0 && self.table.nodes[k].kind == 1 {
@@ -2080,6 +2086,10 @@ impl DomStyle {
             self.rx[k].dirty = true;
             self.rx[k].overOnly = false;
             self.rxHasUp(k);
+            if els.len() > 1 {
+                self.rxHasSide(els[els.len() - 1]);
+            }
+            self.rxHasSide(k);
             if self.rs.borrow().sib {
                 for &q in els.iter() {
                     self.rxDirtyDown(q);
@@ -2177,7 +2187,7 @@ impl DomStyle {
 
     /// s: one sheet's rules
     fn sheetRules(&mut self, f: &Vec<&str>) {
-        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: Rc::new(KeyIndex::new()), sib: false, has: false, ups: Vec::new() };
+        let mut r = SheetRec { rules: Vec::new(), flags: Vec::new(), decls: Vec::new(), keys: Rc::new(KeyIndex::new()), sib: false, has: false, side: false, ups: Vec::new() };
         let mut keys = KeyIndex::new();
         let ua = f[4] == "1";
         if !f[2].is_empty() {
@@ -2190,6 +2200,8 @@ impl DomStyle {
                     }
                     if selHas(&sl) {
                         r.has = true;
+                        r.side = r.side || hasSide(&sl);
+                r.side = r.side || hasSide(&sl);
                         hasUps(&sl, false, &mut r.ups);
                     }
                     self.selReads(&sl);
@@ -2269,6 +2281,7 @@ impl DomStyle {
                 }
                 set.sib = set.sib || r.sib;
                 set.has = set.has || r.has;
+                set.side = set.side || r.side;
                 for u in r.ups.iter() {
                     addUp(u, &mut set.ups);
                 }
@@ -2331,6 +2344,26 @@ impl DomStyle {
         if top != 0 && self.rx[top].down != self.walks + 1 {
             self.rx[top].down = self.walks + 1;
             self.rxDirtyDown(top);
+        }
+    }
+
+    /// a change at slot k, for rules with :has(+ …) or :has(~ …): the
+    /// siblings before it, and before what it is in, are styled again
+    fn rxHasSide(&mut self, k: usize) {
+        if !self.rs.borrow().side {
+            return;
+        }
+        let mut q = k;
+        while q != 0 {
+            let p = self.els[q].pslot;
+            let sibs = self.prevSibs(q);
+            for &s in sibs.iter() {
+                if s != 0 {
+                    self.rxDirtyDown(s);
+                    self.rxTouchUp(s);
+                }
+            }
+            q = p;
         }
     }
 
@@ -5192,11 +5225,13 @@ impl DomStyle {
             // (its own style under that parent, when it is known in full)
             let own = if hk < self.rx.len() && hcs != 0 && self.rx[hk].pcs == hcs && !self.rx[hk].opaque && (self.rx[hk].told || self.rx[hk].own) { self.rx[hk].cs } else { 0 };
             let bs = if base != 0 { base.to_string() } else { String::new() };
+            // (an animation webapi.js has not started: rxStarts)
+            let starts = if hk < self.rx.len() && self.rx[hk].why.starts_with("property animation") { "a" } else { "" };
             if own != 0 {
                 let ia = if self.tree.styles[own].ia { "1" } else { "" };
-                holes.push_str(&format!("{},{},{},{},{}", hid, hcs, bs, own, ia));
+                holes.push_str(&format!("{},{},{},{},{},{}", hid, hcs, bs, own, ia, starts));
             } else {
-                holes.push_str(&format!("{},{},{}", hid, hcs, bs));
+                holes.push_str(&format!("{},{},{},,,{}", hid, hcs, bs, starts));
             }
             for &st in [hcs, base, own].iter() {
                 if st != 0 && self.tree.styles[st].sent != self.session && !sent.contains(&st) {
@@ -6679,6 +6714,20 @@ fn addUp(u: &Vec<i64>, out: &mut Vec<Vec<i64>>) {
 }
 
 /// (what makes sel webapi.js's: the first pseudo-class, for a note)
+/// whether a :has() in sel looks at the siblings after its element
+fn hasSide(sel: &Sel) -> bool {
+    for p in sel.parts.iter() {
+        for it in p.items.iter() {
+            for x in it.list.iter() {
+                if (it.pc == P_HAS && (x.rel == "+" || x.rel == "~")) || hasSide(x) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn jsWhy(sel: &Sel) -> String {
     if sel.parts.is_empty() {
         return " (not told)".to_string();
