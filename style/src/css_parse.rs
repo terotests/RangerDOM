@@ -31,7 +31,9 @@
 //! is of ASCII characters only.
 
 use crate::css_keep::KeptSheet;
+use crate::css_valid::CssValid;
 use crate::dom_style::{selAsks, selFrom, KeyIndex, Sel};
+use ranger::cell::RefCell;
 use std::rc::Rc;
 
 /// JavaScript's white space (`\s`, String.prototype.trim)
@@ -1744,6 +1746,53 @@ fn known_pe(name: &str) -> bool {
 }
 
 
+/// webapi.js pseudoArgOk: ::view-transition takes no argument, the named
+/// ones (group, image-pair, old, new) `*` or a name, then classes `.a.b`
+fn pseudo_arg_ok(name: &str, has_arg: bool, arg: &str) -> bool {
+    if name == "view-transition" {
+        return !has_arg;
+    }
+    if !(name == "view-transition-group" || name == "view-transition-image-pair" || name == "view-transition-old" || name == "view-transition-new" || name == "view-transition-group-children") {
+        return true;
+    }
+    if !has_arg {
+        return false;
+    }
+    let a = js_trim(arg);
+    let b = bytes(&a);
+    let n = b.len();
+    let mut i: usize = 0;
+    if n > 0 && b[0] == 42 {
+        i = 1;
+    } else {
+        let e = ident_end(&b, 0);
+        if e > 0 {
+            if not_custom_ident(&a[0..e]) {
+                return false;
+            }
+            i = e;
+        }
+    }
+    let mut any = i > 0;
+    while i < n {
+        if b[i] != 46 {
+            return false;
+        }
+        let e = ident_end(&b, i + 1);
+        if e == i + 1 || not_custom_ident(&a[i + 1..e]) {
+            return false;
+        }
+        i = e;
+        any = true;
+    }
+    any
+}
+
+fn not_custom_ident(s: &str) -> bool {
+    let l = lower(&unescape_ident(s));
+    l == "initial" || l == "inherit" || l == "unset" || l == "revert" || l == "revert-layer" || l == "default"
+}
+
 fn known_pc(name: &str) -> bool {
     if name.starts_with("-webkit-") || name.starts_with("-moz-") || name.starts_with("-ms-") {
         return true;
@@ -1979,6 +2028,10 @@ fn parse_compound(t: &str, i0: usize, bad: &mut Vec<bool>) -> Option<(Vec<SelIte
     let mut i = i0;
     while i < n {
         let ch = bs[i];
+        // (after a pseudo-element only pseudo-classes, CSS Selectors 3.6.3)
+        if !pe.is_empty() && (ch == 35 || ch == 46 || ch == 91 || ch == 42) {
+            return None;
+        }
         if ch == 42 {
             i += 1;
             continue;
@@ -2044,7 +2097,7 @@ fn parse_compound(t: &str, i0: usize, bad: &mut Vec<bool>) -> Option<(Vec<SelIte
             }
             let pe_name = name == "before" || name == "after" || name == "first-line" || name == "first-letter" || name == "placeholder" || name == "selection" || name == "marker" || name == "backdrop" || name == "file-selector-button" || name.starts_with("-webkit-") || name.starts_with("-moz-");
             if dbl || pe_name {
-                if !known_pe(&name) {
+                if !known_pe(&name) || !pseudo_arg_ok(&name, has_arg, &arg) {
                     return None;
                 }
                 pe = name.clone();
@@ -2061,6 +2114,11 @@ fn parse_compound(t: &str, i0: usize, bad: &mut Vec<bool>) -> Option<(Vec<SelIte
             if !known_pc(&name) {
                 return None;
             }
+            // (a view transition's pseudo-elements take no pseudo-class but
+            // :only-child on the named ones, CSS View Transitions 1 3.2)
+            if pe.starts_with("view-transition") && (name != "only-child" || pe == "view-transition") {
+                return None;
+            }
             let mut it = SelItem::new("pseudo");
             it.n = name.clone();
             if name == "not" || name == "is" || name == "where" || name == "matches" || name == "-webkit-any" || name == "has" {
@@ -2071,8 +2129,24 @@ fn parse_compound(t: &str, i0: usize, bad: &mut Vec<bool>) -> Option<(Vec<SelIte
                     if !bad.is_empty() {
                         return None;
                     }
+                    // (and :not() and :has() take no invalid selector,
+                    // unlike the forgiving :is() and :where())
+                    if sub.is_none() && (name == "not" || name == "has") && !js_trim(s).is_empty() {
+                        bad.push(true);
+                        return None;
+                    }
                     if sub.is_some() {
-                        it.list.push(sub.unwrap());
+                        let x: Complex = sub.unwrap();
+                        // (a pseudo-element is no argument: it makes :not()
+                        // and :has() invalid, and :is() leaves it out)
+                        if !x.pseudo.is_empty() {
+                            if name == "not" || name == "has" {
+                                bad.push(true);
+                                return None;
+                            }
+                        } else {
+                            it.list.push(x);
+                        }
                     }
                 }
                 if name == "matches" || name == "-webkit-any" {
@@ -2293,6 +2367,10 @@ pub fn parse_complex(text: &str, bad: &mut Vec<bool>) -> Option<Complex> {
         }
         if !comps.is_empty() && comb.is_empty() && ws {
             comb = " ".to_string();
+        }
+        // (nothing follows a pseudo-element's compound, CSS Selectors 3.6.3)
+        if !pe.is_empty() {
+            return None;
         }
         let r = parse_compound(&t, i, bad);
         if r.is_none() {
@@ -2697,16 +2775,20 @@ pub struct CssParse {
     nth: usize,
     /// (each open array: nothing in it yet)
     first: Vec<bool>,
+    /// what drops a declaration its property does not take (the host's,
+    /// its grammars compiled once)
+    valid: Rc<RefCell<CssValid>>,
 }
 
 impl CssParse {
     pub fn new() -> CssParse {
-        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), only: false, ks: KeptSheet::new(), keys: KeyIndex::new(), nth: 0, first: Vec::new() }
+        CssParse { out: String::new(), keep: false, sels: Vec::new(), asks: String::new(), only: false, ks: KeptSheet::new(), keys: KeyIndex::new(), nth: 0, first: Vec::new(), valid: Rc::new(RefCell::new(CssValid::new())) }
     }
 
     /// the sheet's text as webapi.js parseSheetText reads it, as JSON
-    pub fn sheet(css: &str) -> String {
+    pub fn sheet(css: &str, v: &Rc<RefCell<CssValid>>) -> String {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         let text = strip_comments(css);
         p.open();
         p.rules_into(&text);
@@ -2716,8 +2798,9 @@ impl CssParse {
 
     /// sheet, and the selectors of it for DomStyle to keep; the answer
     /// ends with [7, key, what each selector asks]
-    pub fn read(css: &str, key: &str) -> SheetRead {
+    pub fn read(css: &str, key: &str, v: &Rc<RefCell<CssValid>>) -> SheetRead {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         p.keep = true;
         let text = strip_comments(css);
         p.open();
@@ -2730,8 +2813,9 @@ impl CssParse {
     }
 
     /// a sheet that stays here (css_keep.rs)
-    pub fn keep_sheet(css: &str) -> KeptSheet {
+    pub fn keep_sheet(css: &str, v: &Rc<RefCell<CssValid>>) -> KeptSheet {
         let mut p = CssParse::new();
+        p.valid = v.clone();
         p.only = true;
         let text = strip_comments(css);
         p.open();
@@ -2739,6 +2823,17 @@ impl CssParse {
         let mut ks = p.ks;
         ks.keys = Rc::new(p.keys);
         ks
+    }
+
+    /// the declarations whose property takes their value
+    fn valid_decls(&mut self, ds: Vec<(String, String, bool)>) -> Vec<(String, String, bool)> {
+        let mut out: Vec<(String, String, bool)> = Vec::new();
+        for d in ds.iter() {
+            if self.valid.borrow_mut().ok(&d.0, &d.1) {
+                out.push((d.0.clone(), d.1.clone(), d.2));
+            }
+        }
+        out
     }
 
     /// selector k of the list text is, as JSON (flat)
@@ -2992,7 +3087,7 @@ impl CssParse {
                 self.out.push_str(",0]");
             } else if at == "supports" {
                 self.item();
-                let ok = supports_condition(&cond);
+                let ok = self.valid.borrow_mut().supports(&cond);
                 self.out.push_str(&format!("[12,{},{},", json_str(&cond), if ok { 1 } else { 0 }));
                 self.open();
                 self.ks.enter(ok);
@@ -3186,7 +3281,7 @@ impl CssParse {
         self.out.push_str("[1,");
         self.q(prelude);
         self.out.push_str(",[");
-        let ds = parse_declarations(&decls.join(";"));
+        let ds = self.valid_decls(parse_declarations(&decls.join(";")));
         let mut k = 0;
         for d in ds.iter() {
             if k > 0 {
@@ -3223,7 +3318,7 @@ impl CssParse {
     fn kept_rule(&mut self, prelude: &str, decls: &Vec<String>) {
         match parse_selector_list(prelude) {
             Some(list) => {
-                let ds = parse_declarations(&decls.join(";"));
+                let ds = self.valid_decls(parse_declarations(&decls.join(";")));
                 self.ks.rule(prelude, &ds);
                 let mut j = 0;
                 for s in list.iter() {

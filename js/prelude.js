@@ -118,15 +118,11 @@ function __dueIn() {
 }
 // window.open and a link's default action (webapi.js calls G.open): the
 // host decides whether to go there
-// window.postMessage (webapi.js sends it to parent.postMessage): a top-level
-// page's parent is itself, so the message comes back as a message event
-window.parent = {
-  postMessage: function (m) {
-    setTimeout(function () {
-      if (typeof MessageEvent === 'function' && typeof window.dispatchEvent === 'function') window.dispatchEvent(new MessageEvent('message', { data: m, source: window }));
-    }, 0);
-  }
-};
+// a top-level page is its own parent and top, and has no opener
+// (testharness.js walks parent up to top; webapi.js's postMessage sends
+// to the window itself)
+window.parent = window;
+window.opener = null;
 window.open = function (url, target) {
   __post({ tag: 'open', url: String(url === undefined ? '' : url), target: String(target === undefined ? '' : target) });
   return null;

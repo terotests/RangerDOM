@@ -1470,13 +1470,23 @@
   // ---- DOMException --------------------------------------------------------
 
   function DOMException(message, name) {
-    var e = new Error(message);
+    var e = new Error(message === undefined ? '' : String(message));
     Object.setPrototypeOf(e, DOMException.prototype);
-    e.name = name || 'Error';
+    e.name = name === undefined ? 'Error' : String(name);
     return e;
   }
   DOMException.prototype = Object.create(Error.prototype);
   DOMException.prototype.constructor = DOMException;
+  // the legacy codes (WebIDL 2.8.1): DOMException.SYNTAX_ERR, e.code
+  var DOM_CODES = ['INDEX_SIZE_ERR', 'IndexSizeError', 'DOMSTRING_SIZE_ERR', '', 'HIERARCHY_REQUEST_ERR', 'HierarchyRequestError', 'WRONG_DOCUMENT_ERR', 'WrongDocumentError', 'INVALID_CHARACTER_ERR', 'InvalidCharacterError', 'NO_DATA_ALLOWED_ERR', '', 'NO_MODIFICATION_ALLOWED_ERR', 'NoModificationAllowedError', 'NOT_FOUND_ERR', 'NotFoundError', 'NOT_SUPPORTED_ERR', 'NotSupportedError', 'INUSE_ATTRIBUTE_ERR', 'InUseAttributeError', 'INVALID_STATE_ERR', 'InvalidStateError', 'SYNTAX_ERR', 'SyntaxError', 'INVALID_MODIFICATION_ERR', 'InvalidModificationError', 'NAMESPACE_ERR', 'NamespaceError', 'INVALID_ACCESS_ERR', 'InvalidAccessError', 'VALIDATION_ERR', '', 'TYPE_MISMATCH_ERR', 'TypeMismatchError', 'SECURITY_ERR', 'SecurityError', 'NETWORK_ERR', 'NetworkError', 'ABORT_ERR', 'AbortError', 'URL_MISMATCH_ERR', 'URLMismatchError', 'QUOTA_EXCEEDED_ERR', 'QuotaExceededError', 'TIMEOUT_ERR', 'TimeoutError', 'INVALID_NODE_TYPE_ERR', 'InvalidNodeTypeError', 'DATA_CLONE_ERR', 'DataCloneError'];
+  var domCodeOf = Object.create(null);
+  for (var dci = 0; dci < DOM_CODES.length; dci += 2) {
+    var dcode = dci / 2 + 1;
+    Object.defineProperty(DOMException, DOM_CODES[dci], { value: dcode, enumerable: true });
+    Object.defineProperty(DOMException.prototype, DOM_CODES[dci], { value: dcode, enumerable: true });
+    if (DOM_CODES[dci + 1]) domCodeOf[DOM_CODES[dci + 1]] = dcode;
+  }
+  Object.defineProperty(DOMException.prototype, 'code', { get: function () { return domCodeOf[this.name] || 0; }, configurable: true });
 
   // ---- events --------------------------------------------------------------
 
@@ -2557,7 +2567,19 @@
     constructor(owner) { this._p = {}; this._prio = {}; this._order = []; this._owner = owner || null; this._readonly = false; this.parentRule = null; }
     get length() { return this._order.length; }
     item(i) { return this._order[i] || ''; }
-    getPropertyValue(n) { n = String(n); if (n.slice(0, 2) !== '--') n = n.toLowerCase(); var v = this._p[n]; return v === undefined ? '' : v; }
+    getPropertyValue(n) {
+      n = String(n);
+      if (n.slice(0, 2) !== '--') n = n.toLowerCase();
+      var v = this._p[n];
+      if (v !== undefined) return v;
+      if (!this._order.length || !validOn) return '';
+      // (a longhand of a shorthand kept whole: its part of it)
+      if (!hostShSet) hostShorthands();
+      var all = hostShAll[n];
+      if (all) for (var a = 0; a < all.length; a++) if (keptWhole(all[a]) && this._p[all[a]] !== undefined) { var x = hostExpand(all[a], this._p[all[a]]); return x && x[n] !== undefined ? x[n] : ''; }
+      // (a shorthand: its longhands' values as one, CSSOM 6.7.2)
+      return shorthandValue(this, n);
+    }
     getPropertyPriority(n) { return this._prio[String(n).toLowerCase()] ? 'important' : ''; }
     setProperty(n, v, prio) {
       if (this._readonly) throw DOMException('read-only', 'NoModificationAllowedError');
@@ -2565,7 +2587,10 @@
       if (n.slice(0, 2) !== '--') n = n.toLowerCase();
       if (v === null || v === undefined || v === '') { this.removeProperty(n); return; }
       v = specifiedText(n, String(v).trim());
-      var longhands = expandShorthand(n, v);
+      // (a value the property does not take changes nothing)
+      if (!validDecl(n, v)) return;
+      if (validOn && this._hostPut(n, v, prio)) { this._sync(); return; }
+      var longhands = expandDecl(n, v);
       if (longhands) {
         for (var k in longhands) this._set(k, longhands[k], prio);
         this._sync();
@@ -2588,7 +2613,8 @@
         var n = String(names[i]), v = values[i];
         if (n.slice(0, 2) !== '--') n = n.toLowerCase();
         if (v === null || v === undefined || v === '') {
-          var parts = shorthandParts(n) || [n];
+          if (validOn) this._unwhole(n);
+          var parts = declParts(n) || [n];
           for (var j = 0; j < parts.length; j++) {
             var at = this._order.indexOf(parts[j]);
             if (at >= 0) { this._order.splice(at, 1); delete this._p[parts[j]]; delete this._prio[parts[j]]; whole = true; }
@@ -2596,7 +2622,9 @@
           continue;
         }
         v = specifiedText(n, String(v).trim());
-        var longhands = expandShorthand(n, v);
+        if (!validDecl(n, v)) continue;
+        if (validOn && this._hostPut(n, v, undefined)) { whole = true; continue; }
+        var longhands = expandDecl(n, v);
         if (longhands) { for (var k in longhands) this._set(k, longhands[k], undefined); whole = true; continue; }
         this._set(n, v, undefined);
         chg.push(n);
@@ -2613,11 +2641,62 @@
       this._p[n] = v;
       if (prio === 'important') this._prio[n] = true; else delete this._prio[n];
     }
+    // A shorthand of HOST_SH that the cascade does not take apart itself
+    // (grid-row, grid-column, container ...) is kept whole, as the
+    // renderer reads it; a longhand of it set alone takes it apart, and
+    // the longhands go back together when they make it. True when n was
+    // such a name and is set.
+    _hostPut(n, v, prio) {
+      if (!hostShSet) hostShorthands();
+      if (keptWhole(n)) {
+        var x = hostExpand(n, v);
+        if (!x) return false;
+        var ls = leafLonghands(n);
+        for (var i = 0; i < ls.length; i++) this._drop(ls[i]);
+        var c = shorthandValue({ _p: x, _prio: {} }, n);
+        this._set(n, c || v, prio);
+        return true;
+      }
+      var all = (hostShAll[n] || []).filter(keptWhole);
+      if (!all.length) return false;
+      this._unwhole(n);
+      this._set(n, v, prio);
+      // (all of them there, of one priority: the shorthand again)
+      for (var a = 0; a < all.length; a++) {
+        var sh = all[a], sv = shorthandValue(this, sh);
+        if (!sv) continue;
+        var ls2 = leafLonghands(sh);
+        for (var j = 0; j < ls2.length; j++) this._drop(ls2[j]);
+        this._set(sh, sv, prio);
+        break;
+      }
+      return true;
+    }
+    // n is a longhand of a shorthand kept whole: the shorthand as its
+    // longhands
+    _unwhole(n) {
+      if (!hostShSet) hostShorthands();
+      var all = hostShAll[n];
+      if (!all) return;
+      for (var a = 0; a < all.length; a++) {
+        var sh = all[a];
+        if (!keptWhole(sh) || this._p[sh] === undefined) continue;
+        var x = hostExpand(sh, this._p[sh]), pr = this._prio[sh] ? 'important' : undefined;
+        this._drop(sh);
+        if (x) for (var k in x) this._set(k, x[k], pr);
+      }
+    }
+    _drop(n) {
+      var i = this._order.indexOf(n);
+      if (i >= 0) { this._order.splice(i, 1); delete this._p[n]; delete this._prio[n]; }
+    }
     removeProperty(n) {
       n = String(n);
       if (n.slice(0, 2) !== '--') n = n.toLowerCase();
       var old = this.getPropertyValue(n);
-      var names = shorthandParts(n) || [n];
+      if (validOn) { var lv = HOST_SH[n] === 1 ? leafLonghands(n) : [n]; for (var u = 0; u < lv.length; u++) this._unwhole(lv[u]); }
+      var names = declParts(n) || [n];
+      if (HOST_SH[n] === 1 && validOn) names = names.concat([n]);
       var hit = false;
       for (var j = 0; j < names.length; j++) {
         var i = this._order.indexOf(names[j]);
@@ -2627,9 +2706,27 @@
       return old;
     }
     get cssText() {
-      var out = [];
+      var out = [], done = null;
+      if (validOn && !hostShSet) hostShorthands();
       for (var i = 0; i < this._order.length; i++) {
         var n = this._order[i];
+        if (done && done[n]) continue;
+        // (longhands of a shorthand taken apart in Rust go back as the
+        // shorthand, CSSOM 6.7.2: the renderer reads it so)
+        var cands = validOn ? hostShAll[n] : null, put = false;
+        if (cands) for (var c = 0; c < cands.length && !put; c++) {
+          var sh = cands[c];
+          if (keptWhole(sh)) continue;
+          var sv = shorthandValue(this, sh);
+          if (sv) {
+            out.push(sh + ': ' + sv + (this._prio[n] ? ' !important' : '') + ';');
+            var ls = leafLonghands(sh);
+            if (!done) done = {};
+            for (var j = 0; j < ls.length; j++) done[ls[j]] = true;
+            put = true;
+          }
+        }
+        if (put) continue;
         out.push(n + ': ' + this._p[n] + (this._prio[n] ? ' !important' : '') + ';');
       }
       return out.join(' ');
@@ -2642,7 +2739,7 @@
         // (its longhands as names and values, worked out once)
         if (ex === undefined) {
           var dv = specifiedText(d.name, d.value);
-          var lh = expandShorthand(d.name, dv);
+          var lh = expandDecl(d.name, dv);
           ex = [];
           if (lh) { for (var k in lh) ex.push(k, lh[k]); } else ex.push(d.name, dv);
           d.ex = ex;
@@ -2750,6 +2847,9 @@
   function isColorWord(t) { return /^(#|rgb|hsl|hwb|lab|lch|oklab|oklch|color\(|var\()/.test(t) || NAMED_COLORS[t.toLowerCase()] !== undefined || t === 'transparent' || t === 'currentcolor' || t === 'currentColor'; }
   function isLength(t) { return /^[+-]?[\d.]+(px|em|rem|%|vh|vw|vmin|vmax|pt|pc|in|cm|mm|q|ch|ex)?$/i.test(t) || /^(calc|min|max|clamp)\(/.test(t) || t === 'thin' || t === 'medium' || t === 'thick'; }
   var SHORTHANDS = { margin: 1, padding: 1, inset: 1, 'border-width': 1, 'border-style': 1, 'border-color': 1, border: 1, 'border-top': 1, 'border-right': 1, 'border-bottom': 1, 'border-left': 1, 'border-radius': 1, flex: 1, gap: 1, overflow: 1, 'flex-flow': 1, 'place-items': 1, 'place-content': 1, 'place-self': 1, 'grid-gap': 1, 'grid-row-gap': 1, 'grid-column-gap': 1, 'grid-template': 1, grid: 1, outline: 1, 'list-style': 1, font: 1 };
+  // a declaration's longhands for CSSOM (removeProperty): HOST_SH's
+  // from Rust
+  function declParts(n) { return HOST_SH[n] === 1 && validOn ? leafLonghands(n) : shorthandParts(n); }
   function shorthandParts(n) {
     if (SHORTHANDS[n] !== 1) return null;
     if (n === 'margin' || n === 'padding') return SIDES.map(function (s) { return n + '-' + s; });
@@ -2878,6 +2978,110 @@
     out['grid-template-rows'] = left;
     if (right) out['grid-template-columns'] = right;
     return out;
+  }
+  // Shorthands taken apart by the specs' grammars in Rust (CssValid.expand,
+  // DomStyle op X) and put together there (op Y; op Z names the longhands). Only these: the
+  // renderer reads the others' longhands as webapi.js makes them below.
+  var HOST_SH = { 'place-content': 1, 'place-items': 1, 'place-self': 1, 'grid-row': 1, 'grid-column': 1, 'grid-area': 1, container: 1, 'column-rule': 1, 'row-rule': 1, rule: 1, 'rule-visibility-items': 1, 'animation-range': 1, 'text-emphasis': 1, 'scroll-margin': 1, 'scroll-margin-block': 1, 'scroll-margin-inline': 1, 'scroll-padding': 1, 'scroll-padding-block': 1, 'scroll-padding-inline': 1, 'overscroll-behavior': 1, 'contain-intrinsic-size': 1, caret: 1 };
+  // the shorthands cssText writes when all their longhands are there
+  // (CSSOM 6.7.2): HOST_SH and these, whose longhands webapi.js makes
+  var SH_GROUP = Object.create(null);
+  for (var hk in HOST_SH) SH_GROUP[hk] = 1;
+  ['margin', 'padding', 'inset', 'border-width', 'border-style', 'border-color', 'border-top', 'border-right', 'border-bottom', 'border-left', 'border', 'outline', 'gap', 'overflow', 'flex-flow', 'list-style'].forEach(function (g) { SH_GROUP[g] = 1; });
+  function keptWhole(sh) { return HOST_SH[sh] === 1 && SHORTHANDS[sh] !== 1; }
+  // a longhand of one of them: that shorthand (the one with the most)
+  var hostShOf = Object.create(null), hostShAll = Object.create(null), hostShSet = false;
+  var lhMemo = Object.create(null), shMemo = Object.create(null), shMemoN = 0;
+  function longhandsOf(n) {
+    var r = lhMemo[n];
+    if (r !== undefined) return r;
+    var t = '';
+    try { t = __hostSync('\u0001S\u0001Z\u0001' + n); } catch (e) {}
+    r = t ? t.split(' ') : [];
+    lhMemo[n] = r;
+    return r;
+  }
+  // the longhands at the bottom (border-block: border-block-start-width ...)
+  function leafLonghands(n) {
+    var ls = longhandsOf(n), out = [];
+    for (var i = 0; i < ls.length; i++) { var sub = longhandsOf(ls[i]); if (sub.length) out = out.concat(leafLonghands(ls[i])); else out.push(ls[i]); }
+    return out;
+  }
+  function hostShorthands() {
+    if (hostShSet) return;
+    hostShSet = true;
+    var best = Object.create(null);
+    for (var sh in SH_GROUP) {
+      var ls = leafLonghands(sh);
+      for (var i = 0; i < ls.length; i++) {
+        if (!best[ls[i]] || best[ls[i]] < ls.length) { best[ls[i]] = ls.length; hostShOf[ls[i]] = sh; }
+        (hostShAll[ls[i]] || (hostShAll[ls[i]] = [])).push(sh);
+      }
+    }
+    // (the ones with the most longhands first)
+    for (var n in hostShAll) hostShAll[n].sort(function (a, b) { return leafLonghands(b).length - leafLonghands(a).length; });
+  }
+  // n's longhands' values, or null (not one of HOST_SH, var(), ...)
+  function hostExpand(n, v) {
+    if (!validOn) return null;
+    var k = n + ':' + v, r = shMemo[k];
+    if (r === undefined) {
+      var t = '';
+      try { t = __hostSync('\u0001S\u0001X\u0001' + n + '\u0001' + v); } catch (e) {}
+      r = null;
+      if (t) {
+        var vals = t.split('\u0001'), ls = longhandsOf(n);
+        if (vals.length === ls.length) {
+          r = {};
+          for (var i = 0; i < ls.length; i++) {
+            if (longhandsOf(ls[i]).length) { var sub = hostExpand(ls[i], vals[i]); if (!sub) { r = null; break; } for (var sk in sub) r[sk] = sub[sk]; }
+            else r[ls[i]] = vals[i];
+          }
+        }
+      }
+      if (shMemoN > 8192) { shMemo = Object.create(null); shMemoN = 0; }
+      shMemo[k] = r; shMemoN++;
+    }
+    if (!r) return null;
+    var out = {};
+    for (var q in r) out[q] = r[q];
+    return out;
+  }
+  // a shorthand's value from decl's longhands ("" when they make none)
+  function shorthandValue(decl, n) {
+    if (!validOn || (n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45)) return '';
+    var ls = longhandsOf(n);
+    if (!ls.length) return '';
+    var vals = [], imp = -1;
+    for (var i = 0; i < ls.length; i++) {
+      var sub = longhandsOf(ls[i]).length ? shorthandValue(decl, ls[i]) : decl.getPropertyValue ? decl._p[ls[i]] !== undefined ? decl._p[ls[i]] : decl.getPropertyValue(ls[i]) : decl._p[ls[i]];
+      if (!sub) return '';
+      // (all of them !important, or none)
+      var li = longhandsOf(ls[i]).length ? (decl._prio[leafLonghands(ls[i])[0]] ? 1 : 0) : (decl._prio[ls[i]] ? 1 : 0);
+      if (imp >= 0 && li !== imp) return '';
+      imp = li;
+      vals.push(sub);
+    }
+    var k = '\u0002' + n + '\u0001' + vals.join('\u0001'), r = shMemo[k];
+    if (r === undefined) {
+      r = '';
+      try { r = __hostSync('\u0001S\u0001Y\u0001' + n + '\u0001' + vals.join('\u0001')); } catch (e) {}
+      if (shMemoN > 8192) { shMemo = Object.create(null); shMemoN = 0; }
+      shMemo[k] = r; shMemoN++;
+    }
+    return r;
+  }
+  // a declaration's longhands as CSSOM keeps them (setProperty, cssText):
+  // HOST_SH's from Rust. (The cascade's stay webapi.js's, expandShorthand:
+  // the renderer reads grid-area, grid-row and grid-column whole.)
+  function expandDecl(n, v) {
+    if (HOST_SH[n] === 1 && validOn) {
+      hostShorthands();
+      var hx = hostExpand(n, v);
+      if (hx && SHORTHANDS[n] !== 1) { var c = shorthandValue({ _p: hx, _prio: {} }, n), o = {}; o[n] = c || v; return o; }
+      if (hx) return hx;
+    }
+    return expandShorthand(n, v);
   }
   function expandShorthand(n, v) {
     var logical = logicalLonghands(n, v);
@@ -7183,6 +7387,8 @@
       var ch = t.charAt(i);
       if (ch === '>' || ch === '+' || ch === '~') { comb = ch; i++; continue; }
       if (comps.length && !comb && ws) comb = ' ';
+      // (nothing follows a pseudo-element's compound, CSS Selectors 3.6.3)
+      if (pseudoEl) return null;
       var r = parseCompound(t, i);
       if (!r) return null;
       if (r.pseudoElement) pseudoEl = r.pseudoElement;
@@ -7268,6 +7474,8 @@
       var ch = t.charAt(i);
       var m;
       if (ch === '*') { i++; continue; }
+      // (after a pseudo-element only pseudo-classes, CSS Selectors 3.6.3)
+      if (pseudoElement && (ch === '#' || ch === '.' || ch === '[' || ch === '*')) return null;
       if (ch === '#') {
         m = IDENT.exec(t.slice(i + 1));
         if (!m) return null;
@@ -7305,18 +7513,30 @@
         if (dbl || /^(before|after|first-line|first-letter|placeholder|selection|marker|backdrop|file-selector-button)$|^-webkit-|^-moz-/.test(name)) {
           // (a pseudo-element or pseudo-class nobody knows makes the
           // whole selector invalid, CSS Selectors 3.9)
-          if (!KNOWN_PE.test(name)) return null;
+          if (!KNOWN_PE.test(name) || !pseudoArgOk(name, arg)) return null;
           pseudoElement = name;
           c.push(arg !== null ? { t: 'pseudoel', n: name, arg: arg.trim() } : { t: 'pseudoel', n: name });
           i = j; continue;
         }
         if (!KNOWN_PC.test(name)) return null;
+        // (a view transition's pseudo-elements take no pseudo-class but
+        // :only-child on the named ones, CSS View Transitions 1 3.2)
+        if (pseudoElement && pseudoElement.slice(0, 15) === 'view-transition' && (name !== 'only-child' || pseudoElement === 'view-transition')) return null;
         var s = { t: 'pseudo', n: name };
         if (name === 'not' || name === 'is' || name === 'where' || name === 'matches' || name === '-webkit-any' || name === 'has') {
           var subs = splitComma(arg || '');
           s.list = [];
           for (var k = 0; k < subs.length; k++) {
             var sub = name === 'has' ? parseRelative(subs[k]) : parseComplex(subs[k]);
+            // (a pseudo-element is no argument: it makes :not() and :has()
+            // invalid, and :is() leaves it out)
+            // (and :not() and :has() take no invalid selector, unlike
+            // the forgiving :is() and :where())
+            if (!sub && (name === 'not' || name === 'has') && subs[k].trim()) throw DOMException("'" + t + "' is not a valid selector.", 'SyntaxError');
+            if (sub && sub.pseudo) {
+              if (name === 'not' || name === 'has') throw DOMException("'" + t + "' is not a valid selector.", 'SyntaxError');
+              continue;
+            }
             if (sub) s.list.push(sub);
           }
           if (name === 'matches' || name === '-webkit-any') s.n = 'is';
@@ -7344,6 +7564,27 @@
     if (i === start) return null;
     return { c: c, end: i, pseudoElement: pseudoElement };
   }
+  // a pseudo-element's argument: ::view-transition takes none, the named
+  // ones (group, image-pair, old, new) a <pt-name-and-class-selector>:
+  // `*` or a name, then classes, `.a.b` (CSS View Transitions 2)
+  function pseudoArgOk(name, arg) {
+    if (name === 'view-transition') return arg === null;
+    if (!/^view-transition-(group|image-pair|old|new|group-children)$/.test(name)) return true;
+    if (arg === null) return false;
+    var a = arg.trim(), i = 0, m;
+    if (a.charAt(0) === '*') i = 1;
+    else if ((m = IDENT.exec(a))) { if (notCustomIdent(m[0])) return false; i = m[0].length; }
+    var any = i > 0;
+    while (i < a.length) {
+      if (a.charAt(i) !== '.') return false;
+      m = IDENT.exec(a.slice(i + 1));
+      if (!m || notCustomIdent(m[0])) return false;
+      i += 1 + m[0].length;
+      any = true;
+    }
+    return any;
+  }
+  function notCustomIdent(s) { return /^(initial|inherit|unset|revert|revert-layer|default)$/i.test(unescapeIdent(s)); }
   function parseRelative(text) {
     var t = text.trim();
     var comb = ' ';
@@ -8050,6 +8291,20 @@
     }
     return out + v.slice(i);
   }
+  // whether a declaration's value is one its property takes, by the specs'
+  // grammars (the host's CssValid, css_valid.rs): a browser drops one that
+  // is not, in a sheet, a style attribute and style.x = ... . Without the
+  // host, every one is.
+  var validOn = false, validMemo = Object.create(null), validMemoN = 0;
+  function validDecl(n, v) {
+    if (!validOn || (n.charCodeAt(0) === 45 && n.charCodeAt(1) === 45)) return true;
+    var k = n + ':' + v, r = validMemo[k];
+    if (r !== undefined) return r;
+    try { r = __hostSync('\u0001S\u0001V\u0001' + n + '\u0001' + v) === '1'; } catch (e) { r = true; }
+    if (validMemoN >= 8192) { validMemo = Object.create(null); validMemoN = 0; }
+    validMemo[k] = r; validMemoN++;
+    return r;
+  }
   function parseDeclarations(text) {
     var ms = declsMemo(text), out = [];
     for (var k = 0; k < ms.length; k++) out.push({ name: ms[k].name, value: ms[k].value, important: ms[k].important });
@@ -8136,6 +8391,7 @@
       if (value.indexOf('!') >= 0 && name.slice(0, 2) !== '--' && /!/.test(value.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g, ''))) return null;
       if (value === '' && name.slice(0, 2) !== '--') return null;
       if (!sizeValueOk(name, value) || (name === 'display' && !displayOk(value)) || !lengthsOk(name, value) || (name === 'font-family' && !familiesOk(value)) || (name === 'background-image' && !imagesOk(value)) || (/^border(-(top|right|bottom|left))?$/.test(name) && !borderOk(value)) || ((name === 'color' || name === 'background-color') && !colorOk(value)) || (name === 'background' && !backgroundOk(value)) || (name === 'font' && !fontOk(value)) || ((name === 'text-decoration' || name === 'text-decoration-line') && !decorationOk(value))) return null;
+      if (!validDecl(name, value)) return null;
       return { name: name, value: value, important: important, ex: undefined };
     }
   }
@@ -8347,6 +8603,13 @@
       index = index === undefined ? 0 : index;
       var tmp = parseSheetText(String(text), this);
       if (!tmp.cssRules.length && !/^\s*@/.test(text)) throw DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", 'SyntaxError');
+      // (a style rule whose selector is invalid is no rule, CSS Syntax 9)
+      var one = tmp.cssRules.length === 1 ? tmp.cssRules[0] : null;
+      if (one && one.type === 1 && one.selectorText.indexOf('&') < 0) {
+        var selBad = one._rs === 0;
+        if (one._rs === undefined) { try { parseSelectorList(one.selectorText); } catch (e) { selBad = true; } }
+        if (selBad) throw DOMException("Failed to execute 'insertRule' on 'CSSStyleSheet': Failed to parse the rule '" + text + "'.", 'SyntaxError');
+      }
       Array.prototype.splice.apply(this.cssRules, [index, 0].concat(tmp.cssRules));
       this._later();
       return index;
@@ -8894,6 +9157,7 @@
   }
   function supportsCondition(c) {
     c = c.trim();
+    if (validOn) { try { return __hostSync('\u0001S\u0001W\u0001' + c) === '1'; } catch (e) {} }
     if (/^not\s/i.test(c)) return !supportsCondition(c.slice(4));
     if (/^selector\(/i.test(c)) return true;
     var m = /^\(\s*([a-zA-Z\-]+)\s*:\s*(.*)\)$/.exec(c);
@@ -17372,7 +17636,7 @@
   exportsList.HTMLMediaElement = HTMLMediaElement;
   for (var en in exportsList) install(en, exportsList[en]);
   install('CSS', {
-    supports: function (a, b) { if (b === undefined) return supportsCondition(String(a).charAt(0) === '(' ? a : '(' + a + ')'); return supportsCondition('(' + a + ':' + b + ')'); },
+    supports: function (a, b) { if (b !== undefined && validOn) { var pn = String(a); if (pn.slice(0, 2) !== '--') pn = pn.toLowerCase(); else return true; var pv = String(b).trim(); return pv !== '' && !/!\s*important\s*$/i.test(pv) && validDecl(pn, pv) && (pn.charAt(0) !== '-' || __hostSync('\u0001S\u0001W\u0001(' + pn + ':' + pv + ')') === '1'); } if (b === undefined) return supportsCondition(String(a).charAt(0) === '(' ? a : '(' + a + ')'); return supportsCondition('(' + a + ':' + b + ')'); },
     escape: function (s) { return String(s).replace(/([^\w-])/g, '\\$1').replace(/^(\d)/, '\\3$1 '); }
   });
   install('getComputedStyle', getComputedStyle);
@@ -17422,7 +17686,7 @@
   install('prompt', function () { return null; });
   // window.postMessage posts to this window, as in a browser: a clone of the
   // message reaches its 'message' listeners in a later task (Monaco's
-  // setTimeout0 runs its async work this way). The host is window.parent.
+  // setTimeout0 runs its async work this way).
   install('postMessage', function (m) {
     var copy = structuredCloneImpl(m);
     setTimeout(function () {
@@ -17968,7 +18232,18 @@
       var ok = false;
       if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001C\u0001') === '[]'; } catch (e) { ok = false; } }
       rcssOn = ok;
+      // (the host that reads sheets checks declarations: css_valid.rs)
+      if (ok) { try { validOn = __hostSync('\u0001S\u0001V\u0001color\u0001red') === '1'; } catch (e) { validOn = false; } }
       return rcssOn;
+    },
+    // declarations and @supports checked by the host's grammars (on with
+    // rcss where the host has them)
+    cssValid: function (on) {
+      if (on === undefined) return validOn;
+      var ok = false;
+      if (on && typeof __hostSync === 'function') { try { ok = __hostSync('\u0001S\u0001V\u0001color\u0001red') === '1'; } catch (e) { ok = false; } }
+      validOn = ok; validMemo = Object.create(null); validMemoN = 0; declMemo = Object.create(null); declMemoN = 0;
+      return validOn;
     },
     rcssCheck: function (on) { if (on !== undefined) { rcssCheckOn = !!on; rcssBad = []; return rcssCheckOn; } return JSON.stringify({ bad: rcssBad, n: rcssN }); },
     // markup read by the host (HtmlParse), as rcss reads sheets
