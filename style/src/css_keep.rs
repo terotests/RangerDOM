@@ -13,6 +13,10 @@
 //!                                           feature (webapi.js featuresOf)
 //!                                           above their subject
 //!
+//!   U+0001 S U+0001 x U+0001 key U+0001     the keys its rules are under (a
+//!                                           pseudo-element's after its name
+//!                                           and U+0001)
+//!
 //! ("!" when the sheet is not kept any more). A rule here is one selector
 //! of one style rule, as webapi.js _collect lists them, numbered in the
 //! sheet's order: its `order`.
@@ -394,6 +398,10 @@ impl KeptSheet {
 
     /// a rule's flags (webapi.js rsxFlagOf): bits says per media query
     /// whether it holds
+    pub fn keyNames(&self) -> String {
+        strs_json(&self.keys.names)
+    }
+
     pub fn flag(&self, i: usize, bits: &Vec<u8>) -> i64 {
         let m = self.media[i];
         let mut ok = m < 0 || ((m as usize) < bits.len() && bits[m as usize] == 49);
